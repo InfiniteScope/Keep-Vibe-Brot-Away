@@ -426,8 +426,11 @@ pub fn capsule_show(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn settings_open(app: tauri::AppHandle) -> Result<(), String> {
+pub fn settings_open(app: tauri::AppHandle, section: Option<String>) -> Result<(), String> {
     open_settings(&app);
+    if section.as_deref() == Some("codex") {
+        let _ = app.emit_to("settings", "settings:codex", ());
+    }
     Ok(())
 }
 

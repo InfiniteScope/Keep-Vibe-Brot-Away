@@ -6,8 +6,10 @@ import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { Menu, MenuItem, PredefinedMenuItem } from "@tauri-apps/api/menu";
 import { api } from "../lib/api";
+import { useActivity } from "../lib/activity";
 
 const win = getCurrentWindow();
+const { activity } = useActivity();
 const pendingCount = ref(0);
 const hovered = ref(false);
 const dragging = ref(false);
@@ -103,15 +105,8 @@ async function onContextMenu(e: MouseEvent) {
     items: [
       await MenuItem.new({
         id: "tip",
-        text: "来一道",
-        action: async () => {
-          try {
-            await api.gateTick(true);
-          } catch {
-            // 出错(队列满/无活动) → 打开面板给用户可见反馈
-            await api.panelOpen("popup").catch(() => void 0);
-          }
-        },
+        text: "来一道题",
+        action: () => api.panelOpen("practice"),
       }),
       await MenuItem.new({
         id: "settings",
@@ -137,9 +132,9 @@ async function onContextMenu(e: MouseEvent) {
 onMounted(async () => {
   refreshBadge();
   unlisteners.push(
-    await listen("card.new", refreshBadge),
-    await listen<{ id: string }>("card.dismissed", refreshBadge),
-    await listen<{ id: string }>("card.updated", refreshBadge),
+    await listen("card:new", refreshBadge),
+    await listen<{ id: string }>("card:dismissed", refreshBadge),
+    await listen<{ id: string }>("card:updated", refreshBadge),
     await listen("panel:closed", refreshBadge),
   );
 });
@@ -153,7 +148,8 @@ onUnmounted(() => {
   <div class="kvba-dot-shell">
     <div
       class="kvba-dot pressable"
-      :class="{ hovered, dragging }"
+      :class="{ hovered, dragging, live: activity.active }"
+      :title="activity.sessions.length || activity.active ? activity.title : 'KVBA 项目伴读'"
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
@@ -194,6 +190,17 @@ onUnmounted(() => {
 }
 .kvba-dot.hovered {
   transform: scale(1.08);
+}
+.kvba-dot.live::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--md-secondary);
+  border: 2px solid var(--md-surface);
 }
 .kvba-dot.dragging {
   transform: scale(1.12);

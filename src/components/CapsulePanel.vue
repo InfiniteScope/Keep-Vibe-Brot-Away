@@ -1,10 +1,13 @@
 <script setup lang="ts">
-// 弹出面板:active(卡片横幅)/ popup(队列列表 ≤3 张)
-// 消费驱动:满意/不满意/自定义…/跳过/不再问这类;不满意 → 下一轮优化提示词(剪贴板 + .kvba/next-prompt.md)
+// 手动练习和自动卡片各自独立，练习期间仍然刷新队列。
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../lib/api";
+import { projectName, useActivity } from "../lib/activity";
+import SessionList from "./SessionList.vue";
+import PracticeView from "./PracticeView.vue";
+import ChangeView from "./ChangeView.vue";
 import {
   cardDisplayText,
   cardKindPresentation,
@@ -13,12 +16,21 @@ import {
   cardShowsReferenceFiles,
 } from "../lib/cardPresentation";
 import { MAX_PENDING, PROMPT_PENDING_MARK } from "../lib/types";
-import type { Card } from "../lib/types";
+import type { Card, ChangeReview } from "../lib/types";
 
 const win = getCurrentWindow();
+const { stats, activity, now, failed, refreshActivity } = useActivity();
 const cards = ref<Card[]>([]);
+const queueFailed = ref(false);
 const current = ref(0);
 const mode = ref<"active" | "popup">("popup");
+const practicing = ref(false);
+const previewing = ref(false);
+const preview = ref<ChangeReview | null>(null);
+const previewError = ref("");
+const loading = ref(false);
+let previewRequest = 0;
+const expanded = ref(false);
 const customOpen = ref(false);
 const customText = ref("");
 const working = ref(false);
@@ -29,6 +41,14 @@ let unlisteners: Array<() => void> = [];
 
 const currentCard = computed(() => cards.value[current.value] ?? null);
 const currentInsight = computed(() => currentCard.value?.insight ?? null);
+const asking = computed(() => currentCard.value?.type === "awareness" && !currentInsight.value);
+watch(() => currentCard.value?.id, () => {
+  customText.value = "";
+  customOpen.value = false;
+});
+watch(() => stats.value?.codexProject, (_, old) => {
+  if (old !== undefined) showQueue();
+});
 // 必须是 computed:setup 期的一次性快照永远不会随队列刷新
 const shownCards = computed(() => cards.value.slice(0, MAX_PENDING));
 
@@ -39,8 +59,27 @@ function showToast(msg: string) {
 }
 
 async function refresh() {
-  cards.value = await api.queueListen().catch(() => []);
+  try {
+    cards.value = await api.queueListen();
+    queueFailed.value = false;
+  } catch {
+    queueFailed.value = true;
+    return;
+  }
   if (current.value >= cards.value.length) current.value = Math.max(0, cards.value.length - 1);
+}
+
+async function inspectActivity() {
+  if (failed.value || queueFailed.value) {
+    await Promise.all([refreshActivity(), refresh()]);
+    return;
+  }
+  try {
+    await api.settingsOpen("codex");
+    await closePanel();
+  } catch {
+    showToast("无法打开设置，请从托盘重试。");
+  }
 }
 
 function go(delta: number) {
@@ -72,11 +111,35 @@ async function dismiss(card: Card) {
   await refresh();
 }
 
-async function askOne() {
+function showQueue() {
+  previewRequest++;
+  previewing.value = false;
+  preview.value = null;
+  loading.value = false;
+  practicing.value = false;
+  mode.value = "popup";
+}
+
+async function showChanges() {
+  const request = ++previewRequest;
+  previewing.value = true;
+  preview.value = null;
+  previewError.value = "";
+  loading.value = true;
+  try {
+    const page = await api.reviewWorktree();
+    if (request === previewRequest) preview.value = page;
+  } catch (e) {
+    if (request === previewRequest) previewError.value = String(e);
+  } finally {
+    if (request === previewRequest) loading.value = false;
+  }
+}
+
+async function markRead(card: Card) {
   working.value = true;
   try {
-    const msg = await api.gateTick(true);
-    showToast(msg);
+    await api.queueMarkRead(card.id);
   } catch (e) {
     showToast(String(e));
   } finally {
@@ -93,13 +156,18 @@ async function mute(card: Card) {
 async function submitCustom(card: Card) {
   const t = customText.value.trim();
   if (!t) return;
-  await answer(card, `自定义: ${t}`);
+  await answer(card, asking.value ? t : `自定义: ${t}`);
 }
 
 async function closePanel() {
   // 收起后回到圆点 = idle;先上报再关窗,避免窗口隐藏后 IPC 排队丢失
   await api.capsuleSetState("idle").catch(() => void 0);
   await api.panelClose().catch(() => void 0);
+  previewRequest++;
+  previewing.value = false;
+  preview.value = null;
+  practicing.value = false;
+  expanded.value = false;
 }
 
 // 胶囊态上报(设置面板「运行状态」的读方):idle 由 closePanel 负责
@@ -115,7 +183,9 @@ function onHeaderPointerDown(e: PointerEvent) {
 }
 
 function onKeyEsc(e: KeyboardEvent) {
-  if (e.key === "Escape") closePanel();
+  if (e.key !== "Escape") return;
+  if (practicing.value || previewing.value) showQueue();
+  else closePanel();
 }
 
 function cancelAutoHide() {
@@ -142,14 +212,22 @@ onMounted(async () => {
 
   unlisteners.push(
     await listen<{ mode: string }>("panel:show", async (e) => {
-      await refresh();
-      mode.value = (e.payload?.mode as "active" | "popup") || "popup";
+      if (e.payload?.mode === "practice") practicing.value = true;
+      mode.value = e.payload?.mode === "active" && !practicing.value ? "active" : "popup";
+      await Promise.all([refresh(), refreshActivity()]);
       // active(新卡到达)从队首看起;popup 保留用户当前浏览位置
       if (mode.value === "active") current.value = 0;
+      else if (!practicing.value && !previewing.value) {
+        const first = cards.value.findIndex(c => c.review?.items.length && c.projectPath === stats.value?.codexProject);
+        if (first >= 0) {
+          current.value = first;
+          mode.value = "active";
+        }
+      }
     }),
-    await listen<Card>("card.new", refresh),
-    await listen("card.dismissed", refresh),
-    await listen("card.updated", refresh),
+    await listen<Card>("card:new", refresh),
+    await listen("card:dismissed", refresh),
+    await listen("card:updated", refresh),
   );
 
   // 失焦自动收起(仅在面板曾获得焦点时可靠;未交互时由 ✕/ESC 兜底)
@@ -179,26 +257,55 @@ onUnmounted(() => {
       class="panel-head dragzone"
       @pointerdown="onHeaderPointerDown"
     >
-      <div class="head-left">
+      <button v-if="practicing || previewing" class="kvba-btn text pressable back" @click="showQueue">
+        <span aria-hidden="true">‹</span> 返回队列
+      </button>
+      <div v-else class="head-left">
         <span class="logo-mark"></span>
-        <span class="queue-info">队列 {{ cards.length }}/{{ MAX_PENDING }}</span>
+        <span class="queue-info">{{ queueFailed ? "队列未更新" : `队列 ${cards.length}/${MAX_PENDING}` }}</span>
       </div>
       <div class="head-actions">
-        <button class="kvba-btn text pressable head-tip" @click="askOne" :disabled="working">
-          来一道
+        <button v-if="!practicing && stats?.codexProject" class="kvba-btn text pressable head-tip" title="查看当前工作区和最近提交的差异" :disabled="working || (loading && previewing)" @click="showChanges">
+          {{ previewing ? "刷新" : "看变化" }}
+        </button>
+        <button v-if="!practicing && !previewing" class="kvba-btn text pressable quiz" title="做一道单选题，选完看解析" @click="practicing = true" :disabled="working">
+          来一道题
         </button>
         <button class="kvba-btn text pressable head-close" title="关闭" @click="closePanel">✕</button>
       </div>
     </header>
 
+    <PracticeView v-if="practicing" />
+    <template v-else-if="previewing">
+      <ChangeView v-if="preview" :page="preview" :project="activity.project" preview />
+      <div v-else class="empty" role="status">
+        <p>{{ previewError || "正在对比当前仓库的 Git 变更…" }}</p>
+        <button v-if="previewError" class="kvba-btn outlined" @click="showChanges">重试</button>
+      </div>
+    </template>
+    <template v-else>
+    <button v-if="shownCards.length && stats?.codexProject" class="activity-strip" :class="{ live: activity.active }"
+      :aria-expanded="expanded" @click="expanded = !expanded">
+      <i aria-hidden="true"></i>
+      <span>{{ activity.title }}</span>
+      <span class="project-name">{{ expanded ? "收起 ▴" : "详情 ▾" }}</span>
+    </button>
+    <div v-if="shownCards.length && stats?.codexProject && expanded" class="activity-details">
+      <SessionList v-if="activity.sessions.length || activity.recent.length" :sessions="activity.sessions" :recent="activity.recent" :project="activity.project" :now="now" />
+      <p v-else>{{ activity.detail }}</p>
+    </div>
+
     <!-- active:当前卡片横幅 -->
-    <section v-if="mode === 'active' && currentCard" class="card-view" :key="currentCard.id + '-act'">
+    <ChangeView v-if="mode === 'active' && currentCard?.review" :key="currentCard.id" :page="currentCard.review"
+      :project="projectName(currentCard.projectPath) || '本地项目'"
+      :busy="working" :multiple="cards.length > 1" @read="markRead(currentCard)" @back="showQueue" />
+    <section v-else-if="mode === 'active' && currentCard" class="card-view" :key="currentCard.id + '-act'">
       <div class="card-topline">
         <span class="kvba-chip bb-bauhaus">{{ cardKindPresentation(currentCard).label }}</span>
         <span class="kvba-chip" :class="cardSeverityClass(currentCard)">
           {{ cardSeverityLabel(currentCard) }}
         </span>
-        <span v-if="!currentInsight" class="theme-tag">#{{ currentCard.theme }}</span>
+        <span v-if="!currentInsight && !asking" class="theme-tag">#{{ currentCard.theme }}</span>
       </div>
       <p class="card-text">{{ cardDisplayText(currentCard) }}</p>
       <div v-if="currentInsight" class="insight-detail">
@@ -221,7 +328,7 @@ onUnmounted(() => {
 
       <!-- 操作区 -->
       <div class="actions">
-        <template v-if="!customOpen">
+        <template v-if="!customOpen && !asking">
           <button class="kvba-btn primary" :disabled="working" @click="answer(currentCard, '满意')">满意</button>
           <button class="kvba-btn tonal" :disabled="working" @click="answer(currentCard, '不满意')">不满意</button>
           <button class="kvba-btn outlined" :disabled="working" @click="customOpen = true">自定义…</button>
@@ -232,19 +339,20 @@ onUnmounted(() => {
             class="custom-input"
             rows="2"
             maxlength="120"
-            placeholder="写下你的判断或补充…"
+            :placeholder="asking ? (currentCard.theme === 'framework-unknown' ? '例如 Vue 3 或 Spring Boot' : '在这里输入你的回答') : '写下你的判断或补充…'"
+            :aria-label="asking ? '你的回答' : '自定义反馈'"
             @keydown.ctrl.enter="submitCustom(currentCard)"
           ></textarea>
           <div class="custom-actions">
-            <button class="kvba-btn text" @click="customOpen = false">取消</button>
-            <button class="kvba-btn primary" :disabled="!customText.trim()" @click="submitCustom(currentCard)">
-              提交
+            <button v-if="!asking" class="kvba-btn text" @click="customOpen = false">取消</button>
+            <button class="kvba-btn primary" :disabled="working || !customText.trim()" @click="submitCustom(currentCard)">
+              {{ asking ? "提交回答" : "提交" }}
             </button>
           </div>
         </template>
       </div>
       <footer class="card-foot">
-        <button class="kvba-btn text foot-btn" @click="dismiss(currentCard)">跳过</button>
+        <button class="kvba-btn text foot-btn" @click="dismiss(currentCard)">{{ asking ? "不确定，跳过" : "跳过" }}</button>
         <button class="kvba-btn text foot-btn" @click="mute(currentCard)">不再问这类</button>
         <div class="switch">
           <button v-if="cards.length > 1" class="chev" @click="go(-1)">‹</button>
@@ -256,9 +364,23 @@ onUnmounted(() => {
 
     <!-- popup:队列列表 -->
     <section v-else class="list-view">
-      <div v-if="!shownCards.length" class="empty">
-        <span class="empty-mark"></span>
-        <p>队列是空的。Agent 活跃时,KVBA 会在等待间隙递上小知识和审查问题。</p>
+      <div v-if="!shownCards.length" class="empty" :class="{ live: activity.active, tracking: activity.sessions.length }">
+        <span v-if="activity.sessions.length < 2 && !activity.recent.length" class="empty-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 8l8 8-8 8M17 24h10" />
+          </svg>
+          <i v-if="activity.active"></i>
+        </span>
+        <h2 role="status">{{ queueFailed ? "队列读取失败" : activity.title }}</h2>
+        <div v-if="!activity.sessions.length && activity.project" class="activity-meta">
+          <span class="project-name">{{ activity.project }}</span>
+          <span v-if="activity.ago">· {{ activity.ago }}</span>
+        </div>
+        <SessionList v-if="activity.sessions.length || activity.recent.length" :sessions="activity.sessions" :recent="activity.recent" :project="activity.project" :now="now" />
+        <p>{{ queueFailed ? "无法确认当前卡片数量，请重试。" : activity.detail }}</p>
+        <button v-if="stats || failed || queueFailed" class="kvba-btn outlined pressable manage" @click="inspectActivity">
+          {{ failed || queueFailed ? "重试" : stats?.codexProject ? "管理接入" : "连接 Codex" }}
+        </button>
       </div>
       <button
         v-for="(c, i) in shownCards"
@@ -273,6 +395,7 @@ onUnmounted(() => {
         <span class="q-text">{{ cardDisplayText(c) }}</span>
       </button>
     </section>
+    </template>
 
     <!-- toast -->
     <Transition name="toast">
@@ -322,6 +445,11 @@ onUnmounted(() => {
   align-items: center;
   gap: 2px;
 }
+.head-tip, .quiz { padding: 0 9px; }
+.head-tip { color: var(--md-primary); font-weight: 600; }
+.quiz { font-size: 13px; }
+.back { padding: 0 8px; }
+.back span { font-size: 22px; line-height: 1; }
 .head-close {
   width: 28px;
   height: 28px;
@@ -457,7 +585,8 @@ onUnmounted(() => {
   flex-wrap: wrap;
 }
 .custom-input {
-  flex: 1;
+  flex: 1 0 100%;
+  min-width: 0;
   min-height: 44px;
   border: 1px solid var(--md-outline);
   border-radius: var(--r-xs);
@@ -528,34 +657,95 @@ onUnmounted(() => {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 12px;
-  color: var(--md-on-surface-variant);
-  padding: 20px;
+  gap: 9px;
+  padding: 12px 18px 26px;
   text-align: center;
   font-size: var(--fs-sm);
 }
+.empty h2 {
+  font-size: 18px;
+  line-height: 1.4;
+  font-weight: 600;
+}
+.empty p {
+  max-width: 244px;
+  line-height: 1.75;
+  margin-top: 3px;
+  text-wrap: pretty;
+  color: color-mix(in srgb, var(--md-on-surface) 72%, var(--md-surface));
+}
+.manage {
+  margin-top: 9px;
+  height: 32px;
+  font-size: var(--fs-sm);
+}
+.activity-meta,
+.activity-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+.activity-strip {
+  padding: 0 5px 3px;
+}
+.activity-details {
+  font-size: var(--fs-sm);
+  padding: 0 4px;
+  max-height: 45%;
+  overflow-y: auto;
+  flex: none;
+}
+.empty.tracking { padding: 4px 8px 14px; }
+.empty:has(.recent[open]) { gap: 4px; padding-block: 2px; }
+.empty:has(.recent[open]) > p { display: none; }
+.empty:has(.recent[open]) .manage { margin-top: 2px; }
+.empty:has(.recent[open]) :deep(.recent .sessions) { max-height: 134px; }
+.activity-strip .project-name {
+  margin-left: auto;
+  text-align: right;
+}
+.project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.live .activity-meta,
+.activity-strip.live {
+  color: var(--md-secondary);
+}
 .empty-mark {
-  width: 28px;
-  height: 28px;
-  border: 3px solid var(--md-outline-variant);
-  border-radius: 50%;
+  width: 54px;
+  height: 54px;
+  border-radius: var(--r-l);
+  display: grid;
+  place-items: center;
+  background: var(--md-surface-variant);
+  color: var(--md-on-surface);
   position: relative;
+  margin-bottom: 8px;
 }
-.empty-mark::after {
-  content: "";
-  position: absolute;
-  inset: 4px;
+.live .empty-mark {
   background: var(--md-secondary-container);
-  border-radius: 50%;
-  animation: breathe 3.2s var(--ease-in-out) infinite alternate;
+  color: var(--md-secondary);
 }
-@keyframes breathe {
-  from {
-    opacity: 0.4;
-  }
-  to {
-    opacity: 1;
-  }
+.activity-strip i,
+.empty-mark i {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--md-outline);
+}
+.live i { background: var(--md-secondary); }
+.empty-mark i {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 16px;
+  height: 16px;
+  border: 3px solid var(--md-surface);
 }
 .queue-item {
   display: grid;

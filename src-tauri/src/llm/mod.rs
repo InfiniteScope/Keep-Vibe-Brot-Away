@@ -76,9 +76,7 @@ impl AnalysisOut {
                 out.kind = "awareness".into();
                 out.severity = "info".into();
                 out.theme = "framework-unknown".into();
-                out.text =
-                    "你知道这个项目现在用什么框架吗?回答后我会记住,并在之后按此讲解相关知识点。"
-                        .into();
+                out.text = "这个项目用到了哪些框架？写一个你知道的名称就可以。".into();
             }
             crate::gate::Branch::Knowledge => {
                 out.kind = "tips".into();

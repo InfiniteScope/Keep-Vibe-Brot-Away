@@ -72,6 +72,24 @@ pub struct Evidence {
     pub excerpt: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RiskSignal {
+    ExternalApi,
+    ErrorPath,
+    Todo,
+}
+
+impl RiskSignal {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ExternalApi => "外部 API",
+            Self::ErrorPath => "异常路径",
+            Self::Todo => "TODO/FIXME",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Insight {
@@ -84,10 +102,47 @@ pub struct Insight {
     pub importance: String,
     pub suggested_action: String,
     pub risk_level: RiskLevel,
+    /// Typed observations for privacy-filtered projections, absent in older snapshots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_signals: Vec<RiskSignal>,
     pub confidence: f32,
 }
 
 pub fn analyze(work_unit: &WorkUnit, source_events: &[NormalizedEvent]) -> Vec<Insight> {
+    // The metadata-only observer deliberately has no test/intent payloads.
+    // Never turn that absence, or a manifest's name, into a user decision.
+    if source_events
+        .last()
+        .is_some_and(|e| e.emitter == crate::codex::EMITTER)
+    {
+        let Some(first) = work_unit
+            .change_set
+            .review
+            .as_ref()
+            .and_then(|r| r.page.items.first())
+        else {
+            return vec![];
+        };
+        let evidence = first
+            .sources
+            .iter()
+            .map(|s| Evidence {
+                kind: EvidenceKind::File,
+                reference: s.path.clone(),
+                excerpt: s.detail.clone(),
+            })
+            .collect();
+        return vec![build_insight(
+            work_unit,
+            InsightType::Explain,
+            first.title.clone(),
+            evidence,
+            first.impact.clone(),
+            first.check.clone(),
+            RiskLevel::Info,
+            0.9,
+        )];
+    }
     let mut insights = Vec::new();
     if let Some(summary) = change_summary(work_unit, source_events) {
         insights.push(summary);
@@ -321,13 +376,13 @@ fn event_risk(work_unit: &WorkUnit, events: &[NormalizedEvent]) -> Option<Insigh
     }
     let mut signals = Vec::new();
     if flagged.iter().any(|event| event.excerpt.has_api_call) {
-        signals.push("外部 API");
+        signals.push(RiskSignal::ExternalApi);
     }
     if flagged.iter().any(|event| event.excerpt.has_error_path) {
-        signals.push("异常路径");
+        signals.push(RiskSignal::ErrorPath);
     }
     if flagged.iter().any(|event| event.excerpt.todo_or_fixme) {
-        signals.push("TODO/FIXME");
+        signals.push(RiskSignal::Todo);
     }
     let mut evidence: Vec<Evidence> = flagged
         .iter()
@@ -373,19 +428,25 @@ fn event_risk(work_unit: &WorkUnit, events: &[NormalizedEvent]) -> Option<Insigh
             break;
         }
     }
-    Some(build_insight(
+    let mut risk = build_insight(
         work_unit,
         InsightType::Risk,
         format!(
             "Agent 事件包含 {} 信号，需要核对对应实现。",
-            signals.join("、")
+            signals
+                .iter()
+                .map(|s| s.label())
+                .collect::<Vec<_>>()
+                .join("、")
         ),
         evidence,
         "这些是适配器的文本信号，不等同于已经确认的代码缺陷。".into(),
         "定位证据事件对应的文件，检查失败路径与遗留标记。".into(),
         RiskLevel::P2,
         0.68,
-    ))
+    );
+    risk.risk_signals = signals;
+    Some(risk)
 }
 
 fn configuration_decision(work_unit: &WorkUnit) -> Option<Insight> {
@@ -406,10 +467,10 @@ fn configuration_decision(work_unit: &WorkUnit) -> Option<Insight> {
     Some(build_insight(
         work_unit,
         InsightType::Decision,
-        "依赖、构建或运行配置存在变更，需要确认是否接受为项目级选择。".into(),
+        format!("{} 等配置文件有改动，具体配置项尚未核对。", files[0].path),
         evidence,
-        "配置类改动通常会影响后续 Agent 与发布环境，不能只当普通文件编辑。".into(),
-        "确认变更意图，并把长期约束写入后续 ProjectModel。".into(),
+        "构建环境可能需要同步修改。仅凭文件名无法判断具体影响。".into(),
+        "查看下方清单文件的差异，对照构建记录检查依赖能否正常安装。".into(),
         RiskLevel::P2,
         0.82,
     ))
@@ -442,6 +503,7 @@ fn build_insight(
         importance,
         suggested_action,
         risk_level,
+        risk_signals: vec![],
         confidence: confidence.clamp(0.0, 1.0),
     }
 }
@@ -459,7 +521,7 @@ fn file_evidence(file: &FileChange, scope: ChangeScope) -> Evidence {
     }
 }
 
-fn is_source_file(path: &str) -> bool {
+pub(crate) fn is_source_file(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [
         ".rs", ".ts", ".tsx", ".js", ".jsx", ".vue", ".py", ".go", ".java", ".kt", ".swift", ".cs",
@@ -469,7 +531,7 @@ fn is_source_file(path: &str) -> bool {
     .any(|extension| lower.ends_with(extension))
 }
 
-fn is_test_file(path: &str) -> bool {
+pub(crate) fn is_test_file(path: &str) -> bool {
     let lower = path.to_ascii_lowercase().replace('\\', "/");
     lower.contains("/test/")
         || lower.contains("/tests/")
@@ -478,7 +540,7 @@ fn is_test_file(path: &str) -> bool {
         || lower.contains(".spec.")
 }
 
-fn is_decision_file(path: &str) -> bool {
+pub(crate) fn is_decision_file(path: &str) -> bool {
     let lower = path.to_ascii_lowercase().replace('\\', "/");
     [
         "cargo.toml",

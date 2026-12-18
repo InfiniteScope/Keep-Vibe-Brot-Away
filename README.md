@@ -8,6 +8,7 @@ KVBA 不接管 Agent，也不会因分析失败阻塞开发流程。每个 `Work
 
 - 想立即运行：从[快速开始](#快速开始)开始。
 - 想接入 Agent：阅读[适配器指南](docs/adapters.md)。
+- 想在离开 IDE 后阅读项目变化，可在“设置 → 项目简报”查看今日目录，按[简报使用与验收指南](docs/briefings.md)配置私有 RSS 或 Obsidian。QQ 目前只支持本机试读。
 - 准备贡献代码：先读[当前架构](docs/architecture.md)和[工程指南](docs/engineering.md)。
 
 ## 当前成熟度
@@ -23,6 +24,7 @@ KVBA 不接管 Agent，也不会因分析失败阻塞开发流程。每个 `Work
 | 洞察 | 已实现带结论、证据、建议动作、风险级别和置信度的结构化输出 |
 | 高风险主动提醒 | 主动展开策略已实现；生产分析器尚不生成 P0 或 P1，因此当前不会自动触发 |
 | 认知持久化 | `WorkUnit` 与 `Insight` 统一写入原子快照 `cognition.json` |
+| 项目简报 | 本机模板生成，按项目预览和授权。RSS 只在本机监听，笔记单向导出，渠道默认关闭 |
 
 完整限制与后续方向见[当前状态](docs/status.md)。产品方向与阶段决策见 [RFC-0003](docs/rfcs/RFC-0003-workunit-cognition-ledger.md)。
 
@@ -77,10 +79,14 @@ npm run tauri build -- --bundles nsis
 |---|---|
 | opencode | TypeScript 插件 |
 | Claude Code | Node 钩子；Rust bridge 与 JSONL watcher 为可选方案 |
-| Codex | `notify` 脚本 |
+| Codex | 在「设置 → Codex 本地接入」连接一个 Git 仓库，其他主会话可单独开启状态和文件夹名。旧版 `notify` 脚本仅报告完成 |
 | Trae | Node 钩子 |
 
-各适配器能看到的信号并不相同。安装、能力矩阵、验证和故障排查统一维护在[适配器指南](docs/adapters.md)。适配器都从 KVBA 运行时写出的 `endpoint.json` 发现本地端点；上报失败会重试，最终丢弃本次事件，但不会阻塞 Agent。
+使用 Codex 桌面端时，输入任务所在仓库的根目录绝对路径并点击「连接」。KVBA 在本机核对会话和回合目录，跳过对话正文，保留 Codex 现有配置。圆点的蓝色标记表示近期有回合活动，数字表示待看卡片数。点击圆点查看主会话，有卡片时点「详情」展开。依次勾选「显示其他目录的主会话状态」和「显示这些项目的文件夹名」，就能按文件夹名区分同时运行的项目。标有「仅状态」的项目不会触发 Git 检查、发卡或简报。
+
+**点「看变化」了解当前项目。** 面板按变化、影响和验证步骤展示本地工作区与最近提交的差别。「查看依据」会列出仓库内的相对文件名和可定位的行号。手动查看不会入队。当前仓库正常结束回合时，能核实的新变化会合成一张卡。点圆点可直接阅读，点「已读」归档。未采集测试结果时显示「测试结果未知」。
+
+安装、能力矩阵、验证和故障排查见[适配器指南](docs/adapters.md)。外部适配器从 `endpoint.json` 发现本机端点，内置的 Codex 检测直接使用本地事件存储。
 
 ## 工作方式
 
@@ -90,12 +96,15 @@ Coding Agent
   → KVBA 在回合边界聚合 WorkUnit
   → Git 快照与测试命令形成证据
   → 确定性分析器生成 Insight
-  → 主洞察投影为队列卡片；其余洞察只保留在认知账本
+  ├─ 主洞察投影为队列卡片
+  └─ 已保存的认知快照生成独立简报
 ```
 
 用户可以在胶囊中查看或跳过主洞察投影。旧链路的审查卡在用户反馈“不满意”时会生成下一轮优化提示词，写入剪贴板及项目下的 `.kvba/next-prompt.md`；新的 Insight 投影尚未接入这条动作闭环。队列最多保留 3 张卡片；暂停、隐藏胶囊、打开设置和退出均可通过胶囊或托盘菜单完成。
 
-旧门控仍服务于手动“来一道”、知识卡片，以及缺少回合边界的 Claude JSONL watcher。它是兼容路径，不再是新架构的领域核心。
+点击「来一道题」进入单选练习。选择答案或点击「不知道，看看答案」就会看到解析和依据。练习使用已连接仓库可核实的前端或桌面配置，缺少依据时明确显示「Git 基础练习」。练习不调用模型、不记录答案、不占用队列，也不会混入项目简报。
+
+旧门控仍用于兼容知识卡片和缺少回合边界的 Claude JSONL watcher。
 
 ## 架构摘要
 
@@ -106,6 +115,7 @@ src-tauri/src/
   ├─ events/       事件校验、判重与滚动日志
   ├─ workunit/     回合聚合与 Git/测试证据
   ├─ insight/      确定性洞察生成与主洞察选择
+  ├─ briefing/     本地目录、RSS、Obsidian 与 QQ 查询试读
   ├─ cognition_store.rs  WorkUnit 与 Insight 原子快照
   ├─ workflow.rs   自动链路编排
   └─ gate/queue/llm/memory/ 兼容门控、投递、模型与记忆
@@ -129,6 +139,7 @@ Windows 默认数据目录为 `%APPDATA%\dev.kvba.app`：
 | `projects/<project-key>/events.log` | 最近 200 条归一化事件 |
 | `projects/<project-key>/facts.json` | 兼容记忆层的项目事实 |
 | `projects/<project-key>/cognition.json` | `WorkUnit` 与 `Insight` 的单一原子快照 |
+| `projects/<project-key>/briefings.json` | 简报、订阅凭证摘要、归档位置与处理记录 |
 
 `cognition.json` 不存在时，KVBA 按以下规则读取旧数据：
 
@@ -161,3 +172,4 @@ Pop-Location
 | [当前状态](docs/status.md) | 已实现能力、已知限制与下一步 |
 | [工程指南](docs/engineering.md) | 贡献规则、检查命令、CI 与发布 |
 | [RFC-0003](docs/rfcs/RFC-0003-workunit-cognition-ledger.md) | WorkUnit 中心架构的方向决策 |
+| [RFC-0004](docs/rfcs/RFC-0004-project-briefings.md) | 项目简报阅读与归档提案 |

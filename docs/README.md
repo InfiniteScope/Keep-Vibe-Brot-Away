@@ -14,6 +14,7 @@
 | 查看已实现能力与已知限制 | [当前状态](status.md) |
 | 修改代码、运行检查、准备发布 | [工程指南](engineering.md) |
 | 理解 WorkUnit 中心架构为什么被采用 | [RFC-0003](rfcs/RFC-0003-workunit-cognition-ledger.md) |
+| 评审 QQ Bot、RSS 与 Obsidian 项目简报方案 | [RFC-0004（草案）](rfcs/RFC-0004-project-briefings.md) |
 | 回看早期规格和历史排障 | [初始规格](InitPrompt.md)、[复盘记录](复盘与工程约定.md) |
 
 ## 文档职责

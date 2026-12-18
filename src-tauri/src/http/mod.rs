@@ -102,6 +102,9 @@ async fn events_handler(
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
     }
     let ev = ev.0;
+    if ev.emitter == crate::codex::EMITTER {
+        return (StatusCode::BAD_REQUEST, "reserved local emitter").into_response();
+    }
     match EventStore::ingest(&state, ev) {
         Ok(Some(sanitized)) => {
             // 项目首次出现事件 → 生成 facts 首版
@@ -422,5 +425,5 @@ fn log_decision(
             }
         }
     }
-    crate::state::emit(&state.app, "decision.new", &entry);
+    crate::state::emit(&state.app, "decision:new", &entry);
 }

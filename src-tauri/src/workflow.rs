@@ -29,6 +29,7 @@ pub fn schedule_boundary(state: &Arc<AppState>, event: &NormalizedEvent) {
     let state = state.clone();
     let project_path = event.project_path.clone();
     let boundary_event_id = event.id.clone();
+    let local_codex = event.emitter == crate::codex::EMITTER;
     tauri::async_runtime::spawn(async move {
         let events = {
             let core = state.core.blocking_lock();
@@ -44,7 +45,10 @@ pub fn schedule_boundary(state: &Arc<AppState>, event: &NormalizedEvent) {
         else {
             return;
         };
-        process_completed(state, completed).await;
+        process_completed(state.clone(), completed).await;
+        if local_codex {
+            crate::state::emit(&state.app, "activity:changed", &());
+        }
     });
 }
 
@@ -52,7 +56,32 @@ async fn process_completed(
     state: Arc<AppState>,
     mut completed: crate::workunit::CompletedWorkUnit,
 ) {
-    let git_changes = crate::workunit::git::collect(&completed.project_path).await;
+    let local = completed
+        .source_events
+        .last()
+        .is_some_and(|e| e.emitter == crate::codex::EMITTER);
+    let prior = if local {
+        let core = state.core.blocking_lock();
+        if core.settings.codex_project.as_deref() != Some(&completed.project_path) {
+            return;
+        }
+        core.projects
+            .get(&crate::state::project_key(&completed.project_path))
+            .and_then(|p| {
+                p.work_units.iter().rev().find(|w| {
+                    w.session_id == completed.work_unit.session_id
+                        && w.end_at <= completed.work_unit.start_at
+                })
+            })
+            .cloned()
+    } else {
+        None
+    };
+    let git_changes = if local {
+        crate::workunit::git::collect_linked(&completed.project_path).await
+    } else {
+        crate::workunit::git::collect(&completed.project_path).await
+    };
     completed.work_unit.change_set = if git_changes.files.is_empty() {
         let mut fallback = crate::workunit::changes_from_events(
             &completed.source_events,
@@ -67,10 +96,28 @@ async fn process_completed(
     } else {
         git_changes
     };
+    if local {
+        let review = crate::workunit::review::inspect(
+            &completed.project_path,
+            &completed.work_unit.change_set,
+            prior.as_ref(),
+            false,
+        )
+        .await;
+        // An unavailable comparison must not revive filename-only briefings.
+        let changes = &mut completed.work_unit.change_set;
+        if review.is_none() && changes.collection_error.is_none() {
+            changes.collection_error = Some("无法完整对比工作区和基准提交。".into());
+        }
+        changes.review = Some(review.unwrap_or_default());
+    }
     let insights = crate::insight::analyze(&completed.work_unit, &completed.source_events);
 
     let inserted = {
         let mut core = state.core.blocking_lock();
+        if local && core.settings.codex_project.as_deref() != Some(&completed.project_path) {
+            return;
+        }
         let project = core.project_live(&completed.project_path);
         if project
             .work_units
@@ -103,9 +150,9 @@ async fn process_completed(
     }
 
     persist_project_artifacts(&state, &completed.project_path).await;
-    crate::state::emit(&state.app, "workunit.completed", &completed.work_unit);
+    crate::state::emit(&state.app, "workunit:completed", &completed.work_unit);
     for insight in &insights {
-        crate::state::emit(&state.app, "insight.new", insight);
+        crate::state::emit(&state.app, "insight:new", insight);
     }
 
     if let Some(primary) = crate::insight::primary(&insights) {
@@ -115,6 +162,12 @@ async fn process_completed(
             primary,
             completed.boundary_event_id,
             completed.project_path,
+            completed
+                .work_unit
+                .change_set
+                .review
+                .as_ref()
+                .map(|r| r.page.clone()),
         );
         log::info!(
             "WorkUnit 已收口:id={} insights={} card={outcome:?}",
@@ -163,6 +216,8 @@ async fn persist_project_artifacts(state: &Arc<AppState>, project_path: &str) {
                 path.display()
             ),
         }
+    } else {
+        state.briefings.schedule(&project_key, directory);
     }
 }
 

@@ -10,7 +10,7 @@ interface KindPresentation {
 const LEGACY_KIND_PRESENTATION = {
   review: { label: "审查", className: "review" },
   tips: { label: "知识", className: "tips" },
-  awareness: { label: "知情度", className: "awareness" },
+  awareness: { label: "项目提问", className: "awareness" },
 } satisfies Record<LegacyCardType, KindPresentation>;
 
 const INSIGHT_KIND_PRESENTATION = {
@@ -33,6 +33,7 @@ function ownValue<T>(record: Record<string, T>, key: string): T | undefined {
 }
 
 export function cardKindPresentation(card: Card): KindPresentation {
+  if (card.review) return { label: "项目变化", className: "tips" };
   const presentation = card.insight
     ? ownValue(INSIGHT_KIND_PRESENTATION, card.insight.type)
     : ownValue(LEGACY_KIND_PRESENTATION, card.type);

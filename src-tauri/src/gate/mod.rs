@@ -728,6 +728,7 @@ mod tests {
             optimized_prompt: String::new(),
             project_path: "C:/proj/foo".into(),
             insight: None,
+            review: None,
         }
     }
 

@@ -144,7 +144,7 @@ fn write_prompt_outputs(state: &Arc<AppState>, card: &Card, prompt: &str) {
     }
     crate::state::emit(
         &app,
-        "prompt.generated",
+        "prompt:generated",
         &serde_json::json!({ "prompt": prompt }),
     );
 }

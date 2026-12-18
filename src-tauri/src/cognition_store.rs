@@ -277,7 +277,7 @@ where
         .map_err(|error| CognitionStoreError::json("decode legacy", path, error))
 }
 
-fn write_and_replace(
+pub(crate) fn write_and_replace(
     temp_path: &Path,
     target_path: &Path,
     payload: &[u8],
@@ -435,6 +435,7 @@ mod tests {
             id: id.into(),
             work_unit_id: work_unit_id.into(),
             kind: InsightType::Explain,
+            risk_signals: vec![],
             conclusion: "snapshot saved".into(),
             evidence: vec![Evidence {
                 kind: EvidenceKind::Event,

@@ -4,6 +4,8 @@
 //! those low-level events into one complete Agent turn.
 
 pub mod git;
+pub(crate) mod layout;
+pub mod review;
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -59,6 +61,11 @@ pub struct ChangeSet {
     pub head_ref: Option<String>,
     pub files: Vec<FileChange>,
     pub scope: ChangeScope,
+    /// A conservative presentation hint, never a verification result.
+    pub formatting_only: bool,
+    /// Local display and comparison data. Never copy free text to outgoing feeds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<review::Review>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collection_error: Option<String>,
 }
@@ -147,8 +154,11 @@ pub fn aggregate_at_boundary(
         .position(|event| event.id == boundary_event_id)?;
     let start_index = candidates[..boundary_index]
         .iter()
-        .rposition(is_completion_boundary)
-        .map(|index| index + 1)
+        .rposition(|event| {
+            is_completion_boundary(event)
+                || matches!(event.event_type.as_str(), "turn.started" | "turn.aborted")
+        })
+        .map(|index| index + usize::from(candidates[index].event_type != "turn.started"))
         .unwrap_or(0);
     let mut source_events = candidates[start_index..=boundary_index].to_vec();
 

@@ -108,6 +108,11 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked
 
+      - name: Codex 本地接入与 Tauri 发卡通知
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        run: cargo test --locked --lib codex::tests::windows_repository_to_card -- --ignored --exact
+
       - name: cargo fmt --check — claude-code 适配器
         working-directory: adapters/claude-code
         run: cargo fmt --all --check

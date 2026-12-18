@@ -19,7 +19,8 @@ tauri-plugin-log = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
@@ -31,8 +32,18 @@ sha2 = "0.10"
 hkdf = "0.12"
 aes-gcm = "0.10"
 rand = "0.8"
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+cap-std = "4"
+cap-fs-ext = "4"
+base64 = "0.22"
+subtle = "2"
+proc-macro2 = "1"
 futures-util = "0.3"
+
+[dev-dependencies]
+quick-xml = "0.41"
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

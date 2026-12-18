@@ -1,6 +1,10 @@
 <script setup lang="ts">
-// 设置/历史/决策日志(三合一窗口,用完即关)
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+// 常驻设置窗口
+import BriefingView from "./BriefingView.vue";
+import SessionList from "./SessionList.vue";
+import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { listen } from "@tauri-apps/api/event";
+import { projectName, timeAgo, useActivity } from "../lib/activity";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "../lib/api";
 import { cardDisplayText, cardKindPresentation } from "../lib/cardPresentation";
@@ -11,10 +15,9 @@ import type {
   DecisionEntry,
   Facts,
   Settings,
-  StatsInfo,
 } from "../lib/types";
 
-type TabId = "settings" | "history" | "log";
+type TabId = "settings" | "briefing" | "history" | "log";
 
 const tab = ref<TabId>("settings");
 
@@ -27,13 +30,42 @@ const endpoint = ref<string>("查询中…");
 const savedMsg = ref("");
 const tabs = [
   { id: "settings", label: "设置" },
+  { id: "briefing", label: "项目简报" },
   { id: "history", label: "历史" },
   { id: "log", label: "决策日志" },
 ] as const;
 
 const history = ref<Card[]>([]);
 const decisions = ref<DecisionEntry[]>([]);
-const stats = ref<StatsInfo | null>(null);
+const { stats, activity, failed, now, refreshActivity } = useActivity();
+const codexGroup = ref<HTMLElement | null>(null);
+const projectInput = ref("");
+const projectBusy = ref(false);
+const projectError = ref("");
+let unlistenCodex: (() => void) | undefined;
+
+async function connect(project: string | null, showAll = false, showNames = false) {
+  projectBusy.value = true;
+  projectError.value = "";
+  try {
+    await api.codexSetProject(project, showAll, showNames);
+    projectInput.value = "";
+    await refreshActivity();
+  } catch (e) {
+    projectError.value = String(e);
+  } finally {
+    projectBusy.value = false;
+  }
+}
+
+async function changeScope(event: Event, names = false) {
+  const input = event.target as HTMLInputElement;
+  if (stats.value?.codexProject) {
+    const all = names || input.checked;
+    await connect(stats.value.codexProject, all, names && input.checked);
+    input.checked = (names ? stats.value?.codexShowNames : stats.value?.codexAllSessions) ?? false;
+  }
+}
 
 let msgTimer: ReturnType<typeof setTimeout> | null = null;
 let unlistenFocus: (() => void) | null = null;
@@ -50,7 +82,7 @@ async function loadAll() {
     keyStatus.value = await api.secretsTest();
     budget.value = await api.budgetInfo();
     facts.value = await api.factsGet();
-    stats.value = await api.statsInfo();
+    await refreshActivity();
     try {
       const ep = await api.endpointInfo();
       endpoint.value = ep.port ? `127.0.0.1:${ep.port}` : "未启动";
@@ -130,21 +162,6 @@ function fmtTime(ts: number) {
   return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-/** 相对时间:光给绝对时刻看不出"链路是不是早就断了" */
-function fmtAgo(ts: number) {
-  const s = Math.max(0, Math.floor(Date.now() / 1000) - ts);
-  if (s < 60) return `${s} 秒前`;
-  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
-  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
-  return `${Math.floor(s / 86400)} 天前`;
-}
-
-/** 超过 10 分钟没有新事件,链路基本可以判定为未接入 */
-const EVENT_STALE_SECS = 600;
-const eventStale = computed(
-  () => !stats.value?.lastEventIn || Date.now() / 1000 - stats.value.lastEventIn > EVENT_STALE_SECS,
-);
-
 const capsuleStateLabel: Record<string, string> = {
   idle: "圆点(idle)",
   active: "横幅(active)",
@@ -152,6 +169,12 @@ const capsuleStateLabel: Record<string, string> = {
 };
 
 onMounted(async () => {
+  unlistenCodex = await listen("settings:codex", async () => {
+    tab.value = "settings";
+    await nextTick();
+    codexGroup.value?.scrollIntoView({ block: "start" });
+    codexGroup.value?.focus({ preventScroll: true });
+  });
   await loadAll();
   await loadHistory();
   await loadDecisions();
@@ -166,6 +189,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  unlistenCodex?.();
   unlistenFocus?.();
   if (msgTimer) clearTimeout(msgTimer);
 });
@@ -178,6 +202,7 @@ onUnmounted(() => {
         v-for="t in tabs"
         :key="t.id"
         role="tab"
+        :aria-selected="tab === t.id"
         class="tab"
         :class="{ on: tab === t.id }"
         @click="tab = t.id"
@@ -190,6 +215,44 @@ onUnmounted(() => {
     <section v-if="tab === 'settings'" class="scroller">
       <div v-if="!s" class="empty">正在载入设置…</div>
       <div v-else class="form-body">
+      <fieldset class="group codex" ref="codexGroup" tabindex="-1">
+        <legend>Codex 本地接入</legend>
+        <div v-if="failed" class="row">
+          <span class="warn">暂时无法读取活动</span>
+          <button class="kvba-btn text" @click="refreshActivity">重试</button>
+        </div>
+        <template v-else-if="stats?.codexProject">
+          <div class="row">
+            <strong :class="{ live: activity.active }" role="status">{{ activity.title }}</strong>
+            <span v-if="!activity.sessions.length && activity.ago" class="hint">{{ activity.ago }}</span>
+            <button class="kvba-btn outlined disconnect" :disabled="projectBusy" @click="connect(null)">断开</button>
+          </div>
+          <SessionList v-if="activity.sessions.length || activity.recent.length" :sessions="activity.sessions" :recent="activity.recent" :project="activity.project" :now="now" />
+          <p>仅在下方仓库检查 Git 变更和生成卡片</p>
+          <code class="proj">{{ activity.project }}</code>
+          <p v-if="stats.codex.phase === 'unavailable'" class="warn">{{ activity.detail }}</p>
+          <label class="row scope">
+            <input type="checkbox" :checked="stats.codexAllSessions" :disabled="projectBusy"
+              @change="changeScope" />
+            <span>显示其他目录的主会话状态</span>
+          </label>
+          <label v-if="stats.codexAllSessions" class="row scope">
+            <input type="checkbox" :checked="stats.codexShowNames" :disabled="projectBusy"
+              @change="changeScope($event, true)" />
+            <span>显示这些项目的文件夹名</span>
+          </label>
+          <p>其他目录不显示完整路径或会话标题，不读对话正文，不生成卡片。断开会停止检测，保留已有记录。</p>
+        </template>
+        <template v-else-if="stats">
+          <p>连接一个 Git 仓库。在本机核对会话目录、回合和时间，跳过对话正文。回合结束后检查仓库变更。</p>
+          <form class="row" @submit.prevent="connect(projectInput.trim())">
+            <input class="ctrl" v-model="projectInput" aria-label="Git 仓库根目录" placeholder="粘贴 Git 仓库根目录的绝对路径" autocomplete="off" spellcheck="false" />
+            <button class="kvba-btn primary" :disabled="!projectInput.trim() || projectBusy">连接</button>
+          </form>
+        </template>
+        <p v-else>正在读取活动…</p>
+        <p class="warn" v-if="projectError" role="alert">{{ projectError }}</p>
+      </fieldset>
       <fieldset class="group">
         <legend>模型(直连用户自配 API,密钥本地加密)</legend>
         <label class="row">
@@ -255,30 +318,20 @@ onUnmounted(() => {
         <div class="row static"><span>本地端点</span><code>{{ endpoint }}</code></div>
         <div class="row static">
           <span>事件链路</span>
-          <span v-if="!stats?.eventsIngested" class="warn">
-            本次运行 0 条 —— 适配器未接入。Trae 需 设置 &gt; Hooks 里启用项目 Hook
-            (配置文件 .trae/hooks.json)并新开一个会话
-          </span>
-          <span v-else-if="eventStale" class="warn">
-            本次运行 {{ stats.eventsIngested }} 条,最近 {{ fmtAgo(stats.lastEventIn!) }}
-            —— 链路曾通后已静默,检查 Agent 是否还在动作
-          </span>
-          <span v-else>
-            本次运行 {{ stats.eventsIngested }} 条 · 最近 {{ fmtAgo(stats.lastEventIn!) }}(链路正常)
-          </span>
+          <span v-if="!stats">暂不可用</span>
+          <span v-else-if="!stats.eventsIngested">本次运行尚无新增事件</span>
+          <span v-else>本次运行 {{ stats.eventsIngested }} 条<template v-if="stats.lastEventIn"> · 最近接收于 {{ timeAgo(stats.lastEventIn, now) }}</template></span>
         </div>
-        <div class="row static"><span>活动项目</span><code class="proj">{{ stats?.activeProject || "—" }}</code></div>
+        <div class="row static"><span>活动项目</span><code class="proj">{{ projectName(stats?.activeProject) || "—" }}</code></div>
         <div class="row static">
           <span>胶囊态</span>
           <span>{{ capsuleStateLabel[stats?.capsuleState ?? "idle"] }}</span>
           <span class="hint">卡片已入队却看不见时,先看这里</span>
         </div>
         <div class="row static"><span>今日</span><span>发卡 {{ stats?.cardsCreated ?? 0 }} · 回答 {{ stats?.answers ?? 0 }} · 不满意 {{ stats?.unsatisfied ?? 0 }}<template v-if="(stats?.cardsCreated ?? 0) > 0"> · 回答率 {{ Math.round(stats!.todayAnswerRate) }}%</template></span></div>
-        <!-- 出稿来源:发卡数相同但含义完全不同。模板兜底不为 0 就说明 LLM 链路是坏的,
-             而上面那行「发卡 N」照样往上跳 —— 这个数存在的唯一理由就是让那张灯能证伪 -->
-        <div class="row static"><span>出稿来源</span><span>本地证据 {{ stats?.cardsEvidence ?? 0 }} · LLM {{ stats?.cardsLlm ?? 0 }} · 模板兜底 {{ stats?.cardsTemplate ?? 0 }}<template v-if="(stats?.cardsTemplate ?? 0) > 0"> · LLM 链路异常,详见日志与决策日志</template></span></div>
+        <div class="row static"><span>出稿来源</span><span>本地证据 {{ stats?.cardsEvidence ?? 0 }} · LLM {{ stats?.cardsLlm ?? 0 }} · 本地模板 {{ stats?.cardsTemplate ?? 0 }}</span></div>
         <div class="row static"><span>累计</span><span>发卡 {{ stats?.total.cardsCreated ?? 0 }} · 回答 {{ stats?.total.answers ?? 0 }} · 不满意 {{ stats?.total.unsatisfied ?? 0 }}<template v-if="(stats?.total.cardsCreated ?? 0) > 0"> · 回答率 {{ Math.round(stats!.total.answerRate) }}%</template><template v-if="(stats?.batched ?? 0) > 0"> · 攒批待发 {{ stats!.batched }}</template></span></div>
-        <div class="row static"><span>框架事实</span><span>{{ facts?.framework || "未生成(Agent 有动作后自动生成)" }}</span></div>
+        <div class="row static"><span>框架事实</span><span>{{ facts?.framework || "暂无记录" }}</span></div>
       </fieldset>
 
       <div class="save-row">
@@ -289,6 +342,8 @@ onUnmounted(() => {
       </div>
     </section>
 
+    <BriefingView v-else-if="tab === 'briefing'" />
+
     <!-- 历史 -->
     <section v-else-if="tab === 'history'" class="scroller history">
       <div v-if="!history.length" class="empty">还没有历史记录。回答过的卡片会出现在这里。</div>
@@ -298,8 +353,22 @@ onUnmounted(() => {
           <span class="h-time">{{ fmtTime(c.createdAt) }}</span>
         </div>
         <p class="h-text">{{ cardDisplayText(c) }}</p>
-        <p v-if="c.insight" class="h-answer">建议：{{ c.insight.suggestedAction }}</p>
-        <p class="h-answer">你的答复:{{ c.answer || "—" }}</p>
+        <template v-if="c.review">
+          <p class="h-answer">{{ c.review.items[0]?.impact }}</p>
+          <p class="h-answer">验证方法 · {{ c.review.items[0]?.check }}</p>
+          <details v-if="c.review.items.length > 1" class="h-answer">
+            <summary>另外 {{ c.review.items.length - 1 }} 项变化</summary>
+            <div v-for="item in c.review.items.slice(1)" :key="item.title" class="h-text">
+              <strong>{{ item.title }}</strong>
+              <p>{{ item.impact }}</p>
+              <p>验证方法 · {{ item.check }}</p>
+            </div>
+          </details>
+        </template>
+        <template v-else>
+          <p v-if="c.insight" class="h-answer">建议 · {{ c.insight.suggestedAction }}</p>
+          <p class="h-answer">你的答复 · {{ c.answer || "—" }}</p>
+        </template>
         <template v-if="c.optimizedPrompt && c.optimizedPrompt !== PROMPT_PENDING_MARK">
           <div class="h-prompts">
             <code class="h-prompt">{{ c.optimizedPrompt }}</code>
@@ -347,6 +416,9 @@ onUnmounted(() => {
   border-bottom: 2px solid transparent;
   transition: color var(--dur-2) var(--ease-out), border-color var(--dur-2) var(--ease-out);
 }
+@media (max-width: 380px) {
+  .tab { padding-inline: 7px; }
+}
 .tab.on {
   color: var(--md-primary);
   border-bottom-color: var(--md-primary);
@@ -366,10 +438,24 @@ onUnmounted(() => {
   gap: 14px;
 }
 .group {
+  min-width: 0;
   border: 1px solid var(--md-outline-variant);
   border-radius: var(--r-m);
   padding: 12px 14px 14px;
 }
+.codex { scroll-margin-top: 14px; }
+.codex p, .codex .proj {
+  display: block;
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  margin-top: 6px;
+}
+.codex .row { margin-top: 6px; }
+.codex .ctrl { min-width: 0; }
+.codex .live { color: var(--md-secondary); }
+.codex .scope { margin-top: 12px; cursor: pointer; }
+.scope input { width: 16px; height: 16px; accent-color: var(--md-secondary); }
+.disconnect { margin-left: auto; font-size: var(--fs-sm); height: 30px; }
 legend {
   padding: 0 6px;
   font-size: var(--fs-sm);

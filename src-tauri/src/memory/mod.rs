@@ -193,7 +193,7 @@ fn publish_facts(state: &Arc<AppState>, pdir: &Path, project_path: &str, mut fac
     }
     crate::state::emit(
         &state.app,
-        "facts.updated",
+        "facts:updated",
         &serde_json::json!({ "ok": true }),
     );
 }
@@ -207,6 +207,7 @@ pub fn kick_facts_for_active(state: &Arc<AppState>) {
             .as_ref()
             .and_then(|key| core.projects.get(key))
             .and_then(|live| live.events.back())
+            .filter(|e| e.emitter != crate::codex::EMITTER)
             .map(|e| e.project_path.clone())
     };
     if let Some(p) = path {

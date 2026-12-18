@@ -31,6 +31,8 @@ pub fn agent_family(emitter: &str) -> &str {
 pub const EVENT_TYPES: &[&str] = &[
     "tool.completed",
     "tool.started",
+    "turn.started",
+    "turn.aborted",
     "turn.ended",
     "message.updated",
     "session.ended",
@@ -119,6 +121,11 @@ pub fn hash_event(e: &NormalizedEvent) -> String {
 /// emitter，避免两个无 session 的适配器互相吞掉收口信号。
 /// 文件名只取 basename,避免一边给绝对路径、一边给相对路径。
 pub fn content_fingerprint(e: &NormalizedEvent) -> String {
+    // Local Codex records carry a stable id per session/turn/phase. Two short
+    // turns with empty excerpts can legitimately end within the same second.
+    if e.emitter == crate::codex::EMITTER {
+        return format!("codex-local:{}", e.id);
+    }
     let mut files: Vec<&str> = e.excerpt.files.iter().map(|f| base_name(f)).collect();
     files.sort_unstable();
     files.dedup();
@@ -191,6 +198,26 @@ impl EventStore {
         let fp = content_fingerprint(&ev);
         {
             let mut core = state.core.blocking_lock();
+            // When local Codex observation is enabled, a legacy notify hook
+            // cannot bypass the project filter or duplicate a completion.
+            if core.settings.codex_project.is_some()
+                && ev.emitter != crate::codex::EMITTER
+                && agent_family(&ev.emitter) == "codex"
+            {
+                return Ok(None);
+            }
+            if ev.emitter == crate::codex::EMITTER
+                && (core.settings.codex_project.as_deref() != Some(ev.project_path.as_str())
+                    || core.projects.get(&key).is_some_and(|p| {
+                        p.events
+                            .iter()
+                            .any(|old| old.emitter == ev.emitter && old.id == ev.id)
+                    }))
+            {
+                // The project may have been disconnected while polling. A restart
+                // during an open turn also must not publish the same start twice.
+                return Ok(None);
+            }
             if seen_or_record(&mut core.recent_event_fp, ev.ts, &fp) {
                 log::debug!("忽略重复事件(指纹={fp}):emitter={}", ev.emitter);
                 return Ok(None);
@@ -221,6 +248,7 @@ impl EventStore {
         // 落盘失败不影响内存窗口(下次摄入会整体重写)
         let dir = state.ensure_project_dir(&ev.project_path);
         let _ = Self::persist_rolling(&dir, &ev.project_path, state);
+        crate::state::emit(&state.app, "activity:changed", &());
         Ok(Some(ev))
     }
 

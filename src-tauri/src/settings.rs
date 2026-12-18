@@ -27,6 +27,12 @@ pub struct Settings {
     pub dock_y: Option<i64>,
     /// 胶囊是否隐藏(仅托盘)
     pub capsule_hidden: bool,
+    /// Opt-in, exact Git root. Only the dedicated settings command can change it.
+    pub codex_project: Option<String>,
+    /// Status only. Never import another project's events, changes or text.
+    pub codex_all_sessions: bool,
+    /// A separate opt-in for the last directory component of status-only rows.
+    pub codex_show_names: bool,
 }
 
 impl Default for Settings {
@@ -42,6 +48,9 @@ impl Default for Settings {
             dock_x: None,
             dock_y: None,
             capsule_hidden: false,
+            codex_project: None,
+            codex_all_sessions: false,
+            codex_show_names: false,
         }
     }
 }
@@ -133,6 +142,8 @@ pub fn settings_put(
     apply_autostart(state.app.clone(), core.settings.autostart);
 
     let _ = save_settings(&dir, &core.settings);
+    drop(core);
+    crate::state::emit(&state.app, "activity:changed", &());
     Ok(())
 }
 

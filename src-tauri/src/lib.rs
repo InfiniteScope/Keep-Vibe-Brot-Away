@@ -1,5 +1,7 @@
 //! KVBA 核心库入口:Tauri 应用装配(托盘、悬浮胶囊窗口、模块装配)
 
+mod briefing;
+mod codex;
 pub mod cognition_store;
 pub mod crypto;
 pub mod events;
@@ -8,6 +10,7 @@ pub mod http;
 pub mod insight;
 pub mod llm;
 pub mod memory;
+mod practice;
 pub mod queue;
 pub mod settings;
 pub mod state;
@@ -48,10 +51,24 @@ pub fn run() {
             // 启动本地 HTTP 摄入服务(127.0.0.1 随机端口 + 随机 token)
             crate::http::start_server(handle);
 
+            let keys: Vec<_> = state_arc
+                .core
+                .blocking_lock()
+                .projects
+                .keys()
+                .cloned()
+                .collect();
+            for key in keys {
+                state_arc
+                    .briefings
+                    .schedule(&key, state_arc.data_dir.join("projects").join(&key));
+            }
+
             // 为"重启前已有事件、但 facts 还没生成"的活动项目补一次 facts:
             // 只在事件流入时 kick 会让 Agent 闲置期的项目永远拿不到记忆,
             // 主题恒为 framework-unknown → 知识卡每次同一句话 → 被正文去重全部挡死
             crate::memory::kick_facts_for_active(&state_arc);
+            crate::codex::start(state_arc.clone());
 
             // 定位胶囊窗口(默认右缘中部)
             crate::windows::initial_position(handle);
@@ -80,7 +97,16 @@ pub fn run() {
             crate::windows::settings_open,
             crate::settings::settings_get,
             crate::settings::settings_put,
+            crate::codex::codex_set_project,
+            crate::practice::practice_questions,
+            crate::workunit::review::review_worktree,
+            crate::briefing::briefing_projects,
+            crate::briefing::briefing_view,
+            crate::briefing::briefing_preview,
+            crate::briefing::briefing_apply,
+            crate::briefing::briefing_query,
             crate::queue::queue_listen,
+            crate::queue::queue_mark_read,
             crate::queue::queue_answer,
             crate::queue::queue_dismiss,
             crate::queue::queue_mute_theme,

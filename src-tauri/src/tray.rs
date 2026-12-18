@@ -21,7 +21,7 @@ pub fn quit_app(app: tauri::AppHandle) {
 
 pub fn build_tray(app: &tauri::AppHandle) -> anyhow::Result<()> {
     let menu = Menu::new(app)?;
-    let tip = MenuItem::with_id(app, "tray-tip", "来一道", true, None::<&str>)?;
+    let tip = MenuItem::with_id(app, "tray-tip", "来一道题", true, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "tray-toggle", "隐藏胶囊", true, None::<&str>)?;
     let pause = MenuItem::with_id(app, "tray-pause", "暂停提问", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "tray-settings", "打开设置…", true, None::<&str>)?;
@@ -37,10 +37,7 @@ pub fn build_tray(app: &tauri::AppHandle) -> anyhow::Result<()> {
         .show_menu_on_left_click(false)
         .tooltip("KVBA 项目伴读")
         .on_menu_event(move |app, event| match event.id().as_ref() {
-            "tray-tip" => {
-                let state = app_state(app);
-                crate::http::pipeline_run(&state, true);
-            }
+            "tray-tip" => crate::windows::show_panel_mode(app, "practice"),
             "tray-toggle" => {
                 let state = app_state(app);
                 let hidden = state.core.blocking_lock().capsule_hidden;
@@ -66,6 +63,7 @@ pub fn build_tray(app: &tauri::AppHandle) -> anyhow::Result<()> {
                     paused
                 };
                 // 菜单文案随状态翻转
+                crate::state::emit(app, "activity:changed", &());
                 let _ = pause_item.set_text(if paused {
                     "恢复提问"
                 } else {

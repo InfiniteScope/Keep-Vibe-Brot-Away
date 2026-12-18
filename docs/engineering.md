@@ -1,6 +1,6 @@
 # 工程指南
 
-> 状态：Current ｜ 受众：贡献者与维护者 ｜ 权威范围：长期工程规则、验证命令、CI 与发布 ｜ 最近核对：2026-11-08
+> 状态：Current ｜ 受众：贡献者与维护者 ｜ 权威范围：长期工程规则、验证命令、CI 与发布 ｜ 最近核对：2026-12-15
 
 ## 开始修改前
 
@@ -50,6 +50,10 @@ npm install
 npm run build
 ```
 
+若本机已有可供 Node 加载的 `playwright` 和 Chromium，可在构建后运行 `node --test tests/capsule.cjs`。Windows 使用已安装的 Edge 时可在该终端先设置 `$env:KVBA_BROWSER = "msedge"`。测试拦截浏览器请求，仅加载本地构建产物和模拟的桌面命令，覆盖浅色与深色、跨目录计数、名称开关、近期状态、查看变化及依据、Git 出错重试、已读、队列满时的独立练习和键盘答题。
+
+变更目录用实际面板尺寸 344 × 452 检查长标题、当前项、直接跳转、返回正文和切换时收起旧依据。单项不显示目录。预览应无写入，队列卡点一次「已读」只应产生一次 `queue_mark_read`。
+
 Rust 主程序：
 
 ```powershell
@@ -59,6 +63,27 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 Pop-Location
 ```
+
+Windows 可在独立进程验证 Codex 本地接入。测试使用临时工作区和两个目录的虚构主会话，在真实 Tauri 事件总线上核对活动、回合结束、Git 变更与发卡。另一目录的活动和旧版通知均不能生成项目事件或卡片。用「已读」归档后复用相同工作区再完成一次回合，第二次应有新工作单元，但没有新卡或满意度反馈。
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::windows_repository_to_card -- --ignored --nocapture
+```
+
+只有在用户明确授权、当前仓库有正在进行的 Codex 回合时，才运行下列只读核对。它要求检测到当前仓库的实际活动并成功读取该仓库的 Git 变更，只报告状态和数量，不写入 KVBA 生产目录。另有跨目录状态授权时可为测试进程设置 `KVBA_VERIFY_ALL_STATUS=1`。另有名称授权时可再设置 `KVBA_VERIFY_SHOW_NAMES=1`，只报告具有名称的行数。
+
+```powershell
+$env:KVBA_VERIFY_CODEX_PROJECT = (Get-Location).Path
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::live_project_metadata -- --ignored --nocapture
+```
+
+在上述授权范围内，若本仓库有可投递的工作区变更，Windows 还可以复核从两个虚构主会话到真实 Git 变更卡的流程。测试限定当前源码仓库，用临时目录保存会话、队列、历史和认知数据，检查其他目录不会创建项目。工作区干净或只有被过滤的变更时不适用。
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::windows_readonly_worktree_to_card -- --ignored --exact --nocapture
+```
+
+普通单测 `reopening_a_compacted_turn_uses_the_real_start_not_the_repeated_context` 用大于回溯窗口的合成记录复现长回合。应用重启后，列表开始时间和事件时间必须一致，后续上下文记录只能更新最后活动时间。另见[简报与变更卡的独立历史回放](briefings.md#本地-codex-变更卡的独立回放)。
 
 Claude Code Rust 适配器：
 
@@ -102,6 +127,7 @@ rg -n "work-units\.json|insights\.json|P0|P1|KVBA_DATA_DIR|72 项|三 Agent" REA
 - opencode 插件副本一致性、独立严格 TypeScript 检查。
 - Trae 钩子语法与示例 JSON。
 - Windows、Ubuntu、macOS 上两个 Rust 工程的 rustfmt、Clippy `-D warnings` 和单元测试。
+- Windows 在单独进程运行 Codex 虚构会话到 Git 证据卡片的集成测试，验证 Tauri 窗口通知实际送达。CI 不读取真实会话。
 
 PR 交付前应等待所有必需检查完成，不能用单个平台本地通过代替矩阵结果。
 

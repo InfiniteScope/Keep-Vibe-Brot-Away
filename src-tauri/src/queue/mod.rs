@@ -48,6 +48,8 @@ pub struct Card {
     /// 新架构的领域产物旁挂在兼容卡片上；旧 queue/history JSON 缺失时仍可读取。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub insight: Option<crate::insight::Insight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<crate::workunit::review::Page>,
 }
 
 /// 主题冷却矩阵条目
@@ -156,6 +158,7 @@ pub fn build_card(
         optimized_prompt: String::new(),
         project_path,
         insight: None,
+        review: None,
     }
 }
 
@@ -206,7 +209,7 @@ pub fn insert_card(
             // 替换最旧的一张 pending(队列按创建顺序入队,队首即最旧)
             if let Some(mut old_card) = core.queue.iter().find(|c| c.status == "pending").cloned() {
                 old_card.status = "dismissed".into();
-                emit("card.dismissed", &old_card);
+                emit("card:dismissed", &old_card);
                 // 被替换的卡同样归档进历史,避免只改状态留在队列、重启后静默丢失
                 archive_card(core, old_card);
             }
@@ -221,7 +224,7 @@ pub fn insert_card(
     core.stats.roll_to_today();
     core.stats.cards_created += 1;
     core.queue.push_back(card.clone());
-    emit("card.new", &card);
+    emit("card:new", &card);
     InsertOutcome::Inserted
 }
 
@@ -280,7 +283,7 @@ pub fn spawn_maintenance(handle: &tauri::AppHandle) {
                 for mut card in expired {
                     card.status = "dismissed".into();
                     changed = true;
-                    crate::state::emit(&app, "card.dismissed", &card);
+                    crate::state::emit(&app, "card:dismissed", &card);
                     archive_card(&mut core, card);
                 }
                 // 引用文件被"再次"修改 → 已过时。
@@ -312,7 +315,7 @@ pub fn spawn_maintenance(handle: &tauri::AppHandle) {
                 for (mut card, _) in stale_cards {
                     card.status = "stale".into();
                     changed = true;
-                    crate::state::emit(&app, "card.updated", &card);
+                    crate::state::emit(&app, "card:updated", &card);
                     archive_card(&mut core, card);
                 }
                 if changed {
@@ -344,6 +347,9 @@ fn set_status_and_finish(
         if c.status != "pending" {
             return Err(anyhow::anyhow!("卡片已处理:{}", c.status));
         }
+        if c.review.is_some() {
+            return Err(anyhow::anyhow!("项目变化只需标记已读。"));
+        }
         c.status = status.into();
         c.answer = answer.clone();
         // 只有审查卡值得生成"下一轮优化提示词";上层据占位符判断是否触发异步生成
@@ -369,7 +375,7 @@ fn set_status_and_finish(
         .get_mut(&crate::state::project_key(&card.project_path))
     {
         // 知情度回答 → 记入项目事实(用户亲口回答,优先级最高)
-        if card.kind == "awareness" && !answer.is_empty() {
+        if card.kind == "awareness" && status == "answered" && !answer.is_empty() {
             let entry = format!("用户回答(知情度):{answer}");
             if let Some(facts) = live.facts.as_mut() {
                 if !facts.awareness_facts.contains(&entry) {
@@ -396,7 +402,7 @@ fn set_status_and_finish(
     crate::state::save_core_locked(&state.data_dir, &core);
     drop(core);
 
-    crate::state::emit(&state.app, "card.updated", &card);
+    crate::state::emit(&state.app, "card:updated", &card);
     Ok(card)
 }
 
@@ -410,6 +416,28 @@ pub fn queue_listen(state: tauri::State<'_, Arc<AppState>>) -> Vec<Card> {
         .filter(|c| c.status == "pending")
         .cloned()
         .collect()
+}
+
+#[tauri::command]
+pub fn queue_mark_read(
+    state: tauri::State<'_, Arc<AppState>>,
+    card_id: String,
+) -> Result<(), &'static str> {
+    // Reading a factual update expresses no preference and must not train
+    // cooldowns, trigger a prompt, change answer counts or write project facts.
+    let mut core = state.core.blocking_lock();
+    let mut card = core
+        .queue
+        .iter()
+        .find(|c| c.id == card_id && c.status == "pending" && c.review.is_some())
+        .cloned()
+        .ok_or("该变更卡已处理或已过期。")?;
+    card.status = "read".to_owned();
+    archive_card(&mut core, card.clone());
+    crate::state::save_core_locked(&state.data_dir, &core);
+    drop(core);
+    crate::state::emit(&state.app, "card:updated", &card);
+    Ok(())
 }
 
 #[tauri::command]
@@ -480,7 +508,7 @@ pub fn queue_answer(
                 }
                 let mut updated = pending_card.clone();
                 updated.optimized_prompt = prompt;
-                crate::state::emit(&state.app, "prompt.generated", &updated);
+                crate::state::emit(&state.app, "prompt:generated", &updated);
             }
         });
     }
@@ -567,6 +595,7 @@ pub fn push_insight_card(
     insight: &crate::insight::Insight,
     ref_event_id: String,
     project_path: String,
+    review: Option<crate::workunit::review::Page>,
 ) -> Option<InsertOutcome> {
     let mut ref_files = Vec::new();
     for evidence in &insight.evidence {
@@ -579,7 +608,23 @@ pub fn push_insight_card(
             break;
         }
     }
-    let theme = format!("workunit-{}", insight.kind.as_str());
+    let theme = if let Some(page) = &review {
+        let seed = serde_json::to_vec(
+            &page
+                .items
+                .iter()
+                .map(|item| &item.title)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or_default();
+        format!(
+            "changes-{}-{}",
+            crate::state::project_key(&project_path),
+            &blake3::hash(&seed).to_hex()[..16]
+        )
+    } else {
+        format!("workunit-{}", insight.kind.as_str())
+    };
     let card = Card {
         id: uuid::Uuid::new_v4().to_string(),
         // Keep the legacy type union stable. Vue reads insight.type for the
@@ -587,10 +632,14 @@ pub fn push_insight_card(
         kind: "tips".into(),
         severity: insight.risk_level.card_severity().into(),
         text: insight.conclusion.chars().take(120).collect(),
-        options: PENDING_OPTIONS
-            .iter()
-            .map(|value| value.to_string())
-            .collect(),
+        options: if review.is_some() {
+            vec!["已读".into()]
+        } else {
+            PENDING_OPTIONS
+                .iter()
+                .map(|value| value.to_string())
+                .collect()
+        },
         theme: theme.clone(),
         ref_files,
         ref_event_id,
@@ -600,6 +649,7 @@ pub fn push_insight_card(
         optimized_prompt: String::new(),
         project_path,
         insight: Some(insight.clone()),
+        review,
     };
     let interrupt = matches!(
         insight.risk_level,
@@ -680,6 +730,7 @@ mod tests {
             optimized_prompt: String::new(),
             project_path: "C:/proj/foo".into(),
             insight: None,
+            review: None,
         }
     }
 
@@ -895,6 +946,7 @@ mod tests {
             id: "ins_1".into(),
             work_unit_id: "wu_1".into(),
             kind: crate::insight::InsightType::Decision,
+            risk_signals: vec![],
             conclusion: "confirm dependency".into(),
             evidence: vec![crate::insight::Evidence {
                 kind: crate::insight::EvidenceKind::File,

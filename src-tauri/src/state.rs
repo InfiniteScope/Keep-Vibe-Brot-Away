@@ -15,7 +15,8 @@
 //! └─ projects/<sha256(path)[..16]>/
 //!    ├─ events.log        归一化事件滚动日志(JSONL,最近 200 条)
 //!    ├─ facts.json        项目全局记忆(≤50KB)
-//!    └─ cognition.json    WorkUnit + Insight 单一原子快照
+//!    ├─ cognition.json    WorkUnit + Insight 单一原子快照
+//!    └─ briefings.json    简报、独立授权与投递记录
 //! ```
 //!
 //! `work-units.json` / `insights.json` 仅作为 v0.2.0 迁移输入保留，不再写入。
@@ -175,6 +176,7 @@ pub struct Core {
     /// 本次进程累计成功摄入的事件条数(不含被内容判重丢弃的):
     /// 只给 `last_event_in` 无法区分"链路通了但 Agent 闲置"与"一条都没进来"
     pub events_ingested: u64,
+    pub(crate) codex: crate::codex::Activity,
     /// 被暂停(设置) / 胶囊隐藏标记
     pub paused: bool,
     pub capsule_hidden: bool,
@@ -280,6 +282,7 @@ impl Core {
             budget_toast_shown: false,
             last_event_in: None,
             events_ingested: 0,
+            codex: Default::default(),
             paused: false,
             capsule_hidden: false,
             capsule_state: "idle".into(),
@@ -296,6 +299,7 @@ impl Core {
 
 /// 全局应用状态(Tauri manage 的是一份 Arc,供命令与 HTTP 任务共享)
 pub struct AppState {
+    pub(crate) briefings: Arc<crate::briefing::Briefings>,
     pub core: CoreLock,
     pub data_dir: PathBuf,
     pub app: tauri::AppHandle,
@@ -310,10 +314,14 @@ pub struct AppState {
 
 impl AppState {
     pub fn init(app: &tauri::AppHandle) -> anyhow::Result<Arc<Self>> {
-        let data_dir = app.path().app_data_dir()?;
+        Self::init_in(app, app.path().app_data_dir()?)
+    }
+
+    pub(crate) fn init_in(app: &tauri::AppHandle, data_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&data_dir)?;
 
         let state = Arc::new(Self {
+            briefings: Arc::default(),
             // 设置与各持久化文件统一由 load_persisted 载入,此处只建空壳
             core: CoreLock::from(Core::empty(Settings::default())),
             data_dir,
@@ -357,7 +365,9 @@ impl AppState {
 
 /// 引擎向窗口广播事件的统一入口(保持事件名集中管理)
 pub fn emit(app: &tauri::AppHandle, event: &str, payload: &impl Serialize) {
-    let _ = app.emit(event, payload);
+    if let Err(error) = app.emit(event, payload) {
+        log::warn!("窗口事件 {event} 发送失败，{error}");
+    }
 }
 
 /// 管线快照(仅在 pipeline 内部使用;字段由同步段填充后逐段消费)
@@ -713,6 +723,13 @@ pub struct StatsTotals {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatsInfo {
+    pub(crate) codex: crate::codex::Activity,
+    pub codex_project: Option<String>,
+    pub codex_all_sessions: bool,
+    pub codex_show_names: bool,
+    pub codex_check: Option<&'static str>,
+    pub paused: bool,
+    pub last_agent: Option<String>,
     pub last_event_in: Option<i64>,
     /// 本次进程摄入的事件条数(诊断"适配器到底通没通")
     pub events_ingested: u64,
@@ -755,18 +772,23 @@ pub fn stats_info(state: tauri::State<'_, Arc<AppState>>) -> StatsInfo {
         );
     }
     // 活动项目路径:取该项目窗口内最近事件的原始路径(内存中不单独存,故回查事件)
-    let active_project = core
+    let last = core
         .active_project
         .as_ref()
         .and_then(|key| core.projects.get(key))
-        .and_then(|live| live.events.back())
-        .map(|e| e.project_path.clone())
-        .unwrap_or_default();
+        .and_then(|live| live.events.back());
     let s = &core.stats;
     StatsInfo {
+        codex: core.codex.clone(),
+        codex_project: core.settings.codex_project.clone(),
+        codex_all_sessions: core.settings.codex_all_sessions,
+        codex_show_names: core.settings.codex_show_names,
+        codex_check: crate::codex::last_check(&core),
+        paused: core.paused,
+        last_agent: last.map(|ev| crate::events::agent_family(&ev.emitter).to_owned()),
         last_event_in: core.last_event_in,
         events_ingested: core.events_ingested,
-        active_project,
+        active_project: last.map(|e| e.project_path.clone()).unwrap_or_default(),
         capsule_state: core.capsule_state.clone(),
         cards_created: s.cards_created,
         answers: s.answers,

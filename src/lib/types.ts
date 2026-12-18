@@ -26,7 +26,22 @@ export interface Insight {
   importance: string;
   suggestedAction: string;
   riskLevel: RiskLevel;
+  riskSignals?: ("externalApi" | "errorPath" | "todo")[];
   confidence: number;
+}
+
+export interface ChangeReview {
+  fileCount: number;
+  comparedTo: number | null;
+  initial?: boolean;
+  examples?: { path: string; detail: string }[];
+  items: {
+    kind: string;
+    title: string;
+    impact: string;
+    check: string;
+    sources: { path: string; line: number | null; detail: string }[];
+  }[];
 }
 
 export interface Card {
@@ -39,14 +54,18 @@ export interface Card {
   refFiles: string[];
   refEventId: string;
   createdAt: number;
-  status: "pending" | "answered" | "dismissed" | "stale";
+  status: "pending" | "answered" | "dismissed" | "stale" | "read";
   answer: string;
   optimizedPrompt: string;
   projectPath: string;
   insight?: Insight;
+  review?: ChangeReview;
 }
 
 export interface Settings {
+  codexProject: string | null;
+  codexAllSessions: boolean;
+  codexShowNames: boolean;
   provider: "openai" | "google" | "anthropic";
   model: string;
   baseUrl: string | null;
@@ -95,8 +114,39 @@ export interface EndpointInfo {
 /** 胶囊前端状态机(与 Rust Core.capsule_state 取值一致) */
 export type CapsuleState = "idle" | "active" | "popup";
 
+export interface SessionStatus {
+  linked: boolean;
+  projectName?: string;
+  phase: "active" | "quiet" | "ended" | "interrupted";
+  startedAt: number;
+  lastActivityAt: number;
+}
+
+export interface PracticeSet {
+  project: string | null;
+  questions: {
+    prompt: string;
+    choices: [string, string, string];
+    correct: number;
+    explanation: string;
+    source: string;
+  }[];
+}
+
 /** 运行统计(§1.5 成功度量本地埋点):当日计数 + 历史累计 */
 export interface StatsInfo {
+  codexProject: string | null;
+  codexAllSessions: boolean;
+  codexShowNames: boolean;
+  codexCheck: "checking" | "gitError" | "clean" | "delivered" | "filtered" | "noFinding" | "unchanged" | null;
+  codex: {
+    phase: "waiting" | "active" | "quiet" | "ended" | "interrupted" | "unavailable";
+    lastActivityAt: number | null;
+    sessions: SessionStatus[];
+    recent: SessionStatus[];
+  };
+  paused: boolean;
+  lastAgent: string | null;
   lastEventIn: number | null;
   /** 本次进程累计摄入事件数:区分"链路通了但 Agent 闲置"与"一条都没进来" */
   eventsIngested: number;
