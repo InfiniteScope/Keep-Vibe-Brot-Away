@@ -21,6 +21,7 @@ fn default_channels_are_off() {
 
 pub(super) fn unit(n: usize, path: &str) -> WorkUnit {
     let mut u = WorkUnit {
+        executions: Vec::new(),
         id: format!("wu_{n:016x}"),
         project_id: format!("proj_{KEY}"),
         session_id: "session".into(),
@@ -80,6 +81,7 @@ fn ingestion_to_all_three_renderers_uses_fact_allowlist() {
     let project_path = format!("C:/private/{SECRET}");
     let key = crate::state::project_key(&project_path);
     let event = NormalizedEvent {
+        execution: None,
         schema: SCHEMA.into(),
         id: format!("e-{SECRET}"),
         emitter: "codex".into(),
@@ -781,6 +783,7 @@ fn windows_ingest_to_rss() {
         let url = format!("http://127.0.0.1:{}/kvba/events", endpoint.port);
         for (n, kind) in ["tool.completed", "turn.ended", "turn.ended"].iter().enumerate() {
             let event = NormalizedEvent {
+                execution: None,
                 schema: SCHEMA.into(),
                 id: if n == 0 { "tool".into() } else { "end".into() },
                 project_path: path.into(),

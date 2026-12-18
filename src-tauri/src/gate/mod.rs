@@ -268,6 +268,7 @@ mod tests {
                 line_delta,
                 ..Default::default()
             },
+            execution: None,
         }
     }
 

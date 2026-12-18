@@ -139,6 +139,7 @@ fn restart_replays_only_session_times_and_preserves_the_active_deadline() {
     let p = project_for(&initial, &dir, &snap(vec![work]));
     let service = Arc::new(Briefings::default());
     let events = [now - 700, now - 200].map(|ts| NormalizedEvent {
+        execution: None,
         schema: SCHEMA.into(),
         id: ts.to_string(),
         event_type: "turn.started".into(),

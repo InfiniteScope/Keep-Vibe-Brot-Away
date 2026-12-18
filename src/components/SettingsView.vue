@@ -98,14 +98,15 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
     </nav>
 
     <!-- 设置 -->
-    <section v-if="tab === 'settings'" class="scroller stack scrolling">
+    <section v-if="tab === 'settings'" class="pane stack">
+      <div class="scroller stack scrolling">
       <div v-if="!s || !data" class="empty">
         {{ loadError || "正在载入设置…" }}
         <button v-if="loadError" class="text" @click="loadAll()">重试</button>
       </div>
       <div v-else class="form-body stack">
-      <fieldset class="group codex" ref="codexGroup" tabindex="-1">
-        <legend>Codex 本地接入</legend>
+      <section class="group codex" ref="codexGroup" tabindex="-1">
+        <h2 class="group-title">Codex 本地接入</h2>
         <div v-if="failed" class="row">
           <span class="warn">暂时无法读取活动</span>
           <button class="text" @click="refreshActivity">重试</button>
@@ -137,9 +138,9 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
         </template>
         <p v-else>正在读取活动…</p>
         <p class="warn" v-if="projectError" role="alert">{{ projectError }}</p>
-      </fieldset>
-      <fieldset class="group">
-        <legend>模型(直连用户自配 API,密钥本地加密)</legend>
+      </section>
+      <section class="group">
+        <h2 class="group-title">模型(直连用户自配 API,密钥本地加密)</h2>
           <label class="row"><span>Provider</span>
             <select v-model="s.provider" class="ctrl">
               <option v-for="(label, id) in providers" :key="id" :value="id">{{ label }}</option>
@@ -153,10 +154,10 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
             :placeholder="data.providers.includes(s.provider) ? '已保存(留空=不改)' : '粘贴 API Key'" />
         </label>
         <p class="hint" v-if="data.providers.length">已配置 {{ data.providers.join("、") }}</p>
-      </fieldset>
+      </section>
 
-      <fieldset class="group">
-        <legend>成本与行为</legend>
+      <section class="group">
+        <h2 class="group-title">成本与行为</h2>
         <label class="row">
           <span>每日 LLM 调用上限</span>
           <input v-model.number="s!.dailyBudget" type="number" min="1" step="1" class="ctrl narrow" />
@@ -167,10 +168,10 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
           <input v-model="s![field]" type="checkbox" class="switch" />
           <span class="hint" v-if="field === 'p0ReplaceQueue'">(默认关)</span>
         </label>
-      </fieldset>
+      </section>
 
-      <fieldset class="group">
-        <legend>运行状态</legend>
+      <section class="group">
+        <h2 class="group-title">运行状态</h2>
         <div class="row"><span>本地端点</span><code>{{ data.endpoint }}</code></div>
         <div class="row">
           <span>事件链路</span>
@@ -187,13 +188,14 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
         <div class="row"><span>出稿来源</span><span>本地证据 {{ stats?.cardsEvidence ?? 0 }} · LLM {{ stats?.cardsLlm ?? 0 }} · 本地模板 {{ stats?.cardsTemplate ?? 0 }}</span></div>
         <div class="row"><span>累计</span><span>{{ summary(stats?.total) }}<template v-if="stats?.batched"> · 攒批待发 {{ stats.batched }}</template></span></div>
         <div class="row"><span>框架事实</span><span>{{ data.facts?.framework || "暂无记录" }}</span></div>
-      </fieldset>
+      </section>
 
-      <div class="save-row line">
+      </div>
+      </div>
+      <div v-if="s && data" class="save-row line">
         <button class="primary" :disabled="saving" @click="save()">保存</button>
         <button class="outlined" :disabled="saving" @click="save(true)">测试连接</button>
         <Transition name="fade"><span v-if="savedMsg" class="saved">{{ savedMsg }}</span></Transition>
-      </div>
       </div>
     </section>
 
@@ -249,24 +251,26 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
 <style scoped>
 .tab, .row, .ctrl, .h-text, .d-reason { font-size: var(--fs-md); }
 .tab, .hint, .empty, .h-time, .d-score, .d-time, .d-branch { color: var(--subtle); }
-.tab.on, legend, .saved, .d-level { color: var(--primary); }
+.tab.on, .saved, .d-level { color: var(--primary); }
 .group, .codex .ctrl, .ctrl { min-width: 0; }
-.disconnect, legend, .hint, .empty, .h-time, .h-answer, .copy-btn, .d-level, .d-verdict, .d-score, .d-time, .d-branch {
+.disconnect, .group-title, .hint, .empty, .h-time, .h-answer, .copy-btn, .d-level, .d-verdict, .d-score, .d-time, .d-branch {
   font-size: var(--fs-sm);
 }
 .settings { height: 100vh; background: var(--surface); }
 .tabs { padding: 10px 14px 0; border-bottom: 1px solid var(--divider); }
 .tab {
-  padding: 8px 14px; font-weight: 500; border-bottom: 2px solid transparent;
+  padding: 8px 16px; font-weight: 500; border-bottom: 2px solid transparent;
   transition: color var(--dur-2) var(--ease-out), border-color var(--dur-2) var(--ease-out);
 }
 @media (max-width: 380px) {
   .tab { padding-inline: 7px; }
 }
-.tab.on { border-bottom-color: var(--primary); }
-.scroller { padding: 14px; gap: 14px; }
+.tab:hover { color: var(--ink); }
+.tab.on { color: var(--primary); font-weight: 600; border-bottom-color: var(--primary); }
+.pane { flex: 1; min-height: 0; }
+.scroller { min-height: 0; padding: 14px; gap: 14px; }
 .form-body { gap: 14px; }
-.group { border: 1px solid var(--divider); border-radius: var(--r-m); padding: 12px 14px 14px; }
+.group { border: 1px solid var(--divider); border-radius: var(--r-l); padding: 12px 16px 14px; background: var(--surface); }
 .codex { scroll-margin-top: 14px; }
 .codex p, .codex .proj { display: block; font-size: var(--fs-sm); line-height: 1.6; margin-top: 6px; }
 .codex .row { margin-top: 6px; }
@@ -274,19 +278,52 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
 .codex .scope { margin-top: 12px; cursor: pointer; }
 .scope input { width: 16px; height: 16px; accent-color: var(--secondary); }
 .disconnect { height: 30px; }
-legend { padding: 0 6px; font-weight: 600; }
+.group-title { color: var(--subtle); font-weight: 600; letter-spacing: 0.02em; }
 .row { gap: 10px; margin-top: 10px; }
-.row > span:first-child { flex: 0 0 118px; color: var(--subtle); }
+.row > span:first-child { flex: 0 0 clamp(102px, 24vw, 136px); color: var(--subtle); }
 .ctrl {
   flex: 1; height: 36px; padding: 0 10px; border: 1px solid var(--outline); border-radius: var(--r-xs);
   background: var(--surface); color: var(--ink); font-family: var(--font);
+  transition: border-color var(--dur-2) ease, box-shadow var(--dur-2) ease;
 }
+.ctrl:hover { border-color: var(--ink); }
+.ctrl:focus-visible { outline: none; border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
 .ctrl.narrow { flex: 0 0 80px; }
-.switch-row input.switch { width: 40px; height: 22px; accent-color: var(--primary); }
+.switch-row input.switch {
+  appearance: none;
+  flex: 0 0 auto;
+  width: 40px;
+  height: 22px;
+  border-radius: var(--r-full);
+  background: var(--divider);
+  border: 1px solid var(--outline);
+  position: relative;
+  cursor: pointer;
+  transition: background-color var(--dur-2) ease, border-color var(--dur-2) ease;
+}
+.switch-row input.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+  transition: transform var(--dur-2) var(--ease-out);
+}
+.switch-row input.switch:checked {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+.switch-row input.switch:checked::after {
+  transform: translateX(18px);
+}
 .warn { color: var(--error); }
 .proj { word-break: break-all; }
 code { font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; }
-.save-row { gap: 12px; margin-top: 4px; }
+.save-row { flex: 0 0 auto; gap: 12px; padding: 12px 14px; background: var(--surface); border-top: 1px solid var(--divider); }
 .saved { font-weight: 500; }
 .fade-enter-active, .fade-leave-active { transition: opacity var(--dur-2) ease; }
 .fade-enter-from, .fade-leave-to { opacity: 0; }

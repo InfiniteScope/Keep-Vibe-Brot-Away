@@ -11,7 +11,7 @@ pub const ROLLING_LIMIT: usize = 200;
 
 /// 将同一 Agent 的不同适配器实现归为一个来源，同时隔离不同 Agent 恰好同名的会话。
 pub fn agent_family(emitter: &str) -> &str {
-    ["claude-code", "opencode", "trae", "codex"].into_iter().find(|prefix| emitter.starts_with(prefix)).unwrap_or(emitter)
+    ["claude-code", "opencode", "codex", "qoder"].into_iter().find(|prefix| emitter.starts_with(prefix)).unwrap_or(emitter)
 }
 
 // The public session id stays unchanged. Internally, a successful retry must
@@ -24,6 +24,32 @@ pub(crate) fn session_key(agent: &str, id: &str) -> String {
 
 pub const EVENT_TYPES: &[&str] =
     &["tool.completed", "tool.started", "turn.started", "turn.aborted", "turn.ended", "message.updated", "session.ended"];
+
+pub const MAX_COMMAND_CHARS: usize = 2000;
+pub const MAX_OUTPUT_CHARS: usize = 2000;
+pub const MAX_OUTPUT_REF_CHARS: usize = 1024;
+
+/// 只有这两种来源的 exit_code 才能推出测试结果;`unknown` 一律保持 Unknown。
+pub const RELIABLE_RESULT_SOURCES: &[&str] = &["transcript", "adapter"];
+
+/// 一次命令执行的独立证据。`kvba.event.v1` 的可选扩展:旧事件没有该字段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExecutionEvidence {
+    /// 幂等键:适配器提供的执行/工具调用 ID;缺失时由服务端生成。
+    pub id: String,
+    pub command: String,
+    pub cwd: String,
+    /// 秒级时间戳;拿不到开始时间时等于结束时间。
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub exit_code: Option<i32>,
+    /// transcript / adapter / unknown。unknown 不得携带 exit_code。
+    pub result_source: String,
+    /// 输出证据定位符,例如 `<transcript>#<tool_use_id>`。
+    pub output_ref: String,
+    pub output_excerpt: String,
+}
 
 records! { derive(Debug, Default)
     #[serde(default)] pub struct Excerpt {
@@ -39,6 +65,7 @@ records! { derive(Debug, Default)
         pub schema: String, pub id: String, pub emitter: String,
         pub event_type: String, pub tool_name: String, pub ts: i64,
         pub project_path: String, pub session_id: String, pub excerpt: Excerpt,
+        #[serde(skip_serializing_if = "Option::is_none")] pub execution: Option<ExecutionEvidence>,
     }
 }
 
@@ -58,7 +85,7 @@ impl NormalizedEvent {
         reject_if!(self.project_path.trim().is_empty(), "缺少 projectPath".into());
         reject_if!(self.ts <= 0, "缺少或非法时间戳".into());
         // 适配器上报毫秒时间戳 → 归一化为秒(门控/队列内部统一秒)
-        self.ts = if self.ts > 1_000_000_000_000 { self.ts / 1000 } else { self.ts };
+        self.ts = normalize_seconds(self.ts);
         // Truncate only when necessary, always on UTF-8 boundaries.
         let NormalizedEvent { excerpt, tool_name, emitter, session_id, .. } = &mut self;
         let limits = [(&mut excerpt.diff_head, MAX_DIFF_CHARS), (&mut excerpt.intent, MAX_INTENT_CHARS)];
@@ -66,6 +93,39 @@ impl NormalizedEvent {
             value.truncate(value.char_indices().nth(limit).map_or(value.len(), |(i, _)| i));
         }
         self.excerpt.files.truncate(MAX_FILES);
+
+        if let Some(mut exec) = self.execution.take() {
+            // Never promote an untrusted execution via an older, conflicting excerpt.
+            self.excerpt.exit_code = None;
+            exec.command = truncate_chars(exec.command.trim(), MAX_COMMAND_CHARS);
+            exec.cwd = exec.cwd.trim().chars().take(512).collect();
+            exec.output_ref = exec.output_ref.chars().take(MAX_OUTPUT_REF_CHARS).collect();
+            exec.output_excerpt = truncate_chars(&exec.output_excerpt, MAX_OUTPUT_CHARS);
+            exec.started_at = normalize_seconds(exec.started_at);
+            exec.ended_at = normalize_seconds(exec.ended_at);
+            if exec.ended_at <= 0 {
+                exec.ended_at = self.ts;
+            }
+            if exec.started_at <= 0 {
+                exec.started_at = exec.ended_at;
+            }
+            if !RELIABLE_RESULT_SOURCES.contains(&exec.result_source.as_str()) {
+                exec.result_source = "unknown".into();
+            }
+            // 没有可靠来源就不能携带退出码,否则会把 Unknown 伪装成已判定
+            if exec.result_source == "unknown" {
+                exec.exit_code = None;
+            }
+            if exec.id.trim().is_empty() {
+                exec.id = format!("exec-{}", if self.id.is_empty() { hash_event(&self) } else { self.id.clone() });
+            } else {
+                exec.id = exec.id.chars().take(96).collect();
+            }
+            // 没有命令文本不算一次命令执行
+            if !exec.command.is_empty() {
+                self.execution = Some(exec);
+            }
+        }
 
         // id:缺失时用 blake3 确定性生成
         when!(self.id.trim().is_empty() => self.id = hash_event(&self));
@@ -76,6 +136,9 @@ impl NormalizedEvent {
 /// 稳定哈希(用于去重/指纹)
 pub fn hash_event(e: &NormalizedEvent) -> String {
     let seed = format!("{}|{}|{}|{}|{}|{}", e.emitter, e.event_type, e.ts, e.project_path, e.session_id, e.excerpt.intent);
+    if let Some(exec) = &e.execution {
+        return short_id(format!("{seed}|exec:{}", exec.id), 16);
+    }
     fingerprint(seed, e.excerpt.exit_code)
 }
 
@@ -102,6 +165,10 @@ pub fn content_fingerprint(e: &NormalizedEvent) -> String {
         "turn.ended" | "session.ended" => &identity,
         _ => "",
     };
+    // Retransmissions may have a different timestamp, distinct runs may share one.
+    if let Some(exec) = e.execution.as_ref().filter(|x| !x.id.is_empty()) {
+        return short_id(format!("{project_path}|{event_type}|{tool_name}|{identity}|exec:{}", exec.id), 16);
+    }
     let seed = format!("{project_path}|{event_type}|{tool_name}|{}|{files}|{ts}|{identity}|{boundary}", excerpt.intent);
     fingerprint(seed, e.excerpt.exit_code)
 }
@@ -122,6 +189,10 @@ pub fn seen_or_record(buf: &mut VecDeque<(i64, String)>, ts: i64, fp: &str) -> b
 }
 
 queries! { pub(crate) truncate_chars(s: &str, max: usize) -> String = s.chars().take(max).collect(); }
+
+fn normalize_seconds(ts: i64) -> i64 {
+    if ts > 1_000_000_000_000 { ts / 1000 } else { ts }
+}
 
 /// 事件存储:内存窗口 + JSONL 滚动落盘(无实例状态,全部为关联函数)
 pub struct EventStore;
@@ -177,6 +248,7 @@ mod tests {
             ts,
             project_path: "C:/repo/app".into(),
             session_id: format!("sess-{emitter}"),
+            execution: None,
             excerpt: Excerpt {
                 files: files.iter().map(|s| s.to_string()).collect(),
                 diff_head: format!("diff-of-{emitter}"),
@@ -261,5 +333,70 @@ mod tests {
         assert!(seen_or_record(&mut buf, 1000 + CONTENT_DEDUP_SECS, &fp), "保鲜期边界内仍判重");
         assert!(!seen_or_record(&mut buf, 1000 + CONTENT_DEDUP_SECS + 1, &fp), "超窗后应重新放行");
         assert_eq!(buf.len(), 1, "过期条目应被清掉");
+    }
+    #[test]
+    fn qoder_hook_is_its_own_agent_family() {
+        assert_eq!(agent_family("qoder-hook"), "qoder");
+        assert_ne!(agent_family("qoder-hook"), agent_family("claude-code-hook"));
+    }
+
+    #[test]
+    fn content_fingerprint_separates_execution_ids() {
+        let mut first = ev("bridge", "1", "bash", "cargo test", &[], 1000);
+        first.execution = Some(ExecutionEvidence { id: "call-1".into(), command: "cargo test".into(), ..Default::default() });
+        let retransmitted = first.clone();
+        let mut retransmitted_late = first.clone();
+        retransmitted_late.ts = 1001;
+        let mut second_run = first.clone();
+        second_run.execution = Some(ExecutionEvidence { id: "call-2".into(), command: "cargo test".into(), ..Default::default() });
+        assert_eq!(content_fingerprint(&first), content_fingerprint(&retransmitted), "同一执行的重传应合并");
+        assert_eq!(content_fingerprint(&first), content_fingerprint(&retransmitted_late), "重传时间戳不同也应合并");
+        assert_ne!(content_fingerprint(&first), content_fingerprint(&second_run), "不同执行 ID 不应被当成重复");
+    }
+
+    #[test]
+    fn execution_from_unreliable_source_drops_exit_code() {
+        let mut event = ev("bridge", "1", "bash", "cargo test", &[], 1000);
+        event.execution = Some(ExecutionEvidence {
+            id: "call-1".into(),
+            command: "cargo test".into(),
+            exit_code: Some(1),
+            result_source: "guess".into(),
+            ..Default::default()
+        });
+        let exec = event.sanitize().unwrap().execution.unwrap();
+        assert_eq!(exec.result_source, "unknown");
+        assert_eq!(exec.exit_code, None);
+        assert_eq!(exec.id, "call-1");
+    }
+
+    #[test]
+    fn execution_without_command_is_dropped() {
+        let mut event = ev("bridge", "1", "bash", "cargo test", &[], 1000);
+        event.execution = Some(ExecutionEvidence {
+            id: "call-1".into(),
+            command: "  ".into(),
+            exit_code: Some(0),
+            result_source: "transcript".into(),
+            ..Default::default()
+        });
+        assert!(event.sanitize().unwrap().execution.is_none());
+    }
+
+    #[test]
+    fn execution_timestamps_are_normalized_and_filled() {
+        let mut event = ev("bridge", "1", "bash", "cargo test", &[], 1000);
+        event.execution = Some(ExecutionEvidence {
+            id: "call-1".into(),
+            command: "cargo test".into(),
+            started_at: 0,
+            ended_at: 1_700_000_000_000,
+            exit_code: Some(0),
+            result_source: "transcript".into(),
+            ..Default::default()
+        });
+        let exec = event.sanitize().unwrap().execution.unwrap();
+        assert_eq!(exec.ended_at, 1_700_000_000);
+        assert_eq!(exec.started_at, 1_700_000_000);
     }
 }

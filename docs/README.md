@@ -2,14 +2,14 @@
 
 > 状态：Current ｜ 受众：使用者、贡献者与维护者 ｜ 权威范围：文档分工与阅读入口 ｜ 最近核对：2026-12-18
 
-这里维护桌面端和跨仓接口的说明。先按[仓库分工](../README.md#选对仓库)找到要修改的仓库。
+这里维护桌面端和跨仓接口的说明。先按[仓库分工](engineering.md#仓库地图)找到要修改的仓库。
 
 ## 按任务找文档
 
 | 任务 | 首选文档 |
 |---|---|
 | 了解产品、启动应用 | [项目 README](../README.md) |
-| 接入 opencode、Claude Code、Codex 或 Trae | [适配器指南](adapters.md) |
+| 接入 opencode、Claude Code、Codex 或 Qoder | [适配器指南](adapters.md) |
 | 理解当前代码如何工作 | [当前架构](architecture.md) |
 | 查看已实现能力与已知限制 | [当前状态](status.md) |
 | 检查共享文件或准备安卓联调样本 | [跨仓验证](engineering.md#跨仓验证) |
@@ -25,8 +25,8 @@
 | 内容 | 唯一真相源 | 其他文档如何引用 |
 |---|---|---|
 | 产品定位与快速开始 | `README.md` | 只链接，不复制安装步骤 |
-| 桌面 Codex 检测与旧路径迁移 | `docs/adapters.md` | 外部钩子的安装和配置示例随 `kvba-adapters` 维护 |
-| 安卓本机阅读和设备验证 | `kvba-android` 的 README | 桌面仓库保留配对、发布与[使用指南](briefings.md) |
+| 桌面 Codex 检测与旧路径迁移 | `docs/adapters.md` | Qoder 随桌面端维护，其他钩子见[适配器指南](https://github.com/nisconder/kvba-adapters) |
+| 安卓本机阅读和设备验证 | [安卓阅读器](https://github.com/nisconder/kvba-android)和[设备测试](https://github.com/nisconder/kvba-android/blob/main/docs/development.md) | 桌面仓库保留配对、发布与[使用指南](briefings.md) |
 | 当前实现架构 | `docs/architecture.md` | RFC 只解释决策，不描述每日进度 |
 | 当前能力与限制 | `docs/status.md` | README 只保留摘要 |
 | 长期工程规则 | `docs/engineering.md` | 历史复盘保留事故证据 |

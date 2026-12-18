@@ -22,14 +22,66 @@
 8. **关键修改完成后重新检索。** 对字段名、命令名、文件路径和旧术语做全仓复验，不依赖编辑工具的成功提示。
 9. **提交信息使用英文 Conventional Commits。** 例如 `fix: ...`、`docs: ...`、`refactor: ...`；PR 标题与正文按项目协作语境使用中文。
 
+## 运行桌面应用
+
+### 环境
+
+- Node.js 20（与 CI 一致）。
+- 当前稳定版 Rust 工具链。
+- Tauri 2 对应平台的系统依赖；Windows 还需要 WebView2。
+
+Windows 是当前主要验证平台。Linux 与 macOS 会在 CI 中完成编译、Clippy 和单元测试，但桌面窗口行为及适配器端点发现仍需实机验证。
+
+### 开发模式
+
+```powershell
+npm ci
+npm run tauri dev
+```
+
+也可以在 Windows 上运行 `dev.cmd`。
+
+### 构建安装包
+
+```powershell
+npm run tauri build
+```
+
+Windows 只构建 NSIS 安装包：
+
+```powershell
+npm run tauri build -- --bundles nsis
+```
+
+### 配置模型
+
+启动后右键胶囊，选择“打开设置…”，再填写模型配置：
+
+| 设置 | 说明 |
+|---|---|
+| 模型提供商 | `openai`、`google` 或 `anthropic` |
+| 模型名 | 由对应提供商支持的模型标识 |
+| Base URL | 可选，用于 OpenAI 兼容服务或代理 |
+| API Key | 加密后持久化在本机；调用时作为鉴权凭据发送给所选提供商 |
+| 每日调用上限 | 默认 80 次；旧卡片链路耗尽后把已通过门控的上下文写入批处理，等待额度恢复 |
+
+设置面板中的“出稿来源”会分别统计本地证据、LLM 与模板兜底。只有其中的 LLM 计数能证明当前实例实际走过模型出稿链路。
+
 ## 仓库地图
+
+| 仓库 | 主要内容 |
+| --- | --- |
+| 本仓库 | 桌面端、Codex 本地接入、Qoder 钩子、简报选题和加密发布 |
+| [kvba-android](https://github.com/nisconder/kvba-android) | 安卓阅读器、解密、通知和本机 RSS |
+| [kvba-adapters](https://github.com/nisconder/kvba-adapters) | Claude Code、Codex notify 和 opencode 等外部接入 |
+
 
 | 路径 | 作用 |
 |---|---|
 | `src-tauri/` | Tauri 2 与 Rust 核心 |
 | `src/` | Vue 3 胶囊与设置界面 |
 | `shared/agent.rs` | 端点结构和 JSONL 增量读取的源文件 |
-| `.opencode/plugins/` | 供本仓库直接使用的 opencode 独立插件副本 |
+| [Qoder 钩子](../adapters/qoder-hook/) | 上游原有的钩子、配置工具与合成转录样本 |
 | `adapters/github-pages/site/` | 桌面发布器识别的静态站点模板，含隐藏的 `.nojekyll` |
 | `tests/` | 桌面界面和可选的跨仓检查 |
 | [KVBA.code-workspace](../KVBA.code-workspace) | 可选的 VS Code 入口，使用相对路径打开三个源码仓库 |
@@ -48,6 +100,8 @@
 npm ci
 npm run build
 ```
+
+如需保存界面验收截图，先把 `KVBA_UI_EVIDENCE` 指向独立的绝对路径目录，再执行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib briefing::pages::tests::local_qr_renders_without_network -- --exact` 生成虚构配对样本。普通测试不用设置这个环境变量。
 
 若本机已有可供 Node 加载的 `playwright` 和 Chromium，可在构建后运行 `node --test tests/capsule.cjs`。Windows 使用已安装的 Edge 时可在该终端先设置 `$env:KVBA_BROWSER = "msedge"`。测试拦截浏览器请求，仅加载本地构建产物和模拟的桌面命令，覆盖浅色与深色、跨目录计数、名称开关、近期状态、查看变化及依据、Git 出错重试、已读、队列满时的独立练习和键盘答题。
 
@@ -85,13 +139,23 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::win
 
 普通单测 `reopening_a_compacted_turn_uses_the_real_start_not_the_repeated_context` 用大于回溯窗口的合成记录复现长回合。应用重启后，列表开始时间和事件时间必须一致，后续上下文记录只能更新最后活动时间。另见[简报与变更卡的独立历史回放](briefings.md#本地-codex-变更卡的独立回放)。
 
+### Qoder 钩子
+
+从桌面仓库根目录验证语法和配置。CI 还会用虚构转录核对一次非零退出码。
+
+```powershell
+node --check adapters/qoder-hook/kvba-qoder-hook.mjs
+node --check adapters/qoder-hook/install-settings.mjs
+Get-Content adapters/qoder-hook/hooks.sample.json -Raw | ConvertFrom-Json | Out-Null
+```
+
 ## 跨仓验证
 
 ### 外部适配器
 
-完整安装步骤位于 `kvba-adapters/docs/installation.md`。Node 钩子、TypeScript 检查、Rust bridge、watcher 和回环测试从该仓库根目录运行，命令见其 README。旧脚本路径的迁移见[接入指南](adapters.md#外部适配器的安装位置)。
+外部钩子的[安装说明](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md)和[开发验证](https://github.com/nisconder/kvba-adapters/blob/main/docs/development.md)在适配器仓库。旧路径的迁移见[接入指南](adapters.md#外部适配器的安装位置)。
 
-两处文件需要同步。修改端点结构或 JSONL 读取时，从本仓库复制 `shared/agent.rs` 到适配器仓库同名位置。修改 opencode 插件时，从适配器的 `adapters/opencode-plugin/kvba-plugin.ts` 更新桌面仓库的 `.opencode/plugins/kvba-plugin.ts`。两端各自独立构建，运行时不会从相邻目录加载代码。
+修改端点结构或 JSONL 读取时，从本仓库复制 `shared/agent.rs` 到适配器仓库同名位置，再执行下列检查。opencode 插件在适配器仓库单独维护，桌面仓库无需安装插件。两端运行时不会从相邻目录加载代码。
 
 ```powershell
 # 从桌面仓库根目录运行。省略参数时默认查找同级 kvba-adapters。
@@ -106,7 +170,7 @@ node tests/check-adapters.cjs ../kvba-adapters
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::pages::tests::android_editions -- --ignored --exact
 ```
 
-该测试仅向本仓库的 `src-tauri/target/reader-fixture/` 写入一个虚构的 `example.code` 和十份 `example-1.json` 到 `example-10.json`，不访问网络。按 `kvba-android/README.md` 的“与桌面端联调”一节将这 11 个文件复制到安卓仓库的 `app/build/reader-fixture/` 并重建测试 APK。只能用于独立调试应用，禁止将该目录提交到任一仓库。
+该测试仅向本仓库的 `src-tauri/target/reader-fixture/` 写入一个虚构的 `example.code` 和十份 `example-1.json` 到 `example-10.json`，不访问网络。按[安卓开发指南](https://github.com/nisconder/kvba-android/blob/main/docs/development.md#与桌面端联调)将这 11 个文件复制到安卓仓库的 `app/build/reader-fixture/` 并重建测试 APK。只能用于独立调试应用，禁止将该目录提交到任一仓库。
 
 USB 验收需要独立授权的设备、adb、手机上的 curl 和未被占用的手机端口。指定 `KVBA_ANDROID_SERIAL` 后运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::tests::android::usb_reader -- --ignored --exact --nocapture`。可选 `KVBA_READER_PROMPT=1` 暂停各步骤，临时目录提供虚构 RSS 地址。测试不会打开其他应用。完成后检查 `adb reverse --list`。Pages 测试使用独立仓库和虚构数据，不依赖此转发。
 
@@ -131,7 +195,7 @@ rg -n "work-units\.json|insights\.json|P0|P1|KVBA_DATA_DIR|72 项|三 Agent" REA
 
 检查项包括：
 
-- Ubuntu 上的前端类型检查与 Vite 构建。
+- Ubuntu 上的前端类型检查、Vite 构建和 Qoder 钩子验证。
 - Windows、Ubuntu、macOS 上桌面 Rust 工程的 rustfmt、Clippy `-D warnings` 和单元测试。
 - Windows 在单独进程运行 Codex 虚构会话到 Git 证据卡片的集成测试，验证 Tauri 窗口通知实际送达。CI 不读取真实会话。
 

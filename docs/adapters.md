@@ -24,7 +24,7 @@ Windows 默认端点文件为：
 | Claude Code Node 钩子 | 是 | 是 | 是 | 启用了命令失败事件，异步上报可能乱序 |
 | Claude Code Rust bridge | 是 | 是 | 是 | 需要编译，样例同样接收命令失败，使用 Stop 收口 |
 | Claude Code JSONL watcher | 是 | 否 | 否 | 暂走旧门控兼容路径 |
-| Trae 钩子 | 是 | 是 | 是 | 工具响应文本不等同可靠退出状态 |
+| [Qoder 钩子](#qoder) | 是 | 是 | 是 | 从会话转录读取执行证据，拿不到退出码时保持未知 |
 | Codex 本地接入 | 否 | 是 | 是 | 单仓库摄入，其他主会话可选显示状态和文件夹名 |
 | Codex `notify` | 否 | 是 | 是 | 仅能结合回合结束时 Git 快照，无法提供逐工具证据 |
 
@@ -32,19 +32,19 @@ Windows 默认端点文件为：
 
 ## 外部适配器的安装位置
 
-各入口、配置示例和故障排查由独立的 `kvba-adapters` 仓库维护，安装步骤见该仓库的 `docs/installation.md`。本机 Codex 检测直接使用下方的[桌面设置](#codex)。
+使用 [Claude Code](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#claude-code)、[opencode](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#opencode) 或[旧版 Codex 通知](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#codex)时，点击对应的安装指南。Codex 内置检测和 [Qoder 钩子](#qoder)随桌面仓库提供。
 
 | 已有配置 | 拆分后的处理 |
 | --- | --- |
 | 指向旧桌面仓库 `adapters/...` 的脚本或 bridge | 将路径前缀改为 `kvba-adapters` 的实际目录。保留后面的 `adapters/...`，重新构建需要的 Rust 二进制 |
 | 已导出的独立钩子或已安装的 opencode 插件 | 可继续使用。更新时从适配器仓库重新导出或复制 |
-| 桌面仓库的 opencode 插件 | 仓库已带可独立运行的副本，无需额外安装 |
+| opencode 插件 | 请从适配器仓库复制独立插件。桌面仓库不会自动安装 |
 | 旧 Codex `notify` | 脚本位于 `kvba-adapters/adapters/codex-notify/`。已使用桌面检测时不必重复配置 |
-| Trae | 示例位于 `kvba-adapters/adapters/trae-hook/hooks.sample.json`。替换脚本绝对路径，使用无空格目录并新开会话 |
+| Qoder | 继续使用本仓库的 `adapters/qoder-hook/`，无需迁移 |
 
 ### Claude Code
 
-在 `kvba-adapters` 中，Node 示例为 `adapters/claude-code-hook/hooks.sample.json`，原生示例为 `adapters/claude-code/hooks.settings-sample.json`。选择一种合入已有设置。跨项目使用时把示例中的脚本改为绝对路径，再新开会话。要识别明确失败，需同时配置 `PostToolUse` 和 `PostToolUseFailure`。具体判定见[简报指南](briefings.md)。
+适配器仓库提供 [Node 示例](https://github.com/nisconder/kvba-adapters/blob/main/adapters/claude-code-hook/hooks.sample.json)和 [Rust 示例](https://github.com/nisconder/kvba-adapters/blob/main/adapters/claude-code/hooks.settings-sample.json)。选择一种合入已有设置。跨项目使用时把示例中的脚本改为绝对路径，再新开会话。要识别明确失败，需同时配置 `PostToolUse` 和 `PostToolUseFailure`。具体判定见[简报指南](briefings.md)。
 
 ## Codex
 
@@ -77,6 +77,34 @@ Windows 桌面启动环境可能缺少终端的 PATH。KVBA 优先检查 Git for
 
 旧脚本只报告回合结束，可能采集收尾文本或最后一条输入。启用本地检测后，桌面会忽略经 HTTP 上报的旧 Codex 事件。已有其他程序使用 `notify` 时保留原配置，使用本地检测即可。需要旧版接入时查看 `kvba-adapters/docs/installation.md`。
 
+## Qoder
+
+把 [hooks.sample.json](../adapters/qoder-hook/hooks.sample.json) 的 `hooks` 合入 Qoder 设置文件，并把命令里的占位路径换成 `kvba-qoder-hook.mjs` 的绝对路径。标准构建读取 `~/.qoder/settings.json`；本机 Qoder CN 构建的设置文件是 `%USERPROFILE%\.qoder-cn\settings.json`（以实际构建加载的为准）。改完必须重启 IDE，Qoder 暂不支持 hooks 热加载。
+
+也可以运行安装脚本，它会自动选择当前构建的设置文件、先备份、只追加缺失的事件：
+
+```powershell
+node adapters\qoder-hook\install-settings.mjs --dry-run   # 先看将改什么
+node adapters\qoder-hook\install-settings.mjs
+```
+
+脚本不会打印设置内容（文件里有凭据），重复执行不会重复追加。
+
+样例订阅 `UserPromptSubmit`、`PostToolUse`、`PostToolUseFailure`、`Stop`、`SubagentStop` 与 `SessionEnd`。工具名会归一化为门控使用的小写名（`Bash` ≡ `run_in_terminal`）。
+
+手工验证（不需要 KVBA 在运行）：
+
+```powershell
+$env:KVBA_HOOK_DEBUG = "1"
+$env:KVBA_HOOK_DRY_RUN = "1"
+'{"hook_event_name":"PostToolUse","session_id":"manual","cwd":"C:\\project","tool_name":"Bash","tool_input":{"command":"cargo test"},"tool_response":"ok","transcript_path":""}' |
+  node adapters\qoder-hook\kvba-qoder-hook.mjs
+```
+
+输出一行归一化事件即正常；去掉 `KVBA_HOOK_DRY_RUN` 后会读取 `endpoint.json` 并上报。
+
+能力边界：IDE 的 `PostToolUse.tool_response` 是字符串。适配器会从 `transcript_path` 指向的会话 JSONL 里匹配本次调用（`tool_use` → `tool_result` → `toolUseResult.exitCode`），把执行 ID、命令、cwd、退出码、输出定位与摘录写入事件的 `execution` 字段；匹配不到时来源记为 `unknown`、退出码留空，测试状态保持 `Unknown`。其余适配器尚未提供该字段。
+
 ## 共用故障排查
 
 | 症状 | 检查 | 修复 |
@@ -85,7 +113,7 @@ Windows 桌面启动环境可能缺少终端的 PATH。KVBA 优先检查 Git for
 | 手工脚本显示 `skip/no-endpoint` | 适配器读取的数据目录是否正确 | 清除错误的 `KVBA_DATA_DIR`，或指向主程序真实数据目录 |
 | 脚本显示 `fail/post` | KVBA 是否仍在运行、端口是否已随机化 | 重启 KVBA 后重新执行手工验证 |
 | Claude Code 没有新事件 | 配置是否已加载到新会话、脚本路径引号是否正确 | 新开会话；路径含空格时保留引号 |
-| Trae 显示启用但没执行 | 命令路径是否含空格、是否仍在旧会话 | 使用无空格/短路径并新开会话 |
+| Qoder 钩子没有触发 | hooks 是否合入当前构建实际加载的设置文件、是否重启过 IDE | 修正设置文件并重启 IDE |
 | Codex 始终显示等待 | 工作目录是否完全匹配，KVBA 能否访问同一份本机会话目录 | 在设置中连接实际仓库根目录，核对 `CODEX_HOME` |
 | Codex 的旧版通知脚本无事件 | `notify` 是否处于 TOML 顶层、Node.js 是否可见 | 保留其他程序已有的通知配置，可改用内置检测 |
 

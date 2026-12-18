@@ -41,7 +41,7 @@ Claude Code 用户可以从独立的 `kvba-adapters` 仓库选择 [Node 或 Rust
 
 ### 在手机上直接阅读
 
-安卓源码和构建步骤见独立仓库 `kvba-android` 的 README。下面的站点模板保留在桌面仓库。测试站仅使用虚构内容，真实项目需要单独选择目标并确认预览。
+手机端安装和使用见 [KVBA 安卓阅读器](https://github.com/nisconder/kvba-android)。下面的站点模板保留在桌面仓库。测试站仅使用虚构内容，真实项目需要单独选择目标并确认预览。
 
 1. 在 Windows 安装并登录 GitHub CLI。准备一个专用的公开项目仓库，将 [站点模板](../adapters/github-pages/site)下的三个文件（含 `.nojekyll`） 放入 `main` 根目录，按 [GitHub Pages 设置](https://docs.github.com/en/pages/getting-started-with-github-pages/creating-a-github-pages-site)选择从该目录部署。只支持默认的项目站点域名。默认 Pages 站点可公开访问，请勿将源码、密钥、普通 RSS 或配对码放入仓库。
 2. 桌面「项目简报 → 获取 RSS」填入自己的 `用户名/仓库名`。核对预览中的别名、样例和目标，点「确认开启加密同步」。每个项目单独授权。桌面会把最近 50 条精选简报加密后提交，保留版本历史。提交成功到站点生效之间有构建和缓存延迟。

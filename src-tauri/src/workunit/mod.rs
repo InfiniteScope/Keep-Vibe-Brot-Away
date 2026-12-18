@@ -39,6 +39,22 @@ records! { derive(Debug, PartialEq, Eq, Default)
     #[serde(default)] pub struct TestResult { pub name: String, pub status: TestStatus, pub evidence: String }
 }
 
+/// 一次命令执行的独立记录，按执行 ID 去重（不是按命令文本）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExecutionRecord {
+    pub id: String,
+    pub command: String,
+    pub cwd: String,
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub exit_code: Option<i32>,
+    pub result_source: String,
+    pub output_ref: String,
+    pub output_excerpt: String,
+    pub event_id: String,
+}
+
 records! { projection #[derive(Debug, PartialEq, Eq)] pub struct WorkUnit
     from NormalizedEvent::close_turn(&self, source: &[NormalizedEvent], since: i64) {
         let project_id = format!("proj_{}", project_key(&self.project_path));
@@ -51,6 +67,7 @@ records! { projection #[derive(Debug, PartialEq, Eq)] pub struct WorkUnit
         pub start_at: i64, pub end_at: i64 = self.ts, pub events: Vec<String> = source.iter().map(|e| e.id.clone()).collect(),
         #[serde(default, skip_serializing_if = "Option::is_none")] pub active_since: Option<i64> = (since != start_at).then_some(since),
         pub change_set: ChangeSet = ChangeSet::default(), pub tests: Vec<TestResult> = extract_tests(source),
+        #[serde(default)] pub executions: Vec<ExecutionRecord> = extract_executions(source),
     }
 }
 
@@ -68,7 +85,7 @@ queries! { in ChangeSet;
 queries! { in WorkUnit;
     pub(crate) activity_key(&self) -> String = crate::events::session_key(&self.agent, &self.session_id);
     pub(crate) checks(&self) -> impl Iterator<Item = &TestResult> =
-        self.tests.iter().filter(|t| !t.evidence.is_empty() && self.events.contains(&t.evidence));
+        latest_checks(self.tests.iter().filter(|t| !t.evidence.is_empty() && self.events.contains(&t.evidence)));
 }
 
 records! { local pub struct CompletedWorkUnit {
@@ -172,10 +189,76 @@ pub(crate) fn check(name: &str) -> Option<(&'static str, Check)> {
     })
 }
 
+// Keep every execution in the ledger, but only the last attributable check
+// per command should affect pending failures and the final verdict.
+pub(crate) fn latest_checks<'a>(tests: impl Iterator<Item = &'a TestResult>) -> impl Iterator<Item = &'a TestResult> {
+    let mut latest = BTreeMap::new();
+    for test in tests {
+        if test.status != TestStatus::Unknown || !latest.contains_key(&test.name) {
+            latest.insert(&test.name, test);
+        }
+    }
+    latest.into_values()
+}
+
+/// 每条执行记录都保留，只按执行 ID 去重；重传同一执行不会变成两次运行。
+fn extract_executions(events: &[NormalizedEvent]) -> Vec<ExecutionRecord> {
+    let mut seen = HashSet::new();
+    let mut records = Vec::new();
+    for event in events {
+        let Some(exec) = event.execution.as_ref() else {
+            continue;
+        };
+        if exec.command.trim().is_empty() {
+            continue;
+        }
+        let id = if exec.id.trim().is_empty() { event.id.clone() } else { exec.id.clone() };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        records.push(ExecutionRecord {
+            id,
+            command: exec.command.clone(),
+            cwd: exec.cwd.clone(),
+            started_at: exec.started_at,
+            ended_at: exec.ended_at,
+            exit_code: exec.exit_code,
+            result_source: exec.result_source.clone(),
+            output_ref: exec.output_ref.clone(),
+            output_excerpt: exec.output_excerpt.clone(),
+            event_id: event.id.clone(),
+        });
+    }
+    records
+}
+
+fn evidence_status(exec: &crate::events::ExecutionEvidence) -> TestStatus {
+    if !crate::events::RELIABLE_RESULT_SOURCES.contains(&exec.result_source.as_str()) {
+        return TestStatus::Unknown;
+    }
+    match exec.exit_code {
+        Some(0) => TestStatus::Passed,
+        Some(_) => TestStatus::Failed,
+        None => TestStatus::Unknown,
+    }
+}
+
 fn extract_tests(events: &[NormalizedEvent]) -> Vec<TestResult> {
-    let mut tests = BTreeMap::<String, TestResult>::new();
+    let mut tests = Vec::new();
+    let mut legacy = HashMap::new();
+    let mut seen = HashSet::new();
     for event in events.iter().filter(|e| e.event_type == "tool.completed") {
-        let (cmd, mut status) = (event.excerpt.intent.trim(), check_status(event));
+        let (cmd, mut status) = if let Some(exec) = &event.execution {
+            let id = if exec.id.trim().is_empty() { &event.id } else { &exec.id };
+            if !seen.insert(id) {
+                continue;
+            }
+            let cmd = exec.command.trim();
+            let trusted = cmd.chars().count() < crate::events::MAX_COMMAND_CHARS && standalone(cmd).is_some();
+            (cmd, if trusted { evidence_status(exec) } else { TestStatus::Unknown })
+        } else {
+            (event.excerpt.intent.trim(), check_status(event))
+        };
         if status == TestStatus::Unknown {
             let lower = format!("{} {}", cmd, event.excerpt.diff_head).to_ascii_lowercase();
             if !TESTS.iter().any(|(marker, _)| lower.contains(marker)) {
@@ -192,10 +275,19 @@ fn extract_tests(events: &[NormalizedEvent]) -> Vec<TestResult> {
         } else {
             cmd.to_owned()
         };
-        when!(status != TestStatus::Unknown || !tests.contains_key(&name) =>
-            tests.insert(name.clone(), TestResult { name, status, evidence: event.id.clone() }));
+        let result = TestResult { name, status, evidence: event.id.clone() };
+        if event.execution.is_none() {
+            if let Some(&index) = legacy.get(&result.name) {
+                if status != TestStatus::Unknown {
+                    tests[index] = result;
+                }
+                continue;
+            }
+            legacy.insert(result.name.clone(), tests.len());
+        }
+        tests.push(result);
     }
-    tests.into_values().collect()
+    tests
 }
 
 // Only attribute a process result to a single recognized check. A mention in
@@ -241,6 +333,7 @@ mod tests {
             ts,
             project_path: "C:/repo/app".into(),
             session_id: session.into(),
+            execution: None,
             excerpt: Excerpt { intent: intent.into(), ..Default::default() },
         }
     }
@@ -477,5 +570,93 @@ mod tests {
         boundary.emitter = "opencode-plugin".into();
         let completed = aggregate_at_boundary(&VecDeque::from([claude, opencode, boundary]), "end").unwrap();
         assert_eq!(completed.work_unit.events, vec!["opencode", "end"]);
+    }
+    fn exec_event(id: &str, session: &str, ts: i64, command: &str, exec_id: &str, exit_code: Option<i32>, source: &str) -> NormalizedEvent {
+        let mut event = event(id, "tool.completed", session, ts, &format!("$ {command}"));
+        event.execution = Some(crate::events::ExecutionEvidence {
+            id: exec_id.into(),
+            command: command.into(),
+            cwd: "C:/repo/app".into(),
+            started_at: ts,
+            ended_at: ts,
+            exit_code,
+            result_source: source.into(),
+            output_ref: format!("transcript#{exec_id}"),
+            output_excerpt: "test output".into(),
+        });
+        event
+    }
+
+    #[test]
+    fn keeps_every_execution_and_derives_status_from_exit_code() {
+        let events = VecDeque::from([
+            exec_event("e1", "a", 10, "cargo test", "call-1", Some(1), "transcript"),
+            exec_event("e2", "a", 11, "cargo test", "call-2", Some(0), "transcript"),
+            event("end", "turn.ended", "a", 12, "回合结束"),
+        ]);
+        let completed = aggregate_at_boundary(&events, "end").unwrap();
+        assert_eq!(completed.work_unit.executions.len(), 2);
+        assert_eq!(completed.work_unit.tests.len(), 2);
+        let current = completed.work_unit.checks().collect_vec();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].status, TestStatus::Passed);
+        assert_eq!(current[0].evidence, "e2");
+        assert_eq!(completed.work_unit.tests[0].status, TestStatus::Failed);
+        assert_eq!(completed.work_unit.tests[1].status, TestStatus::Passed);
+        assert_eq!(completed.work_unit.tests[0].evidence, "e1");
+        assert_eq!(completed.work_unit.executions[0].output_ref, "transcript#call-1");
+    }
+
+    #[test]
+    fn duplicate_execution_id_is_deduped() {
+        let events = VecDeque::from([
+            exec_event("e1", "a", 10, "cargo test", "call-1", Some(1), "transcript"),
+            exec_event("e1-retry", "a", 11, "cargo test", "call-1", Some(1), "transcript"),
+            event("end", "turn.ended", "a", 12, "回合结束"),
+        ]);
+        let completed = aggregate_at_boundary(&events, "end").unwrap();
+        assert_eq!(completed.work_unit.executions.len(), 1);
+        assert_eq!(completed.work_unit.tests.len(), 1);
+    }
+
+    #[test]
+    fn execution_cannot_bypass_the_single_check_rule_or_fall_back_to_an_excerpt() {
+        for (command, source) in [("cargo test && echo ok", "transcript"), ("cargo test --help", "adapter"), ("cargo test", "unknown")] {
+            let mut e = exec_event("one", "a", 10, command, "call-1", Some(1), source);
+            e.excerpt.exit_code = Some(0);
+            let checks = extract_tests(&[e.sanitize().unwrap()]);
+            assert_eq!(checks[0].status, TestStatus::Unknown);
+        }
+    }
+
+    #[test]
+    fn unreliable_source_never_claims_a_result() {
+        let events = VecDeque::from([
+            exec_event("e1", "a", 10, "cargo test", "call-1", Some(0), "unknown"),
+            event("end", "turn.ended", "a", 11, "回合结束"),
+        ]);
+        let completed = aggregate_at_boundary(&events, "end").unwrap();
+        assert_eq!(completed.work_unit.executions.len(), 1);
+        assert_eq!(completed.work_unit.tests[0].status, TestStatus::Unknown);
+    }
+
+    #[test]
+    fn legacy_event_without_execution_stays_unknown() {
+        let events = VecDeque::from([event("t1", "tool.completed", "a", 10, "cargo test"), event("end", "turn.ended", "a", 11, "回合结束")]);
+        let completed = aggregate_at_boundary(&events, "end").unwrap();
+        assert!(completed.work_unit.executions.is_empty());
+        assert_eq!(completed.work_unit.tests.len(), 1);
+        assert_eq!(completed.work_unit.tests[0].status, TestStatus::Unknown);
+    }
+
+    #[test]
+    fn old_workunit_json_without_executions_still_loads() {
+        let json = r#"{
+            "id": "wu_1", "projectId": "proj_1", "sessionId": "s1", "goal": "g",
+            "mode": "control", "startAt": 1, "endAt": 2, "events": [],
+            "changeSet": {"files": [], "scope": "unavailable"}, "tests": []
+        }"#;
+        let unit: WorkUnit = serde_json::from_str(json).unwrap();
+        assert!(unit.executions.is_empty());
     }
 }

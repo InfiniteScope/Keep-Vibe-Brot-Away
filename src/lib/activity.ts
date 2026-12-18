@@ -55,7 +55,7 @@ function describe(stats: StatsInfo | null, now: number, failed: boolean) {
     if (external && phase === "active") detail = "当前仓库的回合结束后会检查 Git 变更。其他目录只显示状态。";
     if (external && phase === "waiting") detail = "当前仓库还没有新回合。其他目录只显示状态，不会生成卡片。";
   } else if (stats && last) {
-    const names: Record<string, string> = { "claude-code": "Claude Code", opencode: "opencode", codex: "Codex", trae: "Trae" };
+    const names: Record<string, string> = { "claude-code": "Claude Code", opencode: "opencode", codex: "Codex", qoder: "Qoder" };
     title = `已收到 ${names[stats.lastAgent ?? ""] ?? "Agent"} 事件`;
     detail = "目前没有待看卡片。回合结束后，符合条件的洞察会进入队列。";
   } else if (stats) {

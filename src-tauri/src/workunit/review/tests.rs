@@ -469,6 +469,7 @@ fn one_chunk_many_lines() {
         assert!(!json.contains(forbidden));
     }
     let prior = WorkUnit {
+        executions: Vec::new(),
         id: "wu_first".into(),
         project_id: "project".into(),
         session_id: "session".into(),
@@ -507,6 +508,7 @@ fn comparison_is_stable_across_line_moves_and_the_display_limit_but_resets_at_a_
     assert_eq!(initial.page.items.len(), 6);
     assert_eq!(initial.seen.len(), 8);
     let previous = WorkUnit {
+        executions: Vec::new(),
         id: "first".into(),
         project_id: "repo".into(),
         session_id: "session".into(),

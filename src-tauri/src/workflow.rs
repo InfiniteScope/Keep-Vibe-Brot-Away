@@ -111,6 +111,7 @@ mod tests {
             ts: 1,
             project_path: "C:/repo".into(),
             session_id: "session".into(),
+            execution: None,
             excerpt: Excerpt { intent: intent.into(), ..Default::default() },
         }
     }

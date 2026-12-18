@@ -109,7 +109,11 @@ useEvent<{ mode: string }>("panel:show", async ({ mode: next }) => {
     <header class="panel-head dragzone spread" @pointerdown="onHeaderPointerDown">
       <button v-if="page !== 'queue'" class="text pressable back" @click="showQueue"><span aria-hidden="true">‹</span> 返回队列</button>
       <div v-else class="line gap">
-        <span class="logo-mark"></span>
+        <svg class="logo-mark" viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="8" cy="8" r="6.4" fill="var(--primary)" />
+          <rect x="2.2" y="2.2" width="3" height="3" fill="var(--secondary)" />
+          <rect x="4" y="9.6" width="8" height="1.8" fill="var(--ink)" />
+        </svg>
         <span class="queue-info">{{ queueFailed ? "队列未更新" : `队列 ${cards.length}/${MAX_PENDING}` }}</span>
       </div>
       <div class="head-actions line">
@@ -118,7 +122,11 @@ useEvent<{ mode: string }>("panel:show", async ({ mode: next }) => {
         </button>
         <button v-if="page === 'queue'" class="text pressable quiz" title="做一道单选题，选完看解析"
           @click="page = 'practice'" :disabled="working">来一道题</button>
-        <button class="text pressable head-close" title="关闭" @click="closePanel">✕</button>
+        <button class="text pressable head-close" aria-label="关闭" title="关闭" @click="closePanel">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+        </button>
       </div>
     </header>
 
@@ -187,9 +195,17 @@ useEvent<{ mode: string }>("panel:show", async ({ mode: next }) => {
         <button class="text foot-btn" @click="act(api.queueDismiss)">{{ asking ? "不确定，跳过" : "跳过" }}</button>
         <button class="text foot-btn" @click="act(api.queueMuteTheme)">不再问这类</button>
         <div class="switch line push tight">
-          <button v-if="cards.length > 1" class="chev" @click="go(-1)">‹</button>
+          <button v-if="cards.length > 1" class="chev" aria-label="上一张" @click="go(-1)">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path d="M10 3.5L5.5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
           <span class="count">{{ current + 1 }}/{{ cards.length }}</span>
-          <button v-if="cards.length > 1" class="chev" @click="go(1)">›</button>
+          <button v-if="cards.length > 1" class="chev" aria-label="下一张" @click="go(1)">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
         </div>
       </footer>
     </section>
@@ -251,11 +267,8 @@ useEvent<{ mode: string }>("panel:show", async ({ mode: next }) => {
 .head-close { width: 28px; height: 28px; padding: 0; font-size: 12px; border-radius: var(--r-full); }
 .dragzone { cursor: grab; }
 .dragzone:active { cursor: grabbing; }
-.logo-mark { width: 12px; height: 12px; border-radius: 3px; background: var(--primary); position: relative; }
-.logo-mark::after {
-  content: ""; position: absolute; right: -3px; bottom: -3px; width: 6px; height: 6px; background: var(--tertiary);
-  border-radius: 50%;
-}
+.logo-mark { width: 16px; height: 16px; flex: 0 0 auto; }
+.head-close, .chev { display: inline-flex; align-items: center; justify-content: center; }
 .queue-info { letter-spacing: 0.04em; }
 
 /* 卡片 */
@@ -309,7 +322,7 @@ useEvent<{ mode: string }>("panel:show", async ({ mode: next }) => {
 .activity-strip .project-name { text-align: right; }
 .live .activity-meta, .activity-strip.live { color: var(--secondary); }
 .empty-mark {
-  width: 54px; height: 54px; border-radius: var(--r-l); place-items: center; background: var(--tint); color: var(--ink);
+  width: 54px; height: 54px; border-radius: var(--r-l); place-items: center; background: var(--primary-container); color: var(--ink);
   position: relative; margin-bottom: 8px;
 }
 .live .empty-mark { background: var(--secondary-container); color: var(--secondary); }
@@ -321,6 +334,7 @@ useEvent<{ mode: string }>("panel:show", async ({ mode: next }) => {
   background: var(--surface); box-shadow: var(--shadow-1); text-align: left;
   transition: box-shadow var(--dur-2) ease, transform var(--dur-1) var(--ease-out);
 }
+@media (hover: hover) { .queue-item:hover { box-shadow: var(--shadow-2); } }
 .queue-item:active { transform: scale(0.98); }
 .q-kind { padding: 1px 6px; border-radius: var(--r-xs); }
 .q-kind.tips { background: var(--secondary-container); color: var(--on-secondary-container); }

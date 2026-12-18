@@ -72,7 +72,11 @@ Git 证据是“边界到达时，工作区相对 `HEAD` 的快照”，不是�
 - 共享工作区中的变化不能可靠归因给当前 Agent。
 - Git 采集失败或工作区干净时，可退回 Agent 声明的文件证据，并显式保留不完整状态。
 
-事件的 `excerpt.exitCode` 为可选整数。检查只采纳 `tool.completed`、`bash` 和可完整识别的单条测试命令。退出码表示该命令的结果，不能代表整个项目。管道、复合命令、缺少退出码或仅在文本里提到命令时保持 `Unknown`。输出文本的错误标记仅用于原有门控。
+检查结果只来自可归属到单条命令的退出状态。管道、复合命令、仅列举用例、截断命令和日志中的错误字样都不能证明测试结果。
+
+- `kvba.event.v1` 的可选 `execution` 携带命令、执行 ID、目录、时间、退出码、来源和输出定位。按执行 ID 去重，保留每次执行。Qoder 会从转录读取结果。来源为 `transcript` 或 `adapter` 且退出码可用时才判定通过或失败。该字段存在时优先使用它，来源不明时不能回退到摘要退出码。
+- 没有 `execution` 时，兼容 Bash 和 PowerShell 工具的可选整数 `excerpt.exitCode`。没有可靠结果时保持 `Unknown`。
+- 同一回合里，同名检查的最后一次明确结果决定简报和测试缺口提醒。原始执行记录只留在本地，手机只展示核实过的检查类别和状态。
 
 ### 4. Insight 生成
 
@@ -173,10 +177,37 @@ Git 证据是“边界到达时，工作区相对 `HEAD` 的快照”，不是�
 | `src/` | Vue 3 胶囊、设置、历史和决策日志 |
 | `shared/agent.rs` | 桌面维护的端点格式与 JSONL 增量读取 |
 | `adapters/github-pages/site/` | 静态站点模板与加密频道标识 |
+| `adapters/qoder-hook/` | 会话转录与逐次执行证据 |
 | 独立仓库 `kvba-adapters` | 外部 Agent 的事件归一化、钩子、插件与上报 |
 | 独立仓库 `kvba-android` | 本地解密、离线阅读、通知与回环 RSS |
 | `src-tauri/src/codex/` | 主会话状态、单仓库回合事件及范围校验 |
 | `src-tauri/src/practice.rs` | 手动练习的本地配置核对和题目选择 |
+
+## 本机数据文件
+
+Windows 默认数据目录为 `%APPDATA%\dev.kvba.app`：
+
+| 文件 | 用途 |
+|---|---|
+| `endpoint.json` | 当前进程的端口与鉴权信息 |
+| `settings.json` / `secrets.enc` | 普通设置与加密后的模型密钥 |
+| `queue.json` / `history.json` | 待消费队列与历史记录 |
+| `cooldown.json` / `budget.json` / `stats.json` | 节奏、预算与运行统计 |
+| `decision-log.jsonl` | 旧门控决策日志 |
+| `projects/<project-key>/events.log` | 最近 200 条归一化事件 |
+| `projects/<project-key>/facts.json` | 兼容记忆层的项目事实 |
+| `projects/<project-key>/cognition.json` | `WorkUnit` 与 `Insight` 的单一原子快照 |
+| `projects/<project-key>/briefings.json` | 简报、订阅凭证摘要、归档位置与处理记录 |
+
+`cognition.json` 不存在时，KVBA 按以下规则读取旧数据：
+
+1. `work-units.json` 与 `insights.json` 都有效时，立即生成新快照。
+2. 只存在一份时，把有效侧恢复到内存，但不立即迁移。
+3. 任一旧文件无法解析，或现有 `cognition.json` 损坏时，阻止后续覆盖。
+
+旧文件始终保留，给人工恢复留出机会。
+
+Windows 日志位于 `%LOCALAPPDATA%\dev.kvba.app\logs\KVBA.log`。Linux/macOS 的实际目录以 Tauri 返回的应用数据目录和日志目录为准；当前适配器在 macOS 上的默认发现路径存在不一致，见[当前状态](status.md)。
 
 ## 安全、隐私与降级
 

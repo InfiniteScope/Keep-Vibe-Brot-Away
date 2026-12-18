@@ -113,13 +113,23 @@ impl WorkUnit {
         let source = |path: &str| is_source_file(path) && !is_test_file(path);
         let count = self.files(source).count();
         return_if!(count == 0, None);
-        let mut tests = self.tests.iter().filter(|t| check(&t.name).is_none_or(|(_, kind)| kind == Check::Test)).peekable();
-        if tests.peek().is_none() {
+        let tests = crate::workunit::latest_checks(self.tests.iter())
+            .filter(|t| check(&t.name).is_none_or(|(_, kind)| kind == Check::Test))
+            .collect_vec();
+        if tests.is_empty() {
             return assess!(self, TestGap, 0.9, self.evidence(self.files(source), 5);
                 format!("检测到 {count} 个源文件变更，本轮未捕获测试命令。"), "目前无法判断是否运行过测试。",
                 "运行相关测试，并让适配器记录退出状态。");
         }
-        let unknown = tests.filter(|t| t.status == TestStatus::Unknown).take(5);
+        let failed = tests.iter().filter(|t| t.status == TestStatus::Failed).collect_vec();
+        if !failed.is_empty() {
+            let evidence = failed.iter().take(5).map(|t| Evidence::new(EvidenceKind::Test, &t.evidence, &t.name)).collect();
+            return assess!(self, TestGap, 0.9, evidence;
+                format!("捕获到 {} 条以非零退出码结束的测试命令。", failed.len()),
+                "已核实的失败需要复查，单次失败不能判断风险等级。",
+                "核对失败输出，修复后重新运行对应测试。");
+        }
+        let unknown = tests.into_iter().filter(|t| t.status == TestStatus::Unknown).take(5);
         assess!(self, TestGap, 0.98, unknown.map(|t| Evidence::new(EvidenceKind::Test, &t.evidence, &t.name)).collect();
             "已记录测试命令，缺少可核实的执行结果。", "只知道工具已返回，还不能判断测试是否通过。",
             "核对测试报告，或用单条命令重跑并记录退出状态。")
@@ -214,6 +224,7 @@ mod tests {
                 scope: ChangeScope::WorktreeAtTurnEnd,
                 ..Default::default()
             },
+            executions: vec![],
             tests: if tests {
                 vec![TestResult { name: "cargo test".into(), status: TestStatus::Unknown, evidence: "event-test".into() }]
             } else {
@@ -233,6 +244,7 @@ mod tests {
             project_path: "C:/repo".into(),
             session_id: "session".into(),
             excerpt: Excerpt::default(),
+            execution: None,
         }
     }
 
@@ -265,6 +277,17 @@ mod tests {
         }
         assert!(is_decision_file(".github/workflows/ci.yml"));
         assert!(!is_decision_file("plain.notgithub/workflows/ci.yml"));
+    }
+
+    #[test]
+    fn failed_test_is_p2_with_execution_evidence() {
+        let mut work_unit = unit(&["src/lib.rs"], true);
+        work_unit.tests[0].status = TestStatus::Failed;
+        let insights = analyze(&work_unit, &[source_event()]);
+        let gap = insights.iter().find(|insight| insight.kind == InsightType::TestGap).expect("failed test should produce a test-gap insight");
+        assert_eq!(gap.risk_level, RiskLevel::P2);
+        assert_eq!(gap.evidence[0].reference, "event-test");
+        assert!(gap.conclusion.contains("非零退出码"));
     }
 
     #[test]

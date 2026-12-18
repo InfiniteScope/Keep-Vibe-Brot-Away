@@ -44,6 +44,22 @@ html, body {
 body.label-transparent { background: transparent; }
 body.label-settings { background: var(--surface); overflow-y: auto; }
 
+/* ---------- 滚动条 ---------- */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--divider);
+  border-radius: var(--r-full);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--outline);
+}
+
 /* ---------- 键盘可达性 ---------- */
 :focus-visible { outline: 2px solid var(--secondary); outline-offset: 2px; }
 button { font-family: var(--font); border: none; background: none; cursor: pointer; color: inherit; }
