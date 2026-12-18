@@ -1,6 +1,6 @@
 # 工程指南
 
-> 状态：Current ｜ 受众：贡献者与维护者 ｜ 权威范围：长期工程规则、验证命令、CI 与发布 ｜ 最近核对：2026-12-15
+> 状态：Current ｜ 受众：贡献者与维护者 ｜ 权威范围：长期工程规则、验证命令、CI 与发布 ｜ 最近核对：2026-12-18
 
 ## 开始修改前
 
@@ -28,25 +28,24 @@
 |---|---|
 | `src-tauri/` | Tauri 2 与 Rust 核心 |
 | `src/` | Vue 3 胶囊与设置界面 |
-| `adapters/` | Agent 适配器正本 |
-| `.opencode/plugins/` | opencode 项目部署副本 |
+| `shared/agent.rs` | 端点结构和 JSONL 增量读取的源文件 |
+| `.opencode/plugins/` | 供本仓库直接使用的 opencode 独立插件副本 |
+| `adapters/github-pages/site/` | 桌面发布器识别的静态站点模板，含隐藏的 `.nojekyll` |
+| `tests/` | 桌面界面和可选的跨仓检查 |
+| [KVBA.code-workspace](../KVBA.code-workspace) | 可选的 VS Code 入口，使用相对路径打开三个源码仓库 |
 | `docs/` | 当前文档、RFC 与历史材料 |
-| `.github/workflows/` | CI 与发布流水线 |
+| `.github/workflows/` | 桌面 CI 和发布流水线 |
 
-opencode 插件正本与部署副本必须完全一致：
+`kvba-android` 和 `kvba-adapters` 与桌面仓库并列，各自拥有依赖、测试、文档和 CI。日常构建无需父仓库、Git 子模块或其他项目的检出目录。按改动所在仓库分别提交。跨端协议有改动时，请在对应提交说明中记录配套版本和联调结果。
 
-```powershell
-$source = Get-FileHash adapters\opencode-plugin\kvba-plugin.ts
-$copy = Get-FileHash .opencode\plugins\kvba-plugin.ts
-if ($source.Hash -ne $copy.Hash) { throw "opencode 插件副本未同步" }
-```
+只使用一个仓库时直接打开它的目录。如果各仓库的本地名称不同，可在 VS Code 中另存工作区后调整路径。工作区不加载 Pages 仓库、真实简报或签名配置。
 
 ## 本地验证
 
 前端：
 
 ```powershell
-npm install
+npm ci
 npm run build
 ```
 
@@ -68,6 +67,7 @@ Windows 可在独立进程验证 Codex 本地接入。测试使用临时工作�
 
 ```powershell
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::windows_repository_to_card -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib workflow::tests::windows_two_turns_in_same_second -- --ignored --exact
 ```
 
 只有在用户明确授权、当前仓库有正在进行的 Codex 回合时，才运行下列只读核对。它要求检测到当前仓库的实际活动并成功读取该仓库的 Git 变更，只报告状态和数量，不写入 KVBA 生产目录。另有跨目录状态授权时可为测试进程设置 `KVBA_VERIFY_ALL_STATUS=1`。另有名称授权时可再设置 `KVBA_VERIFY_SHOW_NAMES=1`，只报告具有名称的行数。
@@ -85,24 +85,32 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::win
 
 普通单测 `reopening_a_compacted_turn_uses_the_real_start_not_the_repeated_context` 用大于回溯窗口的合成记录复现长回合。应用重启后，列表开始时间和事件时间必须一致，后续上下文记录只能更新最后活动时间。另见[简报与变更卡的独立历史回放](briefings.md#本地-codex-变更卡的独立回放)。
 
-Claude Code Rust 适配器：
+## 跨仓验证
+
+### 外部适配器
+
+完整安装步骤位于 `kvba-adapters/docs/installation.md`。Node 钩子、TypeScript 检查、Rust bridge、watcher 和回环测试从该仓库根目录运行，命令见其 README。旧脚本路径的迁移见[接入指南](adapters.md#外部适配器的安装位置)。
+
+两处文件需要同步。修改端点结构或 JSONL 读取时，从本仓库复制 `shared/agent.rs` 到适配器仓库同名位置。修改 opencode 插件时，从适配器的 `adapters/opencode-plugin/kvba-plugin.ts` 更新桌面仓库的 `.opencode/plugins/kvba-plugin.ts`。两端各自独立构建，运行时不会从相邻目录加载代码。
 
 ```powershell
-Push-Location adapters\claude-code
-cargo fmt --all --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
-Pop-Location
+# 从桌面仓库根目录运行。省略参数时默认查找同级 kvba-adapters。
+node tests/check-adapters.cjs ../kvba-adapters
 ```
 
-Node 适配器至少做语法与 JSON 校验：
+### 安卓阅读器
+
+`kvba-android` 根目录含 Gradle Wrapper、调试构建和设备验收说明。原 `android-reader/` 下的内容已移到该仓库根目录。需要联调配对、解密、已读、提醒或汇总时，在桌面仓库运行以下命令。
 
 ```powershell
-node --check adapters\claude-code-hook\kvba-claude-hook.mjs
-node --check adapters\codex-notify\kvba-codex-hook.mjs
-node --check adapters\trae-hook\kvba-trae-hook.mjs
-Get-Content adapters\trae-hook\hooks.sample.json -Raw | ConvertFrom-Json | Out-Null
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::pages::tests::android_editions -- --ignored --exact
 ```
+
+该测试仅向本仓库的 `src-tauri/target/reader-fixture/` 写入一个虚构的 `example.code` 和十份 `example-1.json` 到 `example-10.json`，不访问网络。按 `kvba-android/README.md` 的“与桌面端联调”一节将这 11 个文件复制到安卓仓库的 `app/build/reader-fixture/` 并重建测试 APK。只能用于独立调试应用，禁止将该目录提交到任一仓库。
+
+USB 验收需要独立授权的设备、adb、手机上的 curl 和未被占用的手机端口。指定 `KVBA_ANDROID_SERIAL` 后运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::tests::android::usb_reader -- --ignored --exact --nocapture`。可选 `KVBA_READER_PROMPT=1` 暂停各步骤，临时目录提供虚构 RSS 地址。测试不会打开其他应用。完成后检查 `adb reverse --list`。Pages 测试使用独立仓库和虚构数据，不依赖此转发。
+
+## 文档验证
 
 只改 Markdown 时，至少执行：
 
@@ -124,10 +132,10 @@ rg -n "work-units\.json|insights\.json|P0|P1|KVBA_DATA_DIR|72 项|三 Agent" REA
 检查项包括：
 
 - Ubuntu 上的前端类型检查与 Vite 构建。
-- opencode 插件副本一致性、独立严格 TypeScript 检查。
-- Trae 钩子语法与示例 JSON。
-- Windows、Ubuntu、macOS 上两个 Rust 工程的 rustfmt、Clippy `-D warnings` 和单元测试。
+- Windows、Ubuntu、macOS 上桌面 Rust 工程的 rustfmt、Clippy `-D warnings` 和单元测试。
 - Windows 在单独进程运行 Codex 虚构会话到 Git 证据卡片的集成测试，验证 Tauri 窗口通知实际送达。CI 不读取真实会话。
+
+适配器的 Node、插件和原生工程检查随 `kvba-adapters` 维护。安卓单测、Lint 与调试 APK 构建随 `kvba-android` 维护。
 
 PR 交付前应等待所有必需检查完成，不能用单个平台本地通过代替矩阵结果。
 

@@ -8,8 +8,20 @@ KVBA 不接管 Agent，也不会因分析失败阻塞开发流程。每个 `Work
 
 - 想立即运行：从[快速开始](#快速开始)开始。
 - 想接入 Agent：阅读[适配器指南](docs/adapters.md)。
-- 想在离开 IDE 后阅读项目变化，可在“设置 → 项目简报”查看今日目录，按[简报使用与验收指南](docs/briefings.md)配置私有 RSS 或 Obsidian。QQ 目前只支持本机试读。
+- 「设置 → 项目简报」默认读精选。失败、明确风险和待决事项单独提醒。同一轮安静 15 分钟后才汇总有依据的成果。其他本地记录仍在「今天」和「最近」。用「获取 RSS」开启独立 GitHub Pages 加密同步，安卓配对后可在应用内直接阅读，或复制本机 RSS 地址。另有私有直连、Obsidian 归档和 QQ 本机试读。详见[简报指南](docs/briefings.md)。
 - 准备贡献代码：先读[当前架构](docs/architecture.md)和[工程指南](docs/engineering.md)。
+
+## 选对仓库
+
+本仓库负责桌面应用、内置 Codex 检测、简报生成和加密发布。只开发桌面端时，直接按[快速开始](#快速开始)操作即可。
+
+| 要做的事 | 仓库 | 入口 |
+| --- | --- | --- |
+| 修改胶囊、桌面设置、选题、发送时机或加密发布 | `Keep-Vibe-Brot-Away` | [工程指南](docs/engineering.md) |
+| 修改安卓界面、配对、缓存、通知或手机 RSS | `kvba-android` | 仓库根目录的 `README.md` 和 Gradle Wrapper |
+| 修改外部 Agent 接入、配置模板或 Rust bridge | `kvba-adapters` | 仓库内的 `docs/installation.md` 和 `adapters/` |
+
+三个源码仓库独立提交和构建。放在同一个父目录后，可用 VS Code 打开 [KVBA.code-workspace](KVBA.code-workspace)，按仓库切换改动和提交。修改共享文件或简报格式时，按[跨仓验证](docs/engineering.md#跨仓验证)联调。GitHub Pages 试读站独立存放静态文件和虚构密文。
 
 ## 当前成熟度
 
@@ -20,11 +32,11 @@ KVBA 不接管 Agent，也不会因分析失败阻塞开发流程。每个 `Work
 | 本地事件摄入 | 已实现；随机端口与鉴权令牌仅绑定 `127.0.0.1` |
 | 回合聚合 | 已实现；在 `turn.ended` 或有效的 `session.ended` 收口 |
 | Git 证据 | 已实现回合结束时相对 `HEAD` 的工作区快照；不能精确归因本回合 |
-| 测试证据 | 能识别测试命令，但事件协议没有可靠的执行结果，状态记为 `Unknown` |
+| 测试证据 | 仅对有明确退出码且可归属到单条检查命令的执行记录标记通过或失败。缺少依据时保留 `Unknown` |
 | 洞察 | 已实现带结论、证据、建议动作、风险级别和置信度的结构化输出 |
 | 高风险主动提醒 | 主动展开策略已实现；生产分析器尚不生成 P0 或 P1，因此当前不会自动触发 |
 | 认知持久化 | `WorkUnit` 与 `Insight` 统一写入原子快照 `cognition.json` |
-| 项目简报 | 本机模板生成，按项目预览和授权。RSS 只在本机监听，笔记单向导出，渠道默认关闭 |
+| 项目简报 | 本机模板生成，按项目预览和授权。支持安卓离线阅读、独立 Pages 密文、回环 RSS 和笔记单向导出，渠道默认关闭 |
 
 完整限制与后续方向见[当前状态](docs/status.md)。产品方向与阶段决策见 [RFC-0003](docs/rfcs/RFC-0003-workunit-cognition-ledger.md)。
 
@@ -78,7 +90,7 @@ npm run tauri build -- --bundles nsis
 | Agent | 推荐入口 |
 |---|---|
 | opencode | TypeScript 插件 |
-| Claude Code | Node 钩子；Rust bridge 与 JSONL watcher 为可选方案 |
+| Claude Code | Node 钩子或 Rust bridge 支持[明确的命令失败](docs/briefings.md)，另有只读 JSONL watcher |
 | Codex | 在「设置 → Codex 本地接入」连接一个 Git 仓库，其他主会话可单独开启状态和文件夹名。旧版 `notify` 脚本仅报告完成 |
 | Trae | Node 钩子 |
 
@@ -86,7 +98,7 @@ npm run tauri build -- --bundles nsis
 
 **点「看变化」了解当前项目。** 面板按变化、影响和验证步骤展示本地工作区与最近提交的差别。「查看依据」会列出仓库内的相对文件名和可定位的行号。手动查看不会入队。当前仓库正常结束回合时，能核实的新变化会合成一张卡。点圆点可直接阅读，点「已读」归档。未采集测试结果时显示「测试结果未知」。
 
-安装、能力矩阵、验证和故障排查见[适配器指南](docs/adapters.md)。外部适配器从 `endpoint.json` 发现本机端点，内置的 Codex 检测直接使用本地事件存储。
+已有钩子直接指向旧桌面仓库时，请按[迁移说明](docs/adapters.md#外部适配器的安装位置)更新路径。外部适配器从 `endpoint.json` 发现本机端点，内置的 Codex 检测直接使用本地事件存储。
 
 ## 工作方式
 
@@ -109,7 +121,7 @@ Coding Agent
 ## 架构摘要
 
 ```text
-adapters/
+kvba-adapters（独立仓库）
   └─ POST /kvba/events（本机回环 + 鉴权）
 src-tauri/src/
   ├─ events/       事件校验、判重与滚动日志
@@ -162,12 +174,12 @@ cargo test --locked
 Pop-Location
 ```
 
-完整 CI、适配器验证和发布规则见[工程指南](docs/engineering.md)。
+桌面 CI、跨仓联调和发布规则见[工程指南](docs/engineering.md)。
 
 | 文档 | 作用 |
 |---|---|
 | [文档导航](docs/README.md) | 文档职责、权威层级与阅读路径 |
-| [适配器指南](docs/adapters.md) | 安装、验证、故障排查和能力矩阵 |
+| [适配器指南](docs/adapters.md) | 桌面接入、外部钩子迁移和能力矩阵 |
 | [当前架构](docs/architecture.md) | 已实现的数据流、存储和边界 |
 | [当前状态](docs/status.md) | 已实现能力、已知限制与下一步 |
 | [工程指南](docs/engineering.md) | 贡献规则、检查命令、CI 与发布 |

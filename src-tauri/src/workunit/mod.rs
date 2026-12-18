@@ -7,126 +7,81 @@ pub mod git;
 pub(crate) mod layout;
 pub mod review;
 
-use std::collections::{BTreeMap, VecDeque};
-
-use serde::{Deserialize, Serialize};
-
-use crate::events::NormalizedEvent;
+use crate::prelude::*;
 
 pub const MAX_WORKUNIT_EVENTS: usize = 200;
 pub const WORKUNIT_KEEP: usize = 100;
+pub(crate) const QUIET: i64 = 15 * 60;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum WorkUnitMode {
-    #[default]
-    Control,
-    Learning,
+catalog!(#[derive(Default)] #[serde(rename_all = "camelCase")] pub enum ChangeScope, description -> &'static str {
+    WorktreeAtTurnEnd => "回合结束时工作区相对 HEAD 的快照",
+    PartialWorktreeAtTurnEnd => "未完整采集的工作区快照",
+    AgentEvents => "Agent 事件声明的相关文件",
+    #[default] Unavailable => "无可用变更证据",
+});
+
+records! { derive(Debug, PartialEq, Eq, Default)
+    #[derive(Copy)] pub enum WorkUnitMode { #[default] Control, Learning }
+    #[derive(Copy)] pub enum TestStatus { Passed, Failed, Skipped, #[default] Unknown }
+
+    #[serde(default)] pub struct FileChange { pub path: String, pub additions: u64, pub deletions: u64, pub hunks: u64 }
+
+    #[serde(default)] pub struct ChangeSet {
+        pub base_ref: Option<String>, pub head_ref: Option<String>, pub files: Vec<FileChange>,
+        pub scope: ChangeScope,
+        /// A conservative presentation hint, never a verification result.
+        pub formatting_only: bool,
+        /// Local display and comparison data. Never copy free text to outgoing feeds.
+        #[serde(skip_serializing_if = "Option::is_none")] pub review: Option<review::Review>,
+        #[serde(skip_serializing_if = "Option::is_none")] pub collection_error: Option<String>,
+    }
+
+    #[serde(default)] pub struct TestResult { pub name: String, pub status: TestStatus, pub evidence: String }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum ChangeScope {
-    WorktreeAtTurnEnd,
-    PartialWorktreeAtTurnEnd,
-    AgentEvents,
-    #[default]
-    Unavailable,
-}
-
-impl ChangeScope {
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::WorktreeAtTurnEnd => "回合结束时工作区相对 HEAD 的快照",
-            Self::PartialWorktreeAtTurnEnd => "未完整采集的工作区快照",
-            Self::AgentEvents => "Agent 事件声明的相关文件",
-            Self::Unavailable => "无可用变更证据",
-        }
+records! { projection #[derive(Debug, PartialEq, Eq)] pub struct WorkUnit
+    from NormalizedEvent::close_turn(&self, source: &[NormalizedEvent], since: i64) {
+        let project_id = format!("proj_{}", project_key(&self.project_path));
+        let (agent, session_id) = (self.emitter.clone(), self.session());
+        let (seed, start_at) = (format!("{project_id}|{}|{session_id}|{}", agent_family(&agent), self.id), source[0].ts);
+    } {
+        pub id: String = format!("wu_{}", short_id(seed, 16)), pub project_id: String, pub session_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")] pub agent: String,
+        pub goal: String = infer_goal(source), pub mode: WorkUnitMode = WorkUnitMode::Control,
+        pub start_at: i64, pub end_at: i64 = self.ts, pub events: Vec<String> = source.iter().map(|e| e.id.clone()).collect(),
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub active_since: Option<i64> = (since != start_at).then_some(since),
+        pub change_set: ChangeSet = ChangeSet::default(), pub tests: Vec<TestResult> = extract_tests(source),
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct FileChange {
-    pub path: String,
-    pub additions: u64,
-    pub deletions: u64,
-    pub hunks: u64,
+pub(crate) fn line_totals(changes: impl Iterator<Item = (u64, u64)>) -> (u64, u64, usize) {
+    changes
+        .fold((0, 0, 0), |(a, d, u), (plus, minus)| (a.saturating_add(plus), d.saturating_add(minus), u + usize::from(plus == 0 && minus == 0)))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ChangeSet {
-    pub base_ref: Option<String>,
-    pub head_ref: Option<String>,
-    pub files: Vec<FileChange>,
-    pub scope: ChangeScope,
-    /// A conservative presentation hint, never a verification result.
-    pub formatting_only: bool,
-    /// Local display and comparison data. Never copy free text to outgoing feeds.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub review: Option<review::Review>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub collection_error: Option<String>,
+queries! { in ChangeSet;
+    /// Analysis and phone updates require a complete end-of-turn snapshot.
+    pub(crate) complete_review(&self) -> Option<&review::Review> =
+        self.review.as_ref().filter(|_| self.scope == ChangeScope::WorktreeAtTurnEnd && self.collection_error.is_none());
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum TestStatus {
-    Passed,
-    Failed,
-    Skipped,
-    #[default]
-    Unknown,
+queries! { in WorkUnit;
+    pub(crate) activity_key(&self) -> String = crate::events::session_key(&self.agent, &self.session_id);
+    pub(crate) checks(&self) -> impl Iterator<Item = &TestResult> =
+        self.tests.iter().filter(|t| !t.evidence.is_empty() && self.events.contains(&t.evidence));
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct TestResult {
-    pub name: String,
-    pub status: TestStatus,
-    pub evidence: String,
-}
+records! { local pub struct CompletedWorkUnit {
+    pub work_unit: WorkUnit, pub project_path: String, pub boundary_event_id: String, pub source_events: Vec<NormalizedEvent>,
+} }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkUnit {
-    pub id: String,
-    pub project_id: String,
-    pub session_id: String,
-    pub goal: String,
-    pub mode: WorkUnitMode,
-    pub start_at: i64,
-    pub end_at: i64,
-    pub events: Vec<String>,
-    pub change_set: ChangeSet,
-    pub tests: Vec<TestResult>,
-}
-
-#[derive(Debug, Clone)]
-pub struct CompletedWorkUnit {
-    pub work_unit: WorkUnit,
-    pub project_path: String,
-    pub boundary_event_id: String,
-    pub source_events: Vec<NormalizedEvent>,
-}
-
-pub fn is_completion_boundary(event: &NormalizedEvent) -> bool {
-    match event.event_type.as_str() {
-        "turn.ended" => event.excerpt.intent.trim() != "子代理回合结束",
-        "session.ended" => true,
-        _ => false,
-    }
-}
-
-fn same_session(event: &NormalizedEvent, boundary: &NormalizedEvent) -> bool {
-    if boundary.session_id.is_empty() {
-        event.session_id.is_empty() && event.emitter == boundary.emitter
-    } else {
-        event.session_id == boundary.session_id
-            && crate::events::agent_family(&event.emitter)
-                == crate::events::agent_family(&boundary.emitter)
-    }
+queries! {
+    pub is_completion_boundary(event: &NormalizedEvent) -> bool = event.event_type == "session.ended"
+        || (event.event_type == "turn.ended" && event.excerpt.intent.trim() != "子代理回合结束");
+    // Anonymous turns cannot cross emitters. Identified turns may cross compatible adapters.
+    same_session(event: &NormalizedEvent, boundary: &NormalizedEvent) -> bool =
+        event.session_id == boundary.session_id && (event.emitter == boundary.emitter
+            || !event.session_id.is_empty() && agent_family(&event.emitter) == agent_family(&boundary.emitter));
 }
 
 /// Close one WorkUnit at a turn/session boundary.
@@ -134,179 +89,141 @@ fn same_session(event: &NormalizedEvent, boundary: &NormalizedEvent) -> bool {
 /// Ingestion order defines turn boundaries. Adapters must preserve delivery
 /// order: guessing from second-level timestamps would let one event leak into
 /// two adjacent WorkUnits.
-pub fn aggregate_at_boundary(
-    events: &VecDeque<NormalizedEvent>,
-    boundary_event_id: &str,
-) -> Option<CompletedWorkUnit> {
-    let boundary = events.iter().find(|event| event.id == boundary_event_id)?;
-    if !is_completion_boundary(boundary) {
-        return None;
+pub fn aggregate_at_boundary(events: &VecDeque<NormalizedEvent>, boundary_event_id: &str) -> Option<CompletedWorkUnit> {
+    let index = events.iter().rposition(|e| e.id == boundary_event_id)?;
+    let boundary = &events[index];
+    return_if!(!is_completion_boundary(boundary), None);
+    // Walk only this session, copying at most one bounded turn in arrival order.
+    let same = events.range(..index).rev().filter(|e| same_session(e, boundary)).take(MAX_WORKUNIT_EVENTS - 1);
+    // An abandoned turn can extend a round, without contributing any of its evidence.
+    // Conversely, a long-running turn can cross an entire quiet window.
+    let (mut since, mut prior) = (boundary.active_since(), same.clone().take_while(|e| !is_completion_boundary(e)));
+    while let Some(e) = prior.next().filter(|e| since.saturating_sub(e.ts) < QUIET) {
+        since = since.min(e.active_since());
     }
-
-    let candidates: Vec<NormalizedEvent> = events
-        .iter()
-        .filter(|event| same_session(event, boundary))
-        .cloned()
-        .collect();
-
-    let boundary_index = candidates
-        .iter()
-        .position(|event| event.id == boundary_event_id)?;
-    let start_index = candidates[..boundary_index]
-        .iter()
-        .rposition(|event| {
-            is_completion_boundary(event)
-                || matches!(event.event_type.as_str(), "turn.started" | "turn.aborted")
-        })
-        .map(|index| index + usize::from(candidates[index].event_type != "turn.started"))
-        .unwrap_or(0);
-    let mut source_events = candidates[start_index..=boundary_index].to_vec();
-
-    // session.ended only flushes a still-open turn. A preceding turn boundary
-    // already closed the useful events, so do not create an empty duplicate.
-    if boundary.event_type == "session.ended" && source_events.len() == 1 {
-        return None;
-    }
-    if source_events.len() > MAX_WORKUNIT_EVENTS {
-        source_events.drain(..source_events.len() - MAX_WORKUNIT_EVENTS);
-    }
-
-    let project_id = format!("proj_{}", crate::state::project_key(&boundary.project_path));
-    let session_id = if boundary.session_id.is_empty() {
-        format!("emitter:{}", boundary.emitter)
-    } else {
-        boundary.session_id.clone()
-    };
-    let id_seed = format!(
-        "{project_id}|{}|{session_id}|{}",
-        crate::events::agent_family(&boundary.emitter),
-        boundary.id
-    );
-    let id = format!("wu_{}", &blake3::hash(id_seed.as_bytes()).to_hex()[..16]);
-    let start_at = source_events
-        .first()
-        .map(|event| event.ts)
-        .unwrap_or(boundary.ts);
-
-    Some(CompletedWorkUnit {
-        work_unit: WorkUnit {
-            id,
-            project_id,
-            session_id,
-            goal: infer_goal(&source_events),
-            mode: WorkUnitMode::Control,
-            start_at,
-            end_at: boundary.ts,
-            events: source_events.iter().map(|event| event.id.clone()).collect(),
-            change_set: ChangeSet::default(),
-            tests: extract_tests(&source_events),
-        },
-        project_path: boundary.project_path.clone(),
-        boundary_event_id: boundary.id.clone(),
-        source_events,
-    })
+    let active = same.take_while(|e| !is_completion_boundary(e) && e.event_type != "turn.aborted");
+    let mut source_events =
+        std::iter::once(boundary).chain(active.take_while_inclusive(|e| e.event_type != "turn.started")).cloned().collect_vec();
+    return_if!(boundary.event_type == "session.ended" && source_events.len() == 1, None);
+    source_events.reverse();
+    let work_unit = boundary.close_turn(&source_events, since);
+    let (project_path, boundary_event_id) = (boundary.project_path.clone(), boundary.id.clone());
+    Some(CompletedWorkUnit { work_unit, project_path, boundary_event_id, source_events })
 }
 
 fn infer_goal(events: &[NormalizedEvent]) -> String {
-    let candidate = events
-        .iter()
-        .find(|event| {
-            event.event_type == "message.updated" && !event.excerpt.intent.trim().is_empty()
-        })
-        .or_else(|| {
-            events.iter().find(|event| {
-                let intent = event.excerpt.intent.trim();
-                !intent.is_empty() && !is_generic_boundary_intent(intent)
-            })
-        });
-    candidate
-        .map(|event| truncate_chars(event.excerpt.intent.trim(), 500))
-        .unwrap_or_default()
+    let mut intents = events.iter().map(|e| (e.event_type.as_str(), e.excerpt.intent.trim())).filter(|(_, i)| !i.is_empty());
+    let chosen = intents.clone().find(|(t, _)| *t == "message.updated").or_else(|| intents.find(|(_, i)| !is_generic_boundary_intent(i)));
+    chosen.map(|(_, i)| truncate_chars(i, MAX_INTENT_CHARS)).unwrap_or_default()
 }
 
-fn is_generic_boundary_intent(intent: &str) -> bool {
-    intent == "回合结束"
-        || intent == "回合结束(停止钩子应答)"
-        || intent == "本轮处理结束"
-        || intent == "Codex 回合结束"
-        || intent.starts_with("会话结束(")
+queries! { pub(crate) is_generic_boundary_intent(intent: &str) -> bool =
+matches!(intent, "回合结束" | "回合结束(停止钩子应答)" | "本轮处理结束" | "Codex 回合结束") || intent.starts_with("会话结束("); }
+
+// Only fixed labels and advice may leave the desktop. Arguments stay local.
+catalog!(pub(crate) enum Check, advice -> &'static str {
+    Test => "先定位第一处报错，区分用例失败和测试未能启动。修复后重跑原命令。",
+    CompileTests => "查看编译日志中最早失败的步骤。修复后先重新编译，再运行用例。",
+    Build => "先看构建日志中最早失败的步骤。修复后按相同参数重新构建。",
+    Types => "先查看第一处类型错误，对照调用方传入的值和声明。修复后重跑类型检查。",
+    Lint => "先核对第一条未通过的规则和对应代码。修改后重跑代码检查。",
+});
+
+macro_rules! tests {
+    ($($label:literal => $($cmd:literal)|+),+ $(,)?) => {
+        const TESTS: &[(&str, &str)] = &[$($(($cmd, $label),)+)+];
+    };
+}
+tests! {
+    "Rust" => "cargo test", "Node.js" => "node --test", "Python" => "python -m unittest",
+    "npm" => "npm test" | "npm run test", "pnpm" => "pnpm test" | "pnpm run test",
+    "Yarn" => "yarn test" | "yarn run test", "pytest" => "pytest" | "python -m pytest",
+    "Go" => "go test", ".NET" => "dotnet test", "Maven" => "mvn test",
+    "Gradle" => "gradle test" | "./gradlew test" | "gradlew.bat test" | r".\gradlew.bat test",
+}
+
+pub(crate) fn check(name: &str) -> Option<(&'static str, Check)> {
+    use Check::*;
+    let cmd = name.strip_prefix("$ ").unwrap_or(name).trim();
+    let mut words = cmd.split_ascii_whitespace();
+    let starts = |s: &str| cmd.strip_prefix(s).is_some_and(|t| t.is_empty() || t.starts_with([' ', '\t']));
+    if let Some((_, label)) = TESTS.iter().find(|(s, _)| starts(s)) {
+        return Some(match *label {
+            "Rust" if words.by_ref().take_while(|a| *a != "--").contains(&"--no-run") => ("Rust 测试编译", CompileTests),
+            "Go" if words.contains(&"-c") => ("Go 测试编译", CompileTests),
+            _ => (*label, Test),
+        });
+    }
+    let (tool, arg) = (words.next()?, words.next()?);
+    Some(match (tool, arg) {
+        ("cargo", "check") => ("Rust 编译检查", Build),
+        ("cargo", "build") => ("Rust 构建", Build),
+        ("cargo", "clippy") => ("Clippy", Lint),
+        ("go", "build") => ("Go 构建", Build),
+        ("dotnet", "build") => (".NET 构建", Build),
+        ("tsc", "--noEmit") => ("类型检查", Types),
+        ("npm" | "pnpm" | "yarn", _) if arg == "run" || tool != "npm" => match if arg == "run" { words.next()? } else { arg } {
+            "build" => ("项目构建", Build),
+            "typecheck" | "type-check" => ("类型检查", Types),
+            "lint" => ("代码检查", Lint),
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 fn extract_tests(events: &[NormalizedEvent]) -> Vec<TestResult> {
     let mut tests = BTreeMap::<String, TestResult>::new();
-    for event in events {
-        if event.event_type != "tool.completed" {
-            continue;
+    for event in events.iter().filter(|e| e.event_type == "tool.completed") {
+        let (cmd, mut status) = (event.excerpt.intent.trim(), check_status(event));
+        if status == TestStatus::Unknown {
+            let lower = format!("{} {}", cmd, event.excerpt.diff_head).to_ascii_lowercase();
+            if !TESTS.iter().any(|(marker, _)| lower.contains(marker)) {
+                continue;
+            }
         }
-        let text = format!("{} {}", event.excerpt.intent, event.excerpt.diff_head);
-        let lower = text.to_ascii_lowercase();
-        let is_test = [
-            "cargo test",
-            "npm test",
-            "npm run test",
-            "pnpm test",
-            "yarn test",
-            "pytest",
-            "python -m unittest",
-            "go test",
-            "dotnet test",
-            "mvn test",
-            "gradle test",
-        ]
-        .iter()
-        .any(|marker| lower.contains(marker));
-        if !is_test {
-            continue;
-        }
-        let name = truncate_chars(event.excerpt.intent.trim(), 160);
-        let name = if name.is_empty() {
+        let name = if cmd.is_empty() {
             format!("{} test command", event.tool_name)
+        } else if cmd.chars().count() > 160 {
+            let prefix = truncate_chars(cmd, 142);
+            // Never let a cropped flag turn a build-only command into a test run.
+            when!(check(&prefix) != check(cmd) => status = TestStatus::Unknown);
+            format!("{prefix}…#{}", short_id(cmd, 16))
         } else {
-            name
+            cmd.to_owned()
         };
-        tests.entry(name.clone()).or_insert(TestResult {
-            name,
-            // kvba.event.v1 has no process exit status. A completed tool call
-            // is not evidence that the command itself passed.
-            status: TestStatus::Unknown,
-            evidence: event.id.clone(),
-        });
+        when!(status != TestStatus::Unknown || !tests.contains_key(&name) =>
+            tests.insert(name.clone(), TestResult { name, status, evidence: event.id.clone() }));
     }
     tests.into_values().collect()
 }
 
-pub fn changes_from_events(events: &[NormalizedEvent], git_error: Option<String>) -> ChangeSet {
-    let mut files = BTreeMap::<String, FileChange>::new();
-    for event in events {
-        if !crate::gate::is_write_event(event) {
-            continue;
-        }
-        for path in &event.excerpt.files {
-            let path = path.trim();
-            if path.is_empty() {
-                continue;
-            }
-            files.entry(path.to_string()).or_insert_with(|| FileChange {
-                path: path.to_string(),
-                ..Default::default()
-            });
-        }
-    }
-    let files: Vec<FileChange> = files.into_values().collect();
-    ChangeSet {
-        scope: if files.is_empty() {
-            ChangeScope::Unavailable
-        } else {
-            ChangeScope::AgentEvents
-        },
-        files,
-        collection_error: git_error,
-        ..Default::default()
+// Only attribute a process result to a single recognized check. A mention in
+// a diff, shell pipeline, "echo cargo test" or error wording is not a result.
+fn standalone(cmd: &str) -> Option<Check> {
+    let inspect = |a| matches!(a, "--help" | "--version" | "--dry-run" | "--list" | "--list-tests" | "--collect-only" | "--co" | "-h");
+    return_if!(cmd.contains(['\n', '\r', '|', '&', ';', '`', '$', '>', '<', '#']) || cmd.split_ascii_whitespace().any(inspect), None);
+    check(cmd).map(|(_, kind)| kind)
+}
+
+fn check_status(event: &NormalizedEvent) -> TestStatus {
+    let cmd = event.excerpt.intent.trim();
+    let single = matches!(event.tool_name.as_str(), "bash" | "powershell")
+        && event.excerpt.intent.chars().count() < MAX_INTENT_CHARS
+        && standalone(cmd.strip_prefix("$ ").unwrap_or(cmd).trim()).is_some();
+    match (single, event.excerpt.exit_code) {
+        (true, Some(0)) => TestStatus::Passed,
+        (true, Some(_)) => TestStatus::Failed,
+        _ => TestStatus::Unknown,
     }
 }
 
-fn truncate_chars(text: &str, max: usize) -> String {
-    text.chars().take(max).collect()
+pub fn changes_from_events(events: &[NormalizedEvent], git_error: Option<String>) -> ChangeSet {
+    let paths = events.iter().filter(|e| crate::gate::is_write_event(e)).flat_map(|e| &e.excerpt.files).map(|s| s.trim());
+    let change = |path: &str| FileChange { path: path.to_owned(), ..Default::default() };
+    let files = paths.filter(|s| !s.is_empty()).sorted_unstable().dedup().map(change).collect_vec();
+    let scope = if files.is_empty() { ChangeScope::Unavailable } else { ChangeScope::AgentEvents };
+    ChangeSet { scope, files, collection_error: git_error, ..Default::default() }
 }
 
 #[cfg(test)]
@@ -320,19 +237,146 @@ mod tests {
             id: id.into(),
             emitter: "test-adapter".into(),
             event_type: event_type.into(),
-            tool_name: if event_type == "tool.completed" {
-                "bash".into()
-            } else {
-                String::new()
-            },
+            tool_name: if event_type == "tool.completed" { "bash".into() } else { String::new() },
             ts,
             project_path: "C:/repo/app".into(),
             session_id: session.into(),
-            excerpt: Excerpt {
-                intent: intent.into(),
-                ..Default::default()
-            },
+            excerpt: Excerpt { intent: intent.into(), ..Default::default() },
         }
+    }
+
+    #[test]
+    fn only_attributable_command_results_count_and_latest_retry_wins() {
+        let run = |cmd: &str, code: Option<i32>| {
+            let mut ev = event("one", "tool.completed", "a", 1, cmd);
+            ev.excerpt.exit_code = code;
+            ev
+        };
+        for cmd in [
+            "echo cargo test failed",
+            "npm test:watch",
+            "npm test && true",
+            "cargo test | tee log",
+            "pytest; false",
+            "npm test\nexit 1",
+            "cargo test $(whoami)",
+            "cargo test --help",
+            "pytest --version",
+            "pytest --collect-only",
+            "python -m pytest --co",
+            "dotnet test --list-tests",
+            "cargo test -- --list",
+            "npm run lint --dry-run",
+            "node --test -h",
+            &format!("npm test {}", "a".repeat(500)),
+        ] {
+            assert_eq!(check_status(&run(cmd, Some(3))), TestStatus::Unknown);
+        }
+        let mut ps = run("$ npm run typecheck", Some(7));
+        ps.tool_name = "powershell".into();
+        assert_eq!(check_status(&ps), TestStatus::Failed);
+        ps.excerpt.exit_code = Some(0);
+        assert_eq!(check_status(&ps), TestStatus::Passed);
+        ps.excerpt.intent.push_str(" ; exit 0");
+        assert_eq!(check_status(&ps), TestStatus::Unknown);
+        let mut edit = run("cargo test", Some(33));
+        edit.tool_name = "edit".into();
+        assert_eq!(check_status(&edit), TestStatus::Unknown);
+        let cmd = "$ cargo test --locked";
+        let failed = run(cmd, Some(101));
+        assert_eq!(extract_tests(&[failed.clone(), run(cmd, None)])[0].status, TestStatus::Failed);
+        let mut passed = run(cmd, Some(0));
+        passed.id = "retry".into();
+        let results = extract_tests(&[failed, passed]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, TestStatus::Passed);
+        assert_eq!(results[0].evidence, "retry");
+        assert_eq!(check_status(&run("pytest", None)), TestStatus::Unknown);
+        let common = format!("cargo test {}", "x".repeat(180));
+        let long = extract_tests(&[run(&format!("{common}a"), Some(1)), run(&format!("{common}b"), Some(0))]);
+        assert_eq!(long.len(), 2);
+        assert!(long.iter().all(|t| t.name.chars().count() == 160));
+        assert!(long.iter().any(|t| t.status == TestStatus::Failed));
+    }
+
+    #[test]
+    fn compile_only_is_a_build_even_when_its_tests_fail_to_compile() {
+        for cmd in ["cargo test --no-run", "$ cargo test --workspace --no-run", "go test -c ./..."] {
+            let mut ev = event("compile", "tool.completed", "a", 9, cmd);
+            ev.excerpt.exit_code = Some(1);
+            let result = extract_tests(&[ev]).pop().unwrap();
+            assert_eq!(result.status, TestStatus::Failed);
+            assert!(matches!(check(&result.name), Some((_, Check::CompileTests))));
+        }
+        assert!(matches!(check("cargo build"), Some((_, Check::Build))));
+        let mut long = event("compile", "tool.completed", "a", 9, &format!("cargo test -p {} --no-run", "x".repeat(162)));
+        long.excerpt.exit_code = Some(0);
+        assert_eq!(extract_tests(&[long])[0].status, TestStatus::Unknown);
+    }
+
+    #[test]
+    fn precise_build_evidence_and_no_synthetic_test_results() {
+        let run = |command: &str, code| {
+            let mut e = event("check", "tool.completed", "a", 9, command);
+            e.excerpt.exit_code = code;
+            e
+        };
+        for cmd in [
+            "npm run build",
+            "$ cargo check --all",
+            "cargo clippy -- -D warnings",
+            "pnpm run type-check",
+            "yarn lint",
+            "tsc --noEmit",
+            "go build ./...",
+            "dotnet build",
+            "cargo build --release",
+            "pnpm typecheck",
+            "./gradlew test",
+            r".\gradlew.bat test",
+            "node --test tests/demo.js",
+        ] {
+            assert_eq!(extract_tests(&[run(cmd, Some(1))])[0].status, TestStatus::Failed, "{cmd}");
+            assert_eq!(extract_tests(&[run(cmd, Some(0))])[0].status, TestStatus::Passed, "{cmd}");
+        }
+        for cmd in [
+            "echo npm run build",
+            "npm run build:docs",
+            "npm build",
+            "cargo check | tee log",
+            "pnpm run build && false",
+            "npm run build\nexit 77",
+            "yarn typecheck; false",
+            "cd build",
+            "cargo clean",
+        ] {
+            assert!(extract_tests(&[run(cmd, Some(1))]).is_empty(), "{cmd}");
+        }
+        let mut edit = run("cargo build", Some(1));
+        edit.tool_name = "edit".into();
+        let mut mention = run("git diff", Some(1));
+        mention.excerpt.diff_head = "npm run build".into();
+        assert!(extract_tests(&[edit, mention, run("cargo build", None)]).is_empty());
+    }
+
+    #[test]
+    fn quiet_time_accounts_for_aborts_without_reusing_their_evidence() {
+        let history = |end: i64| {
+            VecDeque::from([
+                event("last", "turn.ended", "a", 100, ""),
+                event("noise", "turn.aborted", "a", 700, "not part of the next result"),
+                event("start", "turn.started", "a", 1200, ""),
+                event("other", "tool.completed", "b", 2000, "npm test"),
+                event("done", "turn.ended", "a", end, ""),
+            ])
+        };
+        let short = aggregate_at_boundary(&history(1300), "done").unwrap().work_unit;
+        assert_eq!(short.start_at, 1200);
+        assert_eq!(short.active_since, Some(700));
+        assert_eq!(short.events, ["start", "done"]);
+        let long = aggregate_at_boundary(&history(2100), "done").unwrap().work_unit;
+        assert_eq!(long.active_since, Some(2100));
+        assert_eq!(long.events, short.events);
     }
 
     #[test]
@@ -351,10 +395,8 @@ mod tests {
 
     #[test]
     fn same_second_tool_event_before_boundary_is_included() {
-        let events = VecDeque::from([
-            event("late-tool", "tool.completed", "a", 10, "cargo test"),
-            event("end", "turn.ended", "a", 10, "回合结束"),
-        ]);
+        let events =
+            VecDeque::from([event("late-tool", "tool.completed", "a", 10, "cargo test"), event("end", "turn.ended", "a", 10, "回合结束")]);
         let completed = aggregate_at_boundary(&events, "end").unwrap();
         assert_eq!(completed.work_unit.events, vec!["late-tool", "end"]);
         assert_eq!(completed.work_unit.tests.len(), 1);
@@ -377,13 +419,7 @@ mod tests {
 
     #[test]
     fn codex_boundary_can_form_single_event_unit() {
-        let events = VecDeque::from([event(
-            "codex-end",
-            "turn.ended",
-            "thread-1",
-            10,
-            "Codex 收尾:implemented parser",
-        )]);
+        let events = VecDeque::from([event("codex-end", "turn.ended", "thread-1", 10, "Codex 收尾:implemented parser")]);
         let completed = aggregate_at_boundary(&events, "codex-end").unwrap();
         assert_eq!(completed.work_unit.events, vec!["codex-end"]);
         assert!(completed.work_unit.goal.contains("implemented parser"));
@@ -393,11 +429,8 @@ mod tests {
     fn subagent_stop_does_not_close_main_turn() {
         let subagent = event("sub", "turn.ended", "a", 2, "子代理回合结束");
         assert!(!is_completion_boundary(&subagent));
-        let events = VecDeque::from([
-            event("tool", "tool.completed", "a", 1, "edit"),
-            subagent,
-            event("end", "turn.ended", "a", 3, "回合结束"),
-        ]);
+        let events =
+            VecDeque::from([event("tool", "tool.completed", "a", 1, "edit"), subagent, event("end", "turn.ended", "a", 3, "回合结束")]);
         let completed = aggregate_at_boundary(&events, "end").unwrap();
         assert_eq!(completed.work_unit.events.len(), 3);
     }
@@ -442,8 +475,7 @@ mod tests {
         opencode.emitter = "opencode-plugin".into();
         let mut boundary = event("end", "turn.ended", "shared", 3, "回合结束");
         boundary.emitter = "opencode-plugin".into();
-        let completed =
-            aggregate_at_boundary(&VecDeque::from([claude, opencode, boundary]), "end").unwrap();
+        let completed = aggregate_at_boundary(&VecDeque::from([claude, opencode, boundary]), "end").unwrap();
         assert_eq!(completed.work_unit.events, vec!["opencode", "end"]);
     }
 }

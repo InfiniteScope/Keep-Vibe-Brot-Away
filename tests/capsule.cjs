@@ -5,6 +5,11 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { chromium } = require("playwright");
 
+async function capture(page, scheme, name) {
+  const out = process.env.KVBA_UI_EVIDENCE;
+  if (out) await page.screenshot({path: path.join(out, "desktop-" + name + "-" + scheme + ".png"), animations:"disabled"});
+}
+
 function mockDesktop(label) {
   const callbacks = [], listeners = new Map();
   const project = "C:\\dev\\TestProject";
@@ -51,7 +56,7 @@ function mockDesktop(label) {
         case "settings_get": return { provider: "openai", dailyBudget: 80 };
         case "briefing_projects": return { active: "0123456789abcdef", projects: { "0123456789abcdef": "TestProject" } };
         case "briefing_view": return {
-          key: args.key, today: "2026-12-14", items: [], rss: null, vault: null,
+          key: args.key, today: "2026-12-14", items: [], selected: [], next: null, rss: null, vault: null,
           preferences: { alias: "示例", timezone: "", learning: false },
         };
         case "briefing_preview": return { ...args.proposal.preferences, count: 0, token: "preview", rss: null, vault: null };
@@ -88,12 +93,13 @@ function mockDesktop(label) {
 async function openView(browser, label, colorScheme, errors) {
   const [width, height] = { "capsule-panel": [344, 452], settings: [460, 600], "capsule-dot": [48, 48] }[label];
   const page = await browser.newPage({ viewport: { width, height }, locale: "zh-CN", colorScheme });
+  if (process.env.KVBA_UI_EVIDENCE) await page.clock.setFixedTime(new Date("2026-12-18T05:03:00Z"));
   page.on("pageerror", e => errors.push(e.message));
   page.setDefaultTimeout(5000);
   await page.route("**/*", route => {
     const asset = new URL(route.request().url()).pathname.slice(1) || "index.html";
     if (!/^(index\.html|assets\/index-[\w-]+\.(js|css))$/.test(asset)) return route.abort();
-    return route.fulfill({ path: path.join(__dirname, "../dist", asset) });
+    return route.fulfill({ path: path.join(process.env.KVBA_TEST_DIST || path.join(__dirname, "../dist"), asset) });
   });
   await page.addInitScript(mockDesktop, label);
   await page.goto("http://kvba.test/");
@@ -117,6 +123,7 @@ for (const scheme of ["light", "dark"]) {
     });
     await panel.getByText("OtherApp", { exact: true }).waitFor();
     await panel.getByText("仅状态 ·").waitFor();
+    await capture(panel, scheme, "sessions");
     assert.equal(await panel.locator(".sessions").getByText("其他目录").count(), 0);
     assert.equal(await panel.locator(".sessions li.active").count(), 2);
     assert.doesNotMatch(await panel.locator(".panel").innerHTML(), /C:\\dev\\/i);
@@ -155,6 +162,7 @@ for (const scheme of ["light", "dark"]) {
     await panel.getByText("你选了 A").waitFor();
     await panel.getByText("正确答案是 Vue 3").waitFor();
     await panel.getByText("package.json · dependencies.vue").waitFor();
+    await capture(panel, scheme, "practice");
     await panel.evaluate(async () => {
       window.mock.queue = [1, 2, 3].map(id => ({
         id: String(id), type: "tips", status: "pending", severity: "info", refFiles: [], text: "卡片 " + id,
@@ -181,6 +189,7 @@ for (const scheme of ["light", "dark"]) {
     await panel.getByText("对你的影响").waitFor();
     await panel.getByText("怎么验证").waitFor();
     await panel.getByText("测试结果未知").waitFor();
+    await capture(panel, scheme, "change");
     await panel.getByRole("button", { name: /查看依据/ }).click();
     await panel.getByText("src/components/SettingsView.vue · 第 220 行").waitFor();
     await click("下一项变化");
@@ -226,6 +235,7 @@ for (const scheme of ["light", "dark"]) {
     const settings = await openView(browser, "settings", scheme, errors);
     await settings.getByLabel("显示这些项目的文件夹名").check();
     await settings.getByText("OtherApp", { exact: true }).waitFor();
+    await capture(settings, scheme, "settings");
     assert.doesNotMatch(await settings.locator(".codex").innerHTML(), /C:\\dev\\/i);
     await settings.getByLabel("显示其他目录的主会话状态").uncheck();
     await settings.getByText("1 个会话进行中").waitFor();
@@ -247,6 +257,7 @@ for (const scheme of ["light", "dark"]) {
     assert.equal(await settings.evaluate(() => window.mock.writes.some(([cmd]) => cmd === "briefing_apply")), false);
     const dot = await openView(browser, "capsule-dot", scheme, errors);
     await dot.locator(".kvba-dot.live").waitFor();
+    await capture(dot, scheme, "dot");
     assert.match(await dot.locator(".kvba-dot").getAttribute("title"), /2 个会话进行中/);
     assert.deepEqual(errors, []);
   });
@@ -293,6 +304,7 @@ for (const scheme of ["light", "dark"]) {
     await panel.getByText("影响一：首项正文。").waitFor();
     await click("变化目录");
     await panel.getByText("变化目录 · 3 项").waitFor();
+    await capture(panel, scheme, "contents");
     assert.equal(await panel.locator(".toc-item").count(), 3);
     assert.equal(await panel.locator(".toc-item.active").count(), 1);
     assert.equal(await panel.locator('.toc-item[aria-current="true"]').count(), 1);
@@ -370,3 +382,301 @@ for (const scheme of ["light", "dark"]) {
     assert.deepEqual(errors, []);
   });
 }
+
+for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
+  test("手机订阅预览、授权、失焦遮罩、撤销与状态 · " + scheme, async t => {
+    const browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });
+    t.after(() => browser.close());
+    const errors = [];
+    const page = await openView(browser, "settings", scheme, errors);
+    await page.setViewportSize({width, height:600});
+    const out = process.env.KVBA_UI_EVIDENCE;
+    const dummy = out ? require(path.join(out, "dummy-qr.json")) : {text:"KVBA1:demo", path:"M0 0h1v1z", size:21};
+    await page.evaluate(qr => {
+      const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+      const sample = {path:"https://example.github.io/kvba-pages-lab/", count:2, sample:"登录与身份验证\n检查结果未知，先核对测试报告。"};
+      let pages = null, rss = null, proposal;
+      const delay = window.setTimeout.bind(window);
+      window.setTimeout = (callback, ms, ...args) => {
+        if (ms === 90000) window.mock.expire = callback;
+        return delay(callback, ms, ...args);
+      };
+      bridge.invoke = async (cmd, args) => {
+        const model = await (cmd === "briefing_view" ? prior(cmd,args) : null);
+        if (model) return structuredClone({...model, pages, rss, address:"127.0.0.1:17864",
+          next:"2026-12-18T05:04:35Z", selected:[
+            {id:"first", title:"1 项检查失败", urgent:true, at:"2026-12-18T04:49:35Z", description:"这轮工作涉及登录与身份验证。",
+              reading:{title:"1 项检查失败", summary:"这轮工作涉及登录与身份验证。", impact:"", nextAction:"先复现第一处失败。",evidenceSummary:"执行记录明确标为失败。"}},
+            {id:"second", title:"练习可直接查看答案和解析", urgent:false, at:"2026-12-18T04:00:00Z", description:"打开练习，无需先猜一个选项。"}
+          ]});
+        if (cmd === "briefing_pair") return qr;
+        if (cmd === "briefing_preview") {
+          proposal = args.proposal;
+          return {alias:"示例",token:"confirmation",count:2,learning:false,
+            pages: proposal.kind === "pages" || pages ? sample : null,
+            rss: proposal.kind === "readerLink" ? {...sample, selected: proposal.selected, path:proposal.origin + "/feeds/private/••••"} : null};
+        }
+        if (cmd !== "briefing_apply") return prior(cmd, args);
+        window.mock.writes.push([cmd,args]);
+        if (args.action.kind === "disablePages") pages = null;
+        if (args.action.kind === "revoke") rss = null;
+        if (args.action.kind === "confirm") {
+          if (args.action.token !== "confirmation") throw Error("wrong token");
+          if (proposal.kind === "pages") {
+            pages = {repo:proposal.repo,site:sample.path,sentAt:"2026-12-18T03:36:01Z",revision:1,delivery:{state:"queued",until:"2026-12-18T05:04:35Z"}};
+          } else if (proposal.kind === "rss") {
+            rss = {path:"/feeds/test", listening:true, credentials:[{kind:"basic",id:"sample",issued:"2026-12-18T03:30:00Z"}]};
+            return {password:"demo-password",link:null};
+          } else if (proposal.kind === "readerLink") {
+            if (proposal.origin !== "http://127.0.0.1:17864") throw Error("wrong origin");
+            rss = {path:"/feeds/test",listening:true,credentials:[{kind:proposal.selected ? "selected" : "link",id:"example",issued:"2026-12-18T03:30:00Z"}]};
+            return {password:null,link:{...qr,text:proposal.origin + "/feeds/private/example"}};
+          }
+        }
+        return {password:null,link:null};
+      };
+    },dummy);
+    const click = name => page.getByRole("button", { name, exact: true }).click();
+    const verify = async name => {
+      const bounds = await page.locator(".briefings,.bar,.scroll").evaluateAll(nodes =>
+        nodes.map(n => n.scrollWidth - n.clientWidth));
+      assert.ok(bounds.length === 3 && bounds.every(n => n <= 1), name + " overflow " + bounds);
+      await capture(page, scheme, name);
+    };
+    await page.getByRole("tab", {name:"项目简报"}).click();
+    await page.getByText(/若没有后续操作/).waitFor();
+    assert.equal(await page.locator(".briefings article").count(), 2);
+    await verify("selected");
+    const first = page.locator("article.pending").first();
+    await first.getByText(/先复现第一处失败/).waitFor();
+    assert.equal(await first.getByText("执行记录明确标为失败。").isVisible(), false);
+    await first.getByText("查看依据").click();
+    await first.getByText("执行记录明确标为失败。").waitFor();
+    assert.equal(await page.evaluate(() => window.mock.writes.length), 0);
+    await click("待确认 1");
+    assert.equal(await page.locator(".briefings article").count(), 1);
+    await click("进展");
+    assert.equal(await page.locator(".briefings article").count(), 1);
+    await page.getByText("练习可直接查看答案和解析").waitFor();
+    await page.getByText(/若没有后续操作/).waitFor();
+    await verify("progress");
+    await click("待核对 0");
+    await page.getByText("今天没有待核对的本地记录").waitFor();
+    await click("今天 0");
+    await page.getByText("今天还没有简报").waitFor();
+    await click("精选");
+    await click("获取 RSS");
+    await page.getByLabel("专用仓库").fill("example/kvba-pages-lab");
+    await verify("setup");
+    await click("预览加密同步");
+    await page.getByText(/历史可见/).waitFor();
+    await verify("preview");
+    await click("取消");
+    assert.equal(await page.evaluate(() => window.mock.writes.length), 0);
+    await click("预览加密同步");
+    await click("确认开启加密同步");
+    await page.getByText(/最近提交了第 1 版/).waitFor();
+    await page.getByText(/继续工作会推迟本轮汇总/).waitFor();
+    await verify("ready");
+    await click("显示配对码");
+    await page.getByRole("img",{name:"手机配对码"}).waitFor();
+    await verify("pair");
+    assert.ok(!(await page.content()).includes(dummy.text));
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    assert.equal(await page.locator(".secret svg").count(), 0);
+    await click("显示二维码");
+    await page.evaluate(() => window.mock.expire());
+    assert.equal(await page.locator(".secret").count(), 0);
+    await click("显示配对码");
+    await click("完成");
+    await click("关闭同步");
+    await page.getByText(/其他连接方式/).click();
+    const full = page.getByRole("checkbox", {name: /订阅完整记录/});
+    assert.equal(await full.isChecked(), false);
+    await click("预览私有链接");
+    await page.getByText(/安静 15 分钟/).waitFor();
+    await click("取消");
+    await full.check();
+    await click("预览私有链接");
+    await page.getByText(/完整记录包含未核实的进展/).waitFor();
+    await click("取消");
+    await click("返回阅读");
+    await click("获取 RSS");
+    await page.getByText(/其他连接方式/).click();
+    assert.equal(await full.isChecked(), false);
+    await click("预览私有链接");
+    await page.getByText(/17864\/feeds\/private\/••••/).waitFor();
+    await click("确认生成链接");
+    await page.getByRole("img",{name:"一次性显示的订阅链接"}).waitFor();
+    await click("完成");
+    await page.getByText(/其他连接方式/).click();
+    await page.getByText(/精选链接 exampl/).waitFor();
+    await click("撤销");
+    assert.deepEqual(await page.evaluate(() => window.mock.writes.map(([,a])=>a.action.kind)),
+      ["confirm","disablePages","confirm","revoke"]);
+    await click("返回阅读");
+    await click("管理渠道");
+    await click("预览订阅");
+    await click("确认创建凭证");
+    const password = page.getByLabel("一次性显示的订阅密码");
+    await password.waitFor();
+    assert.equal(await password.getAttribute("type"), "password");
+    assert.equal(await password.inputValue(), "demo-password");
+    await click("显示密码");
+    assert.equal(await password.getAttribute("type"), "text");
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    assert.equal(await password.getAttribute("type"), "password");
+    await page.evaluate(() => window.mock.expire());
+    assert.equal(await page.locator(".secret").count(), 0);
+    await click("新增凭证");
+    await click("确认创建凭证");
+    await password.waitFor();
+    await click("返回阅读");
+    assert.equal(await page.locator(".secret").count(), 0);
+    assert.ok(!(await page.content()).includes("demo-password"));
+    assert.deepEqual(errors, []);
+  });
+}
+
+test("切换项目马上隐藏凭证，未确认的预览不会带到另一个项目", async t => {
+  const browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });
+  t.after(() => browser.close());
+  const errors = [];
+  const page = await openView(browser, "settings", "light", errors);
+  await page.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    window.mock.attempt = 0;
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === "briefing_projects") {
+        if (window.mock.attempt++) await new Promise(resolve => { window.mock.resume = resolve; });
+        return {active:"a", projects:{a:"一号", b:"二号"}};
+      }
+      if (cmd === "briefing_view") {
+        if (args.key === "b" && !window.mock.resumed) await new Promise(resolve => { window.mock.resume = resolve; });
+        const data = await prior(cmd, args);
+        data.preferences.alias = args.key === "a" ? "一号" : "二号";
+        return data;
+      }
+      if (cmd === "briefing_apply") {
+        window.mock.writes.push(args.key);
+        return {password:"example-only", link:null};
+      }
+      return prior(cmd, args);
+    };
+  });
+  const click = name => page.getByRole("button", { name, exact:true }).click();
+  const projects = page.getByLabel("选择项目");
+  await page.getByRole("tab", { name:"项目简报" }).click();
+  await click("管理渠道");
+  await click("预览订阅");
+  await click("确认创建凭证");
+  await click("显示密码");
+  const password = page.getByLabel("一次性显示的订阅密码");
+  assert.equal(await password.inputValue(), "example-only");
+  await projects.selectOption("b");
+  await page.waitForFunction(() => typeof window.mock.resume === "function");
+  assert.equal(await page.locator(".secret").count(), 0);
+  assert.equal(await page.locator(".briefings article").count(), 0);
+  await page.evaluate(() => { window.mock.resumed = true; window.mock.resume(); });
+  await page.getByRole("heading",{name:"二号"}).waitFor();
+  await click("管理渠道");
+  await click("预览订阅");
+  await page.getByText("确认创建凭证").waitFor();
+  await projects.selectOption("a");
+  await page.getByRole("heading",{name:"一号"}).waitFor();
+  assert.equal(await page.getByText("确认创建凭证").count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), ["a"]);
+  assert.deepEqual(errors, []);
+});
+
+test("常驻窗口处理乱序回包、保存失败、切换筛选后恢复更新和胶囊菜单", async t => {
+  const browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });
+  t.after(() => browser.close());
+  const errors = [];
+  const panel = await openView(browser, "capsule-panel", "light", errors);
+  await panel.getByText("队列 0/3").waitFor();
+  await panel.evaluate(async () => {
+    const { mock, __TAURI_INTERNALS__: bridge } = window, prior = bridge.invoke;
+    const card = { id:"sample", type:"awareness", text:"要保留旧入口吗？", refFiles:[], severity:"info", options:[] };
+    let resolve;
+    bridge.invoke = (cmd, args) => cmd === "queue_listen" ? new Promise(r => { resolve = r; }) : prior(cmd, args);
+    const slow = mock.fire("card:updated");
+    bridge.invoke = prior;
+    mock.queue = [card];
+    await mock.fire("card:new");
+    resolve([]);
+    await slow;
+  });
+  await panel.getByText("队列 1/3").waitFor();
+  await panel.evaluate(() => window.mock.fire("panel:show", { mode: "active" }));
+  await panel.getByLabel("你的回答").fill("  保留  ");
+  await panel.getByRole("button",{name:"提交回答"}).click();
+  await panel.getByRole("button",{name:"不确定，跳过"}).click();
+  assert.deepEqual(await panel.evaluate(() => window.mock.writes), [
+    ["queue_answer", {cardId:"sample", answer:"保留"}], ["queue_dismiss", {cardId:"sample"}],
+  ]);
+
+  const dot = await openView(browser, "capsule-dot", "dark", errors);
+  await dot.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === "plugin:menu|new") {
+        window.mock.writes.push(args.options.items.map(i => i.id || i.item));
+        for (const item of args.options.items) if (item.handler) item.handler.onmessage(item.id);
+        return [123, "menu"];
+      }
+      if (["plugin:menu|popup","settings_open","panel_open","capsule_hide","quit_app"].includes(cmd))
+        window.mock.writes.push(cmd === "panel_open" ? args.mode : cmd);
+      return prior(cmd, args);
+    };
+  });
+  await dot.locator(".kvba-dot").click({button:"right"});
+  await dot.waitForFunction(() => window.mock.writes.includes("plugin:menu|popup"));
+  assert.deepEqual(await dot.evaluate(() => window.mock.writes), [
+    ["tip","settings","hide","Separator","quit"],"practice","settings_open","capsule_hide","quit_app","plugin:menu|popup",
+  ]);
+
+  const page = await openView(browser, "settings", "light", errors);
+  await page.getByText("暂停提问").waitFor();
+  await page.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    const schedule = window.setTimeout;
+    window.setTimeout = (fn, ms, ...args) => schedule(fn, ms === 4500 ? 120 : ms, ...args);
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === "settings_put" && !window.mock.writes.length) {
+        window.mock.writes.push("failed");
+        throw "只读目录";
+      }
+      if (["secrets_put", "llm_test_connection"].includes(cmd)) window.mock.writes.push(cmd);
+      if (cmd !== "briefing_view") return prior(cmd, args);
+      return { ...await prior(cmd,args), selected: window.mock.queue };
+    };
+  });
+  const click = name => page.getByRole("button", { name, exact:true }).click();
+  const password = page.locator("input[type=password]");
+  await password.fill("example-only");
+  await click("测试连接");
+  await page.getByText(/只读目录/).waitFor();
+  assert.equal(await password.inputValue(), "example-only");
+  await click("保存");
+  await page.getByText("已保存",{exact:true}).waitFor();
+  assert.equal(await password.inputValue(), "");
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), ["failed","secrets_put"]);
+  await page.getByRole("tab",{name:"项目简报"}).click();
+  await click("今天 0");
+  await page.evaluate(() => {
+    window.mock.queue = [
+      {id:"1",at:"2026-12-18T05:04:00Z",title:"一轮工作已汇总",description:"支持离线阅读"},
+      {id:"2",at:"2026-12-18T04:47:00Z",category:"已复查",urgent:false,title:"检查失败，后续复查通过",description:"检查已恢复"}
+    ];
+  });
+  await click("精选");
+  await page.getByText("一轮工作已汇总").waitFor();
+  await page.getByText("已复查",{exact:true}).waitFor();
+  await click("进展");
+  await page.getByText("一轮工作已汇总").waitFor();
+  assert.equal(await page.locator(".briefings article").count(), 1);
+  assert.equal(await page.getByText("已复查",{exact:true}).count(), 0);
+  assert.equal(await page.locator("article.pending").count(), 0);
+  assert.deepEqual(errors, []);
+});

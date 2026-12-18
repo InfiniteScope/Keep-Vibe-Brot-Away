@@ -1,7 +1,9 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { listen } from "@tauri-apps/api/event";
+import { useEvent, useSnapshot } from "./ui";
 import { api } from "./api";
 import type { StatsInfo } from "./types";
+
+export const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 
 export function timeAgo(ts: number, now: number) {
   const age = Math.max(0, Math.floor(now - ts));
@@ -31,44 +33,28 @@ const checks = {
   filtered: "已检测到变更，本轮没有投递新卡片。重复内容、冷却或暂停提问都可能影响投递。",
 };
 
-export function projectName(path?: string | null) {
-  return path?.split(/[/\\]/).filter(Boolean).pop() ?? "";
-}
+export const projectName = (path?: string | null) => path?.split(/[/\\]/).filter(Boolean).pop() ?? "";
 
 function describe(stats: StatsInfo | null, now: number, failed: boolean) {
   let title = failed ? "暂时无法读取活动" : "正在检查活动";
   let detail = failed ? "点击重试，或重新打开面板。" : "";
-  let path = "";
-  let last: number | null = null;
-  let active = false;
-  const sessions = stats?.codexProject ? stats.codex.sessions ?? [] : [];
-  const recent = stats?.codexProject ? stats.codex.recent ?? [] : [];
-  const activeCount = sessions.filter(s => s.phase === "active").length;
-  const external = sessions.some(s => !s.linked);
-  if (stats?.codexProject) {
-    path = stats.codexProject;
-    last = stats.codex.lastActivityAt;
-    const phase = stats.codex.phase;
+  const codex = stats?.codexProject ? stats.codex : undefined;
+  const sessions = codex?.sessions ?? [], recent = codex?.recent ?? [];
+  const path = codex ? stats?.codexProject : stats?.eventsIngested && stats.lastEventIn ? stats.activeProject : "";
+  const last = codex ? codex.lastActivityAt : stats?.eventsIngested && stats.lastEventIn;
+  const count = sessions.filter(s => s.phase === "active").length;
+  const active = count > 0 || codex?.phase === "active";
+  if (codex) {
+    const { phase } = codex;
+    const external = sessions.some(s => !s.linked);
     [title, detail] = phases[phase];
-    active = activeCount > 0 || phase === "active";
-    if (phase === "ended" && stats.codexCheck) detail = checks[stats.codexCheck];
-    if (sessions.length) {
-      if (sessions.length > 1 && activeCount < sessions.length) {
-        title = `Codex · ${sessions.length} 个会话 · ${activeCount} 个进行中`;
-      } else if (activeCount) {
-        title = `Codex · ${activeCount} 个会话进行中`;
-      } else if (external) {
-        title = phases[sessions[0].phase][0];
-      }
-      if (external && (phase === "waiting" || phase === "active")) {
-        detail = phase === "active"
-          ? "当前仓库的回合结束后会检查 Git 变更。其他目录只显示状态。"
-          : "当前仓库还没有新回合。其他目录只显示状态，不会生成卡片。";
-      }
-    }
-  } else if (stats?.eventsIngested && stats.lastEventIn) {
-    path = stats.activeProject;
-    last = stats.lastEventIn;
+    if (sessions.length > 1 && count < sessions.length) title = `Codex · ${sessions.length} 个会话 · ${count} 个进行中`;
+    else if (count) title = `Codex · ${count} 个会话进行中`;
+    else if (external) title = phases[sessions[0].phase][0];
+    if (phase === "ended" && stats?.codexCheck) detail = checks[stats.codexCheck];
+    if (external && phase === "active") detail = "当前仓库的回合结束后会检查 Git 变更。其他目录只显示状态。";
+    if (external && phase === "waiting") detail = "当前仓库还没有新回合。其他目录只显示状态，不会生成卡片。";
+  } else if (stats && last) {
     const names: Record<string, string> = { "claude-code": "Claude Code", opencode: "opencode", codex: "Codex", trae: "Trae" };
     title = `已收到 ${names[stats.lastAgent ?? ""] ?? "Agent"} 事件`;
     detail = "目前没有待看卡片。回合结束后，符合条件的洞察会进入队列。";
@@ -77,39 +63,22 @@ function describe(stats: StatsInfo | null, now: number, failed: boolean) {
     detail = "还没有收到项目事件。使用 Codex 时，可以在这里连接一个本机仓库。";
   }
   if (stats?.paused) detail = "提问已暂停。KVBA 会继续记录活动，恢复提问后才会投递新卡片。";
-  return { title, detail, active, sessions, recent, project: projectName(path), ago: last ? timeAgo(last, now) : "" };
+  const project = projectName(path), list = sessions.length || recent.length ? { sessions, recent, project, now } : null;
+  return { title, detail, active, sessions, recent, project, list, ago: last ? timeAgo(last, now) : "" };
 }
 
 // The three webviews live as long as the process. Refresh on actual changes
 // without refetching an in-progress settings form or polling the filesystem.
 export function useActivity() {
-  const stats = ref<StatsInfo | null>(null);
-  const failed = ref(false);
+  const { data: stats, error, refresh } = useSnapshot(api.statsInfo, null);
+  const failed = computed(() => !!error.value);
   const now = ref(Date.now() / 1000);
   const activity = computed(() => describe(stats.value, now.value, failed.value));
-  let timer: ReturnType<typeof setInterval> | undefined;
-  let unlisten: (() => void) | undefined;
-  let version = 0;
-  let disposed = false;
-  async function refreshActivity() {
-    const request = ++version;
-    const snapshot = await api.statsInfo().catch(() => null);
-    if (disposed || request !== version) return;
-    now.value = Date.now() / 1000;
-    failed.value = !snapshot;
-    stats.value = snapshot;
-  }
-  onMounted(async () => {
-    timer = setInterval(() => { now.value = Date.now() / 1000; }, 5000);
-    const off = await listen("activity:changed", refreshActivity).catch(() => undefined);
-    if (disposed) return off?.();
-    unlisten = off;
-    await refreshActivity();
-  });
-  onUnmounted(() => {
-    disposed = true;
-    clearInterval(timer);
-    unlisten?.();
-  });
+  const tick = () => { now.value = Date.now() / 1000; };
+  const refreshActivity = () => refresh().then(tick);
+  const timer = setInterval(tick, 5000);
+  useEvent("activity:changed", refreshActivity);
+  onMounted(refreshActivity);
+  onUnmounted(() => clearInterval(timer));
   return { stats, activity, failed, now, refreshActivity };
 }

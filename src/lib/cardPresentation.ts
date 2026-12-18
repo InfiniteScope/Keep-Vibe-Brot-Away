@@ -1,65 +1,32 @@
 import type { Card, InsightType, RiskLevel } from "./types";
 
-type LegacyCardType = Card["type"];
+const badge = (label: string, className: Card["type"]) => ({ label, className });
+type Badge = ReturnType<typeof badge>;
 
-interface KindPresentation {
-  label: string;
-  className: LegacyCardType;
-}
+const kinds = {
+  review: badge("审查", "review"), tips: badge("知识", "tips"), awareness: badge("项目提问", "awareness"),
+} satisfies Record<Card["type"], Badge>;
 
-const LEGACY_KIND_PRESENTATION = {
-  review: { label: "审查", className: "review" },
-  tips: { label: "知识", className: "tips" },
-  awareness: { label: "项目提问", className: "awareness" },
-} satisfies Record<LegacyCardType, KindPresentation>;
+const insights = {
+  risk: badge("风险", "review"), decision: badge("待确认", "awareness"), "test-gap": badge("测试缺口", "review"),
+  explain: badge("本轮变更", "tips"), question: badge("问题", "awareness"),
+} satisfies Record<InsightType, Badge>;
 
-const INSIGHT_KIND_PRESENTATION = {
-  risk: { label: "风险", className: "review" },
-  decision: { label: "待确认", className: "awareness" },
-  "test-gap": { label: "测试缺口", className: "review" },
-  explain: { label: "本轮变更", className: "tips" },
-  question: { label: "问题", className: "awareness" },
-} satisfies Record<InsightType, KindPresentation>;
+const severity: Record<RiskLevel, string> = { info: "信息", P2: "注意", P1: "重要", P0: "紧急" };
+const owns = (table: object, key: string) => Object.prototype.hasOwnProperty.call(table, key);
 
-const SEVERITY_LABELS = {
-  info: "信息",
-  P2: "注意",
-  P1: "重要",
-  P0: "紧急",
-} satisfies Record<RiskLevel, string>;
-
-function ownValue<T>(record: Record<string, T>, key: string): T | undefined {
-  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
-}
-
-export function cardKindPresentation(card: Card): KindPresentation {
-  if (card.review) return { label: "项目变化", className: "tips" };
-  const presentation = card.insight
-    ? ownValue(INSIGHT_KIND_PRESENTATION, card.insight.type)
-    : ownValue(LEGACY_KIND_PRESENTATION, card.type);
-  return presentation ?? LEGACY_KIND_PRESENTATION.tips;
+export function cardKindPresentation({ review, insight, type }: Card): Badge {
+  if (review) return badge("项目变化", "tips");
+  const pick = (map: Record<string, Badge>, id: string) => owns(map, id) ? map[id] : kinds.tips;
+  return insight ? pick(insights, insight.type) : pick(kinds, type);
 }
 
 export function cardRiskLevel(card: Card): RiskLevel {
   const level = card.insight?.riskLevel ?? card.severity;
-  return ownValue(SEVERITY_LABELS, level) === undefined ? "info" : level;
+  return owns(severity, level) ? level : "info";
 }
-
-export function cardSeverityLabel(card: Card): string {
-  return SEVERITY_LABELS[cardRiskLevel(card)];
-}
-
-export function cardSeverityClass(card: Card): `sev-${Lowercase<RiskLevel>}` {
-  return `sev-${cardRiskLevel(card).toLowerCase()}` as `sev-${Lowercase<RiskLevel>}`;
-}
-
-export function cardDisplayText(card: Card): string {
-  return card.insight?.conclusion ?? card.text;
-}
-
-export function cardShowsReferenceFiles(card: Card): boolean {
-  return (
-    card.refFiles.length > 0 &&
-    !card.insight?.evidence.some((evidence) => evidence.kind === "file")
-  );
-}
+export const cardSeverityLabel = (card: Card) => severity[cardRiskLevel(card)];
+export const cardSeverityClass = (card: Card) => `sev-${cardRiskLevel(card).toLowerCase()}` as `sev-${Lowercase<RiskLevel>}`;
+export const cardDisplayText = (card: Card) => card.insight?.conclusion ?? card.text;
+export const cardShowsReferenceFiles = (card: Card) =>
+  card.refFiles.length > 0 && !card.insight?.evidence.some(e => e.kind === "file");

@@ -3,191 +3,71 @@
 //! The two collections are stored in one snapshot so a process crash can
 //! never expose a new WorkUnit list with an old Insight list (or vice versa).
 
-use std::fmt;
-#[cfg(unix)]
-use std::fs::File;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-
-use serde::{Deserialize, Serialize};
-
-use crate::insight::Insight;
-use crate::workunit::WorkUnit;
+use crate::prelude::*;
+use std::io::Write;
 
 pub const COGNITION_FILE: &str = "cognition.json";
 pub const COGNITION_SCHEMA_VERSION: u32 = 1;
 pub const LEGACY_WORK_UNITS_FILE: &str = "work-units.json";
 pub const LEGACY_INSIGHTS_FILE: &str = "insights.json";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CognitionSnapshot {
-    pub schema_version: u32,
-    pub snapshot_id: String,
-    pub project_key: String,
-    pub saved_at: i64,
-    pub work_units: Vec<WorkUnit>,
-    pub insights: Vec<Insight>,
-}
-
-impl CognitionSnapshot {
-    pub fn new(
-        project_key: impl Into<String>,
-        work_units: Vec<WorkUnit>,
-        insights: Vec<Insight>,
-    ) -> Self {
-        Self {
-            schema_version: COGNITION_SCHEMA_VERSION,
-            snapshot_id: uuid::Uuid::new_v4().to_string(),
-            project_key: project_key.into(),
-            saved_at: chrono::Utc::now().timestamp_millis(),
-            work_units,
-            insights,
-        }
+records! { projection #[derive(Debug, PartialEq)] pub struct CognitionSnapshot
+    from pub CognitionSnapshot::new(project_key: impl Into<String>, work_units: Vec<WorkUnit>, insights: Vec<Insight>) {} {
+        pub schema_version: u32 = COGNITION_SCHEMA_VERSION, pub snapshot_id: String = uuid::Uuid::new_v4().to_string(),
+        pub project_key: String = project_key.into(), pub saved_at: i64 = Utc::now().timestamp_millis(),
+        pub work_units: Vec<WorkUnit>, pub insights: Vec<Insight>,
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct LegacyArtifacts {
-    pub work_units: Vec<WorkUnit>,
-    pub insights: Vec<Insight>,
-    pub work_units_present: bool,
-    pub insights_present: bool,
+records! { local #[derive(PartialEq)] pub struct LegacyArtifacts {
+    pub work_units: Vec<WorkUnit>, pub insights: Vec<Insight>,
+    pub work_units_present: bool, pub insights_present: bool,
+} }
+
+queries! { in LegacyArtifacts;
+    pub is_complete(&self) -> bool = self.work_units_present && self.insights_present;
+    pub into_snapshot(self, project_key: impl Into<String>) -> CognitionSnapshot =
+        CognitionSnapshot::new(project_key, self.work_units, self.insights);
 }
 
-impl LegacyArtifacts {
-    pub fn is_complete(&self) -> bool {
-        self.work_units_present && self.insights_present
-    }
+type StoreResult<T> = Result<T, CognitionStoreError>;
 
-    pub fn into_snapshot(self, project_key: impl Into<String>) -> CognitionSnapshot {
-        CognitionSnapshot::new(project_key, self.work_units, self.insights)
-    }
-}
-
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CognitionStoreError {
-    Io {
-        operation: &'static str,
-        path: PathBuf,
-        source: io::Error,
-    },
-    Json {
-        operation: &'static str,
-        path: PathBuf,
-        source: serde_json::Error,
-    },
-    UnsupportedSchema {
-        path: PathBuf,
-        found: u32,
-        supported: u32,
-    },
-    ProjectKeyMismatch {
-        path: PathBuf,
-        expected: String,
-        found: String,
-    },
+    #[error("{operation} cognition file {path} failed: {source}")]
+    Io { operation: &'static str, path: PathBuf, source: io::Error },
+    #[error("{operation} cognition JSON {path} failed: {source}")]
+    Json { operation: &'static str, path: PathBuf, source: serde_json::Error },
+    #[error("unsupported cognition schema {found} in {path} (supported: {supported})")]
+    UnsupportedSchema { path: PathBuf, found: u32, supported: u32 },
+    #[error("cognition project key mismatch in {path} (expected {expected}, found {found})")]
+    ProjectKeyMismatch { path: PathBuf, expected: String, found: String },
     /// 原子替换已经完成，但父目录同步失败。文件内容已是新快照，只是
     /// 断电后的目录项耐久性没有得到确认。
+    #[error("cognition snapshot {path} was replaced, but parent directory sync failed: {source}")]
     Durability { path: PathBuf, source: io::Error },
 }
 
-impl CognitionStoreError {
-    fn io(operation: &'static str, path: &Path, source: io::Error) -> Self {
-        Self::Io {
-            operation,
-            path: path.to_path_buf(),
-            source,
-        }
-    }
+queries! { in CognitionStoreError;
+    io(operation: &'static str, path: &Path, source: io::Error) -> Self = Self::Io { operation, path: path.to_path_buf(), source };
+    json(operation: &'static str, path: &Path, source: serde_json::Error) -> Self =
+        Self::Json { operation, path: path.to_path_buf(), source };
+}
 
-    fn json(operation: &'static str, path: &Path, source: serde_json::Error) -> Self {
-        Self::Json {
-            operation,
-            path: path.to_path_buf(),
-            source,
-        }
+/// Missing files are normal on first run. Invalid JSON and permission errors must
+/// remain distinguishable so that a damaged ledger cannot be silently replaced.
+pub(crate) fn read_optional<T: serde::de::DeserializeOwned>(path: &Path) -> StoreResult<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| CognitionStoreError::json("decode", path, e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(CognitionStoreError::io("read", path, e)),
     }
 }
 
-impl fmt::Display for CognitionStoreError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io {
-                operation,
-                path,
-                source,
-            } => write!(
-                formatter,
-                "{operation} cognition file {} failed: {source}",
-                path.display()
-            ),
-            Self::Json {
-                operation,
-                path,
-                source,
-            } => write!(
-                formatter,
-                "{operation} cognition JSON {} failed: {source}",
-                path.display()
-            ),
-            Self::UnsupportedSchema {
-                path,
-                found,
-                supported,
-            } => write!(
-                formatter,
-                "unsupported cognition schema {found} in {} (supported: {supported})",
-                path.display()
-            ),
-            Self::ProjectKeyMismatch {
-                path,
-                expected,
-                found,
-            } => write!(
-                formatter,
-                "cognition project key mismatch in {} (expected {expected}, found {found})",
-                path.display()
-            ),
-            Self::Durability { path, source } => write!(
-                formatter,
-                "cognition snapshot {} was replaced, but parent directory sync failed: {source}",
-                path.display()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for CognitionStoreError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io { source, .. } => Some(source),
-            Self::Json { source, .. } => Some(source),
-            Self::Durability { source, .. } => Some(source),
-            Self::UnsupportedSchema { .. } | Self::ProjectKeyMismatch { .. } => None,
-        }
-    }
-}
-
-/// Read and validate the canonical snapshot.
-///
-/// A missing file is the only condition reported as `Ok(None)`. Malformed
-/// JSON, unsupported schemas and I/O failures remain distinguishable errors;
-/// callers must not silently turn them into an empty ledger.
-pub fn load(
-    project_dir: &Path,
-    expected_project_key: &str,
-) -> Result<Option<CognitionSnapshot>, CognitionStoreError> {
-    let path = project_dir.join(COGNITION_FILE);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(CognitionStoreError::io("read", &path, error)),
-    };
-    let snapshot: CognitionSnapshot = serde_json::from_slice(&bytes)
-        .map_err(|error| CognitionStoreError::json("decode", &path, error))?;
-    validate_snapshot(&path, expected_project_key, &snapshot)?;
+pub fn load(dir: &Path, key: &str) -> StoreResult<Option<CognitionSnapshot>> {
+    let path = dir.join(COGNITION_FILE);
+    let Some(snapshot) = read_optional(&path)? else { return Ok(None) };
+    validate_snapshot(&path, key, &snapshot)?;
     Ok(Some(snapshot))
 }
 
@@ -196,194 +76,91 @@ pub fn load(
 /// This helper is intended only for migration when `cognition.json` is absent.
 /// It recovers one valid side when the other file does not exist and exposes
 /// presence flags so the caller can report an incomplete migration.
-pub fn load_legacy(project_dir: &Path) -> Result<Option<LegacyArtifacts>, CognitionStoreError> {
-    let work_units_path = project_dir.join(LEGACY_WORK_UNITS_FILE);
-    let insights_path = project_dir.join(LEGACY_INSIGHTS_FILE);
-    let work_units = read_legacy_array::<WorkUnit>(&work_units_path)?;
-    let insights = read_legacy_array::<Insight>(&insights_path)?;
-
-    if work_units.is_none() && insights.is_none() {
-        return Ok(None);
-    }
-
-    Ok(Some(LegacyArtifacts {
-        work_units_present: work_units.is_some(),
-        insights_present: insights.is_some(),
-        work_units: work_units.unwrap_or_default(),
-        insights: insights.unwrap_or_default(),
-    }))
+pub fn load_legacy(project_dir: &Path) -> StoreResult<Option<LegacyArtifacts>> {
+    let work_units = read_optional(&project_dir.join(LEGACY_WORK_UNITS_FILE))?;
+    let insights = read_optional(&project_dir.join(LEGACY_INSIGHTS_FILE))?;
+    let (work_units_present, insights_present) = (work_units.is_some(), insights.is_some());
+    return_if!(!work_units_present && !insights_present, Ok(None));
+    let (work_units, insights) = (work_units.unwrap_or_default(), insights.unwrap_or_default());
+    Ok(Some(LegacyArtifacts { work_units, insights, work_units_present, insights_present }))
 }
 
 /// Persist one complete snapshot using a same-directory atomic replacement.
-pub fn save(
-    project_dir: &Path,
-    expected_project_key: &str,
-    snapshot: &CognitionSnapshot,
-) -> Result<PathBuf, CognitionStoreError> {
-    fs::create_dir_all(project_dir)
-        .map_err(|error| CognitionStoreError::io("create directory for", project_dir, error))?;
-    let target_path = project_dir.join(COGNITION_FILE);
-    validate_snapshot(&target_path, expected_project_key, snapshot)?;
+pub fn save(project_dir: &Path, expected_project_key: &str, snapshot: &CognitionSnapshot) -> StoreResult<PathBuf> {
+    fs::create_dir_all(project_dir).map_err(|error| CognitionStoreError::io("create directory for", project_dir, error))?;
+    let target = project_dir.join(COGNITION_FILE);
+    validate_snapshot(&target, expected_project_key, snapshot)?;
 
     // Serialize fully before touching the filesystem. A serialization failure
     // therefore cannot truncate or otherwise affect the last good snapshot.
-    let mut payload = serde_json::to_vec_pretty(snapshot)
-        .map_err(|error| CognitionStoreError::json("encode", &target_path, error))?;
+    let mut payload = serde_json::to_vec_pretty(snapshot).map_err(|e| CognitionStoreError::json("encode", &target, e))?;
     payload.push(b'\n');
 
-    let temp_path = project_dir.join(format!(".cognition.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = write_and_replace(&temp_path, &target_path, &payload);
-    if result.is_err() {
-        // Cleanup is best-effort. The unique temp name is never considered by
-        // the loader, so a cleanup failure cannot supersede the real error.
-        let _ = fs::remove_file(&temp_path);
-    }
-    result.map(|()| target_path)
+    write_atomic(&target, &payload)?;
+    Ok(target)
 }
 
-fn validate_snapshot(
-    path: &Path,
-    expected_project_key: &str,
-    snapshot: &CognitionSnapshot,
-) -> Result<(), CognitionStoreError> {
-    if snapshot.schema_version != COGNITION_SCHEMA_VERSION {
-        return Err(CognitionStoreError::UnsupportedSchema {
-            path: path.to_path_buf(),
-            found: snapshot.schema_version,
-            supported: COGNITION_SCHEMA_VERSION,
-        });
-    }
-    if snapshot.project_key != expected_project_key {
-        return Err(CognitionStoreError::ProjectKeyMismatch {
-            path: path.to_path_buf(),
-            expected: expected_project_key.to_string(),
-            found: snapshot.project_key.clone(),
-        });
-    }
+fn validate_snapshot(path: &Path, key: &str, s: &CognitionSnapshot) -> StoreResult<()> {
+    use CognitionStoreError::*;
+    let supported = COGNITION_SCHEMA_VERSION;
+    reject_if!(s.schema_version != supported, UnsupportedSchema { path: path.into(), found: s.schema_version, supported });
+    reject_if!(s.project_key != key, ProjectKeyMismatch { path: path.into(), expected: key.into(), found: s.project_key.clone() });
     Ok(())
 }
 
-fn read_legacy_array<T>(path: &Path) -> Result<Option<Vec<T>>, CognitionStoreError>
-where
-    T: for<'de> Deserialize<'de>,
-{
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(CognitionStoreError::io("read legacy", path, error)),
-    };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|error| CognitionStoreError::json("decode legacy", path, error))
+pub(crate) fn write_atomic(target: &Path, payload: &[u8]) -> StoreResult<()> {
+    let temp = target.with_file_name(format!(".kvba.{}.tmp", uuid::Uuid::new_v4().simple()));
+    write_and_replace_using(&temp, target, payload, replace_file).inspect_err(|err| {
+        when!(matches!(err, CognitionStoreError::Io { operation, .. } if *operation != "create temporary") => _ = fs::remove_file(temp));
+    })
 }
 
-pub(crate) fn write_and_replace(
-    temp_path: &Path,
-    target_path: &Path,
-    payload: &[u8],
-) -> Result<(), CognitionStoreError> {
-    write_and_replace_using(temp_path, target_path, payload, replace_file)
-}
+fn write_and_replace_using(temp: &Path, target: &Path, data: &[u8], replace: impl FnOnce(&Path, &Path) -> io::Result<()>) -> StoreResult<()> {
+    let error = |op| move |e| CognitionStoreError::io(op, temp, e);
+    let mut file = fs::File::create_new(temp).map_err(error("create temporary"))?;
+    file.write_all(data).map_err(error("write temporary"))?;
+    file.flush().map_err(error("flush temporary"))?;
+    file.sync_all().map_err(error("sync temporary"))?;
+    drop(file);
 
-fn write_and_replace_using<F>(
-    temp_path: &Path,
-    target_path: &Path,
-    payload: &[u8],
-    replace: F,
-) -> Result<(), CognitionStoreError>
-where
-    F: FnOnce(&Path, &Path) -> io::Result<()>,
-{
-    let mut temp_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temp_path)
-        .map_err(|error| CognitionStoreError::io("create temporary", temp_path, error))?;
-    temp_file
-        .write_all(payload)
-        .map_err(|error| CognitionStoreError::io("write temporary", temp_path, error))?;
-    temp_file
-        .flush()
-        .map_err(|error| CognitionStoreError::io("flush temporary", temp_path, error))?;
-    temp_file
-        .sync_all()
-        .map_err(|error| CognitionStoreError::io("sync temporary", temp_path, error))?;
-    drop(temp_file);
-
-    replace(temp_path, target_path)
-        .map_err(|error| CognitionStoreError::io("replace", target_path, error))?;
-    sync_parent_directory(target_path).map_err(|source| CognitionStoreError::Durability {
-        path: target_path.to_path_buf(),
-        source,
-    })?;
+    replace(temp, target).map_err(|e| CognitionStoreError::io("replace", target, e))?;
+    // Windows uses MOVEFILE_WRITE_THROUGH. Unix also persists the parent entry.
+    #[cfg(unix)]
+    sync_parent_directory(target).map_err(|source| CognitionStoreError::Durability { path: target.to_owned(), source })?;
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn replace_file(temp_path: &Path, target_path: &Path) -> io::Result<()> {
-    fs::rename(temp_path, target_path)
+fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
+    fs::rename(temp, target)
 }
 
 #[cfg(windows)]
-fn replace_file(temp_path: &Path, target_path: &Path) -> io::Result<()> {
+fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use std::thread;
-    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
 
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect_vec();
+
+    let (from, to) = (wide(temp), wide(target));
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    // Windows readers can hold a short-lived sharing lock. Retain all four attempts.
+    for delay in [10, 20, 40, 0] {
+        return_if!(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } != 0, Ok(()));
+        let e = io::Error::last_os_error();
+        let retry = matches!(e.raw_os_error().map(|c| c as u32), Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED));
+        reject_if!(delay == 0 || !retry, e);
+        std::thread::sleep(Duration::from_millis(delay));
     }
-
-    let temp_wide = wide(temp_path);
-    let target_wide = wide(target_path);
-    let mut last_error = None;
-    for attempt in 0..4 {
-        // 同目录 MoveFileExW 对首次创建与覆盖都是一次 rename。这里故意
-        // 不用 ReplaceFileW：它有已记录的失败态会先移走旧目标再报错，
-        // 随后的临时文件清理会把仅存的新副本也删掉。
-        let succeeded = unsafe {
-            MoveFileExW(
-                temp_wide.as_ptr(),
-                target_wide.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if succeeded != 0 {
-            return Ok(());
-        }
-
-        let error = io::Error::last_os_error();
-        let retryable = matches!(
-            error.raw_os_error(),
-            Some(code)
-                if code == ERROR_SHARING_VIOLATION as i32 || code == ERROR_ACCESS_DENIED as i32
-        );
-        last_error = Some(error);
-        if !retryable || attempt == 3 {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10 * (1 << attempt)));
-    }
-    Err(last_error.unwrap_or_else(io::Error::last_os_error))
+    unreachable!()
 }
 
 #[cfg(unix)]
-fn sync_parent_directory(target_path: &Path) -> io::Result<()> {
-    let parent = target_path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target has no parent"))?;
-    File::open(parent)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_parent_directory(_target_path: &Path) -> io::Result<()> {
-    // MoveFileExW(..., MOVEFILE_WRITE_THROUGH) flushes the move on Windows.
-    Ok(())
+fn sync_parent_directory(target: &Path) -> io::Result<()> {
+    let parent = target.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target has no parent"))?;
+    fs::File::open(parent)?.sync_all()
 }
 
 #[cfg(test)]
@@ -396,10 +173,7 @@ mod tests {
 
     impl TestDir {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "kvba-cognition-store-test-{}",
-                uuid::Uuid::new_v4().simple()
-            ));
+            let path = std::env::temp_dir().join(format!("kvba-cognition-store-test-{}", uuid::Uuid::new_v4().simple()));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -420,9 +194,11 @@ mod tests {
             id: id.into(),
             project_id: "proj_test".into(),
             session_id: "session".into(),
+            agent: String::new(),
             goal: "test atomic persistence".into(),
             mode: WorkUnitMode::Control,
             start_at: 1,
+            active_since: None,
             end_at: 2,
             events: vec!["event-1".into()],
             change_set: ChangeSet::default(),
@@ -437,11 +213,7 @@ mod tests {
             kind: InsightType::Explain,
             risk_signals: vec![],
             conclusion: "snapshot saved".into(),
-            evidence: vec![Evidence {
-                kind: EvidenceKind::Event,
-                reference: "event-1".into(),
-                excerpt: "done".into(),
-            }],
+            evidence: vec![Evidence { kind: EvidenceKind::Event, reference: "event-1".into(), excerpt: "done".into() }],
             importance: "durability".into(),
             suggested_action: "none".into(),
             risk_level: RiskLevel::Info,
@@ -451,11 +223,7 @@ mod tests {
 
     fn snapshot(project_key: &str, suffix: &str) -> CognitionSnapshot {
         let work_unit_id = format!("wu_{suffix}");
-        CognitionSnapshot::new(
-            project_key,
-            vec![work_unit(&work_unit_id)],
-            vec![insight(&format!("ins_{suffix}"), &work_unit_id)],
-        )
+        CognitionSnapshot::new(project_key, vec![work_unit(&work_unit_id)], vec![insight(&format!("ins_{suffix}"), &work_unit_id)])
     }
 
     #[test]
@@ -494,10 +262,7 @@ mod tests {
         fs::write(&target, b"previous snapshot").unwrap();
 
         let error = write_and_replace_using(&temp, &target, b"new snapshot", |_, _| {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "injected replacement failure",
-            ))
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected replacement failure"))
         })
         .unwrap_err();
 
@@ -510,10 +275,7 @@ mod tests {
     fn malformed_json_is_not_treated_as_missing() {
         let dir = TestDir::new();
         fs::write(dir.path().join(COGNITION_FILE), b"{not-json").unwrap();
-        assert!(matches!(
-            load(dir.path(), "project-a"),
-            Err(CognitionStoreError::Json { .. })
-        ));
+        assert!(matches!(load(dir.path(), "project-a"), Err(CognitionStoreError::Json { .. })));
     }
 
     #[test]
@@ -521,40 +283,23 @@ mod tests {
         let dir = TestDir::new();
         let mut future = snapshot("project-a", "future");
         future.schema_version = COGNITION_SCHEMA_VERSION + 1;
-        fs::write(
-            dir.path().join(COGNITION_FILE),
-            serde_json::to_vec(&future).unwrap(),
-        )
-        .unwrap();
-        assert!(matches!(
-            load(dir.path(), "project-a"),
-            Err(CognitionStoreError::UnsupportedSchema { .. })
-        ));
+        fs::write(dir.path().join(COGNITION_FILE), serde_json::to_vec(&future).unwrap()).unwrap();
+        assert!(matches!(load(dir.path(), "project-a"), Err(CognitionStoreError::UnsupportedSchema { .. })));
     }
 
     #[test]
     fn project_key_mismatch_is_reported() {
         let dir = TestDir::new();
         let wrong = snapshot("project-b", "wrong");
-        fs::write(
-            dir.path().join(COGNITION_FILE),
-            serde_json::to_vec(&wrong).unwrap(),
-        )
-        .unwrap();
-        assert!(matches!(
-            load(dir.path(), "project-a"),
-            Err(CognitionStoreError::ProjectKeyMismatch { .. })
-        ));
+        fs::write(dir.path().join(COGNITION_FILE), serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert!(matches!(load(dir.path(), "project-a"), Err(CognitionStoreError::ProjectKeyMismatch { .. })));
     }
 
     #[test]
     fn save_rejects_snapshot_for_a_different_project() {
         let dir = TestDir::new();
         let wrong = snapshot("project-b", "wrong");
-        assert!(matches!(
-            save(dir.path(), "project-a", &wrong),
-            Err(CognitionStoreError::ProjectKeyMismatch { .. })
-        ));
+        assert!(matches!(save(dir.path(), "project-a", &wrong), Err(CognitionStoreError::ProjectKeyMismatch { .. })));
         assert!(!dir.path().join(COGNITION_FILE).exists());
     }
 
@@ -565,16 +310,8 @@ mod tests {
         let item = insight("ins_legacy", "wu_legacy");
         let work_units_path = dir.path().join(LEGACY_WORK_UNITS_FILE);
         let insights_path = dir.path().join(LEGACY_INSIGHTS_FILE);
-        fs::write(
-            &work_units_path,
-            serde_json::to_vec(std::slice::from_ref(&unit)).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            &insights_path,
-            serde_json::to_vec(std::slice::from_ref(&item)).unwrap(),
-        )
-        .unwrap();
+        fs::write(&work_units_path, serde_json::to_vec(std::slice::from_ref(&unit)).unwrap()).unwrap();
+        fs::write(&insights_path, serde_json::to_vec(std::slice::from_ref(&item)).unwrap()).unwrap();
 
         let legacy = load_legacy(dir.path()).unwrap().unwrap();
         assert!(legacy.is_complete());
@@ -587,11 +324,7 @@ mod tests {
     #[test]
     fn incomplete_legacy_pair_is_explicit() {
         let dir = TestDir::new();
-        fs::write(
-            dir.path().join(LEGACY_WORK_UNITS_FILE),
-            serde_json::to_vec(&[work_unit("wu_only")]).unwrap(),
-        )
-        .unwrap();
+        fs::write(dir.path().join(LEGACY_WORK_UNITS_FILE), serde_json::to_vec(&[work_unit("wu_only")]).unwrap()).unwrap();
 
         let legacy = load_legacy(dir.path()).unwrap().unwrap();
         assert!(!legacy.is_complete());

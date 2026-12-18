@@ -1,158 +1,108 @@
 //! 非机密设置:存储于 dataDir/settings.json;密钥类数据一律进 secrets.enc
 
-use std::path::PathBuf;
+use crate::prelude::*;
 
-use serde::{Deserialize, Serialize};
 use tauri_plugin_autostart::ManagerExt;
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Settings {
-    /// LLM provider:openai | google | anthropic
-    pub provider: String,
-    /// 模型名(由用户填写)
-    pub model: String,
-    /// openai-compatible 自定义 BaseURL(可选,便于代理/中转)
-    pub base_url: Option<String>,
-    /// 每日 LLM 调用上限(默认 80)
-    pub daily_budget: u64,
-    /// 全局暂停提问
-    pub paused: bool,
-    /// 开机自启
-    pub autostart: bool,
-    /// P0 审查卡允许替换队列最旧卡(默认关)
-    pub p0_replace_queue: bool,
-    /// 胶囊停靠物理坐标(窗口左上角)
-    pub dock_x: Option<i64>,
-    pub dock_y: Option<i64>,
-    /// 胶囊是否隐藏(仅托盘)
-    pub capsule_hidden: bool,
-    /// Opt-in, exact Git root. Only the dedicated settings command can change it.
-    pub codex_project: Option<String>,
-    /// Status only. Never import another project's events, changes or text.
-    pub codex_all_sessions: bool,
-    /// A separate opt-in for the last directory component of status-only rows.
-    pub codex_show_names: bool,
-}
+records! { defaults #[serde(default)] Settings {
+    provider: String = "openai".into(), model: String, base_url: Option<String>,
+    daily_budget: u64 = 80, paused: bool, autostart: bool, p0_replace_queue: bool,
+    dock_x: Option<i64>, dock_y: Option<i64>, capsule_hidden: bool,
+    // Only the dedicated connection command can change this root. Status
+    // and directory names for other projects are independent opt-ins.
+    codex_project: Option<String>, codex_all_sessions: bool, codex_show_names: bool,
+} }
 
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            provider: "openai".into(),
-            model: String::new(),
-            base_url: None,
-            daily_budget: 80,
-            paused: false,
-            autostart: false,
-            p0_replace_queue: false,
-            dock_x: None,
-            dock_y: None,
-            capsule_hidden: false,
-            codex_project: None,
-            codex_all_sessions: false,
-            codex_show_names: false,
-        }
-    }
-}
-
-const SETTINGS_FILE: &str = "settings.json";
-
-pub fn settings_path(dir: &std::path::Path) -> PathBuf {
-    dir.join(SETTINGS_FILE)
-}
+queries! { pub settings_path(dir: &Path) -> PathBuf = dir.join("settings.json"); }
 
 /// 读取设置;文件缺失或损坏一律回退默认值(不阻塞启动)。
 /// `capsuleHidden` 是运行期状态,不落盘生效——每次启动强制显示胶囊。
-pub fn load_settings(dir: &std::path::Path) -> anyhow::Result<Settings> {
-    let raw = std::fs::read_to_string(settings_path(dir)).unwrap_or_default();
-    let mut s = serde_json::from_str::<Settings>(&raw).unwrap_or_default();
-    s.capsule_hidden = false;
-    Ok(s)
+pub fn load_settings(dir: &Path) -> anyhow::Result<Settings> {
+    let mut settings: Settings = read_json(settings_path(dir)).unwrap_or_default();
+    settings.capsule_hidden = false;
+    Ok(settings)
 }
 
-pub fn save_settings(dir: &std::path::Path, s: &Settings) -> anyhow::Result<()> {
-    let raw = serde_json::to_string_pretty(s)?;
-    std::fs::write(settings_path(dir), raw)?;
-    Ok(())
+pub fn save_settings(dir: &Path, s: &Settings) -> anyhow::Result<()> {
+    store::write_atomic(&settings_path(dir), &serde_json::to_vec_pretty(s)?).map_err(Into::into)
 }
 
-/// 前端可补丁的字段:全部可选,字段缺失即"保持原值"。
-/// 因此不能直接反序列化成 `Settings`——那会把未提交的字段重置为默认值。
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-struct SettingsPatch {
-    provider: Option<String>,
-    model: Option<String>,
-    /// 双层 Option:字段缺失 = 保留原值,显式 null = 清空为「官方端点」
-    base_url: Option<Option<String>>,
-    daily_budget: Option<u64>,
-    autostart: Option<bool>,
-    p0_replace_queue: Option<bool>,
-    paused: Option<bool>,
-    capsule_hidden: Option<bool>,
+// Tray and drag operations take effect immediately, even if the file is temporarily unavailable.
+pub(crate) fn adjust(app: &AppHandle, f: impl FnOnce(&mut Settings)) {
+    let state = app.state::<Arc<AppState>>();
+    let mut core = state.core.lock();
+    f(&mut core.settings);
+    save_settings(&state.data_dir, &core.settings).unwrap_or_else(|e| log::warn!("无法保存窗口设置，{e}"));
 }
 
-#[tauri::command]
-pub fn settings_get(state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>) -> Settings {
-    state.core.blocking_lock().settings.clone()
-}
-
-#[tauri::command]
-pub fn settings_put(
-    state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>,
-    patch: serde_json::Value,
-) -> Result<(), String> {
-    let state = state.inner().clone();
-    let dir = state.data_dir.clone();
-    let mut core = state.core.blocking_lock();
-    // 只接受白名单内的补丁字段;整体覆盖会把未提交的字段重置为默认值
-    let p = serde_json::from_value::<SettingsPatch>(patch)
-        .map_err(|e| format!("无效的设置补丁:{e}"))?;
-    {
-        let s = &mut core.settings;
-        if let Some(v) = p.provider {
-            s.provider = v;
+impl Settings {
+    // Only the dedicated Codex command may change the linked project or visibility.
+    // Explicit null clears baseUrl. A missing property leaves the previous value intact.
+    fn patched(&self, patch: Value) -> Result<Self, String> {
+        let (fields, mut merged) = (patch.as_object().ok_or("无效的设置补丁")?, json!(self));
+        for key in ["provider", "model", "baseUrl", "dailyBudget", "autostart", "p0ReplaceQueue", "paused", "capsuleHidden"] {
+            when!(let Some(value) = fields.get(key).filter(|v| !v.is_null() || key == "baseUrl") => merged[key] = value.clone());
         }
-        if let Some(v) = p.model {
-            s.model = v;
-        }
-        if let Some(v) = p.base_url {
-            s.base_url = v;
-        }
-        if let Some(v) = p.daily_budget {
-            s.daily_budget = v.max(1);
-        }
-        if let Some(v) = p.autostart {
-            s.autostart = v;
-        }
-        if let Some(v) = p.p0_replace_queue {
-            s.p0_replace_queue = v;
-        }
-        if let Some(v) = p.paused {
-            s.paused = v;
-        }
-        if let Some(v) = p.capsule_hidden {
-            s.capsule_hidden = v;
-        }
+        let mut next: Settings = serde_json::from_value(merged).map_err(|e| format!("无效的设置补丁：{e}"))?;
+        next.daily_budget = next.daily_budget.max(1);
+        Ok(next)
     }
-    // 运行期镜像:Core 上的标志位始终跟随设置
-    core.paused = core.settings.paused;
-    core.capsule_hidden = core.settings.capsule_hidden;
-
-    apply_autostart(state.app.clone(), core.settings.autostart);
-
-    let _ = save_settings(&dir, &core.settings);
-    drop(core);
-    crate::state::emit(&state.app, "activity:changed", &());
-    Ok(())
 }
 
-/// 自启开关(插件提供 enable/disable 两个动作,按目标状态单向调用以免误注册)
-fn apply_autostart(app: tauri::AppHandle, enable: bool) {
-    let autolaunch = app.autolaunch();
-    let _ = if enable {
-        autolaunch.enable()
-    } else {
-        autolaunch.disable()
-    };
+state_command!(settings_get -> Settings, |state| state.core.lock().settings.clone());
+
+state_command!(settings_put -> Result<(), String>, |state, patch: Value| {
+    let mut core = state.core.lock();
+    let next = core.settings.patched(patch)?;
+    save_settings(&state.data_dir, &next).map_err(|_| "无法写入设置，请检查数据目录权限。")?;
+    let enable = next.autostart;
+    core.settings = next;
+    drop(core);
+    crate::tray::sync(&state.app);
+    emit(&state.app, "activity:changed", &());
+    let launcher = state.app.autolaunch();
+    return_if!(launcher.is_enabled().ok() == Some(enable), Ok(()));
+    (if enable { launcher.enable() } else { launcher.disable() }).map_err(|_| "设置已保存，系统自启选项未能更新。".into())
+});
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn legacy_settings_use_the_same_defaults_without_opting_in() {
+        let s: super::Settings = serde_json::from_str(r#"{"paused":true,"model":"example"}"#).unwrap();
+        assert!(s.paused && !s.autostart && !s.codex_all_sessions && !s.codex_show_names);
+        assert_eq!(s.provider, "openai");
+        assert_eq!(s.daily_budget, 80);
+        assert_eq!(s.model, "example");
+        assert!(s.codex_project.is_none());
+    }
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn patch_is_partial_and_distinguishes_null_from_omission() {
+        let old = Settings {
+            base_url: Some("https://example.invalid".into()),
+            codex_project: Some("here".into()),
+            dock_x: Some(40),
+            ..Default::default()
+        };
+        let next = old.patched(json!({"provider":"google","codexProject":"other","codexAllSessions":true,"dockX":0})).unwrap();
+        assert_eq!(next.base_url, old.base_url);
+        assert_eq!(next.codex_project, old.codex_project);
+        assert!(!next.codex_all_sessions);
+        assert_eq!(next.dock_x, old.dock_x);
+        let updated = next.patched(json!({"baseUrl":null,"dailyBudget":0,"capsuleHidden":true})).unwrap();
+        assert_eq!(updated.provider, "google");
+        assert!(updated.base_url.is_none());
+        assert_eq!(updated.daily_budget, 1);
+        assert!(updated.patched(json!({"model": 5})).is_err());
+        assert!(updated.patched(Value::Null).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        save_settings(dir.path(), &old).unwrap();
+        save_settings(dir.path(), &updated).unwrap();
+        let loaded = load_settings(dir.path()).unwrap();
+        assert!(loaded.base_url.is_none() && !loaded.capsule_hidden);
+        assert_eq!(loaded.provider, "google");
+    }
 }

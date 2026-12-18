@@ -5,7 +5,11 @@ use crate::workunit::{ChangeScope, ChangeSet, FileChange, TestStatus, WorkUnit, 
 use chrono::{Duration, Utc};
 use model::{Time, Topic, Verification};
 
-const KEY: &str = "0123456789abcdef";
+mod android;
+pub(super) mod mobile;
+mod reader;
+
+pub(super) const KEY: &str = "0123456789abcdef";
 const SECRET: &str = "sk-FAKE_KEY_0123";
 const WHEN: i64 = 1797206400;
 
@@ -15,14 +19,16 @@ fn default_channels_are_off() {
     assert!(book.rss.is_none() && book.vault.is_none() && !book.preferences.learning);
 }
 
-fn unit(n: usize, path: &str) -> WorkUnit {
+pub(super) fn unit(n: usize, path: &str) -> WorkUnit {
     let mut u = WorkUnit {
         id: format!("wu_{n:016x}"),
         project_id: format!("proj_{KEY}"),
         session_id: "session".into(),
+        agent: String::new(),
         goal: SECRET.into(),
         mode: WorkUnitMode::Control,
         start_at: WHEN,
+        active_since: None,
         end_at: WHEN + n as i64,
         events: vec![format!("e-{n}")],
         change_set: ChangeSet::default(),
@@ -30,20 +36,13 @@ fn unit(n: usize, path: &str) -> WorkUnit {
     };
     if !path.is_empty() {
         u.change_set.scope = ChangeScope::WorktreeAtTurnEnd;
-        u.change_set.files.push(FileChange {
-            path: path.into(),
-            additions: 2,
-            ..Default::default()
-        });
+        u.change_set.files.push(FileChange { path: path.into(), additions: 2, ..Default::default() });
     }
     u
 }
 
-fn snap(units: Vec<WorkUnit>) -> CognitionSnapshot {
-    let insights = units
-        .iter()
-        .flat_map(|u| crate::insight::analyze(u, &[]))
-        .collect();
+pub(super) fn snap(units: Vec<WorkUnit>) -> CognitionSnapshot {
+    let insights = units.iter().flat_map(|u| crate::insight::analyze(u, &[])).collect();
     CognitionSnapshot::new(KEY, units, insights)
 }
 
@@ -51,21 +50,13 @@ fn clock() -> Time {
     Time::from_timestamp(WHEN + 300, 0).unwrap()
 }
 
-fn add_check(u: &mut WorkUnit, status: TestStatus) {
+pub(super) fn add_check(u: &mut WorkUnit, status: TestStatus) {
     let evidence = format!("check-{}-{SECRET}", u.tests.len());
     u.events.push(evidence.clone());
-    u.tests.push(crate::workunit::TestResult {
-        name: format!("cargo test --token {SECRET}"),
-        status,
-        evidence,
-    });
+    u.tests.push(crate::workunit::TestResult { name: format!("cargo test --token {SECRET}"), status, evidence });
 }
 
-fn project_for(
-    service: &Briefings,
-    dir: &tempfile::TempDir,
-    snapshot: &CognitionSnapshot,
-) -> Arc<Project> {
+pub(super) fn project_for(service: &Briefings, dir: &tempfile::TempDir, snapshot: &CognitionSnapshot) -> Arc<Project> {
     let key = &snapshot.project_key;
     let path = dir.path().join(key);
     cognition_store::save(&path, key, snapshot).unwrap();
@@ -77,17 +68,11 @@ fn project_for(
 fn confirm(project: &Project, proposal: Proposal) -> Option<String> {
     let p = project.preview(proposal).unwrap();
     let token = p["token"].as_str().unwrap().to_owned();
-    project.apply(Action::Confirm { token }).unwrap()
+    project.apply(Action::Confirm { token }).unwrap().and_then(|v| v.password)
 }
 
 fn bind_vault(project: &Project, path: &std::path::Path) {
-    confirm(
-        project,
-        Proposal::Vault {
-            root: path.into(),
-            folder: "KVBA/日报".into(),
-        },
-    );
+    confirm(project, Proposal::Vault { root: path.into(), folder: "KVBA/日报".into() });
 }
 
 #[test]
@@ -103,11 +88,7 @@ fn ingestion_to_all_three_renderers_uses_fact_allowlist() {
         project_path: project_path.clone(),
         session_id: SECRET.into(),
         ts: WHEN,
-        excerpt: Excerpt {
-            intent: format!("cargo test {SECRET}"),
-            diff_head: "passed <script> http://10.1.2.3/".into(),
-            ..Default::default()
-        },
+        excerpt: Excerpt { intent: format!("cargo test {SECRET}"), diff_head: "passed <script> http://10.1.2.3/".into(), ..Default::default() },
     }
     .sanitize()
     .unwrap();
@@ -128,11 +109,7 @@ fn ingestion_to_all_three_renderers_uses_fact_allowlist() {
     }
     let dir = tempfile::tempdir().unwrap();
     let service = Briefings::default();
-    let p = project_for(
-        &service,
-        &dir,
-        &CognitionSnapshot::new(&key, vec![u], insights),
-    );
+    let p = project_for(&service, &dir, &CognitionSnapshot::new(&key, vec![u], insights));
     let book = p.view().unwrap();
     assert_eq!(book.items.len(), 1);
     let item = &book.items[0];
@@ -143,9 +120,7 @@ fn ingestion_to_all_three_renderers_uses_fact_allowlist() {
     let outputs = [
         rss::xml("商城", &[item]),
         vault::markdown("商城", item, None),
-        session
-            .reply(&identity, &book, "今日简报", clock())
-            .unwrap(),
+        session.reply(&identity, &book, "今日简报", clock()).unwrap(),
         session.reply(&identity, &book, "详情 1", clock()).unwrap(),
     ];
     for output in &outputs {
@@ -157,16 +132,7 @@ fn ingestion_to_all_three_renderers_uses_fact_allowlist() {
     assert!(outputs[1].contains("wu_") && outputs[1].contains("ins_"));
     let stored = fs::read_to_string(p.directory.join(STORE)).unwrap();
     for output in outputs.iter().chain([&stored]) {
-        for forbidden in [
-            SECRET,
-            "cargo test",
-            "<script>",
-            "private/",
-            "10.1.2.3",
-            "codex",
-            "本轮新增",
-            "未跑测试",
-        ] {
+        for forbidden in [SECRET, "cargo test", "<script>", "private/", "10.1.2.3", "codex", "本轮新增", "未跑测试"] {
             assert!(!output.contains(forbidden), "unexpected {forbidden}");
         }
     }
@@ -176,21 +142,14 @@ fn ingestion_to_all_three_renderers_uses_fact_allowlist() {
 fn local_change_cards_share_only_verified_categories_and_skip_repeat_turns() {
     use crate::workunit::review::{Item, Kind, Review, Source};
     let mut initial = unit(1, "src/components/Settings.vue");
-    initial.change_set.files.push(FileChange {
-        path: "Cargo.lock".into(),
-        ..Default::default()
-    });
+    initial.change_set.files.push(FileChange { path: "Cargo.lock".into(), ..Default::default() });
     let mut review = Review::default();
     review.page.items.push(Item {
         kind: Kind::Display,
         title: format!("本地标题 {SECRET}"),
         impact: format!("本地影响 {SECRET}"),
         check: format!("本地命令 {SECRET}"),
-        sources: vec![Source {
-            path: initial.change_set.files[0].path.clone(),
-            line: Some(10),
-            detail: SECRET.into(),
-        }],
+        sources: vec![Source { path: initial.change_set.files[0].path.clone(), line: Some(10), detail: SECRET.into() }],
     });
     initial.change_set.review = Some(review.clone());
     let mut repeated = unit(2, "src/components/Settings.vue");
@@ -215,24 +174,12 @@ fn local_change_cards_share_only_verified_categories_and_skip_repeat_turns() {
     for value in [
         rss::xml("示例", &[item]),
         vault::markdown("示例", item, None),
-        session
-            .reply(&identity, &book, "今日简报", clock())
-            .unwrap(),
+        session.reply(&identity, &book, "今日简报", clock()).unwrap(),
         session.reply(&identity, &book, "详情 1", clock()).unwrap(),
         fs::read_to_string(p.directory.join(STORE)).unwrap(),
     ] {
-        for private in [
-            SECRET,
-            "本地标题",
-            "本地影响",
-            "本地命令",
-            "Settings.vue",
-            "Cargo.lock",
-        ] {
-            assert!(
-                !value.contains(private),
-                "a desktop-only field was published"
-            );
+        for private in [SECRET, "本地标题", "本地影响", "本地命令", "Settings.vue", "Cargo.lock"] {
+            assert!(!value.contains(private), "a desktop-only field was published");
         }
     }
 }
@@ -242,10 +189,7 @@ fn script_and_stream_briefings_keep_the_action_but_not_the_local_detail() {
     use crate::workunit::review::{Item, Kind, Review, Source};
 
     let mut u = unit(1, "private/package.json");
-    u.change_set.files.push(FileChange {
-        path: "private/reader.rs".into(),
-        ..Default::default()
-    });
+    u.change_set.files.push(FileChange { path: "private/reader.rs".into(), ..Default::default() });
     let mut review = Review::default();
     for (file, kind) in u.change_set.files.iter().zip([Kind::Script, Kind::Stream]) {
         review.page.items.push(Item {
@@ -253,11 +197,7 @@ fn script_and_stream_briefings_keep_the_action_but_not_the_local_detail() {
             title: format!("test · {SECRET}"),
             impact: format!("npm run test {SECRET}"),
             check: format!("cargo test chunk_check {SECRET}"),
-            sources: vec![Source {
-                path: file.path.clone(),
-                line: Some(20),
-                detail: format!("chunk_check {SECRET}"),
-            }],
+            sources: vec![Source { path: file.path.clone(), line: Some(20), detail: format!("chunk_check {SECRET}") }],
         });
     }
     u.change_set.review = Some(review);
@@ -271,10 +211,7 @@ fn script_and_stream_briefings_keep_the_action_but_not_the_local_detail() {
     let id = qq::Identity::desktop();
     let mut session = qq::Session::confirm(KEY, id.clone()).unwrap();
     let listing = session.reply(&id, &book, "今日简报", clock()).unwrap();
-    let mut published = vec![
-        listing,
-        fs::read_to_string(p.directory.join(STORE)).unwrap(),
-    ];
+    let mut published = vec![listing, fs::read_to_string(p.directory.join(STORE)).unwrap()];
     for (index, item) in book.items.iter().enumerate() {
         assert!(item.pending());
         assert_eq!(item.verification, Verification::Unknown);
@@ -292,25 +229,14 @@ fn script_and_stream_briefings_keep_the_action_but_not_the_local_detail() {
             _ => panic!("unexpected topic"),
         }
         let command = format!("详情 {}", index + 1);
-        for value in [
-            rss::xml("示例", &[item]),
-            vault::markdown("示例", item, None),
-            session.reply(&id, &book, &command, clock()).unwrap(),
-        ] {
+        for value in [rss::xml("示例", &[item]), vault::markdown("示例", item, None), session.reply(&id, &book, &command, clock()).unwrap()]
+        {
             assert!(value.contains("未知"));
             published.push(value);
         }
     }
     for value in published {
-        for hidden in [
-            SECRET,
-            "npm run",
-            "chunk_check",
-            "cargo test",
-            "private/",
-            "reader.rs",
-            "package.json",
-        ] {
+        for hidden in [SECRET, "npm run", "chunk_check", "cargo test", "private/", "reader.rs", "package.json"] {
             assert!(!value.contains(hidden), "unexpected {hidden}");
         }
     }
@@ -329,14 +255,7 @@ fn no_evidence_no_publication_and_no_guessing_from_command_names() {
     add_check(&mut command, TestStatus::Unknown);
     let mut wrong_source = unit(5, "file.rs");
     wrong_source.id = SECRET.into();
-    let snapshot = snap(vec![
-        invalid,
-        unknown,
-        format,
-        command,
-        wrong_source,
-        unit(6, "notes.tmp"),
-    ]);
+    let snapshot = snap(vec![invalid, unknown, format, command, wrong_source, unit(6, "notes.tmp")]);
     let items = model::rebuild(&snapshot, &[], None);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].category, Topic::Checks);
@@ -346,32 +265,17 @@ fn no_evidence_no_publication_and_no_guessing_from_command_names() {
 #[test]
 fn distinct_evidence_sessions_topics_and_learning() {
     let mut change = unit(1, "a.rs");
-    change
-        .change_set
-        .files
-        .extend(unit(2, "Cargo.toml").change_set.files);
+    change.change_set.files.extend(unit(2, "Cargo.toml").change_set.files);
     let mut second = unit(2, "a.rs");
     second.session_id = "unrelated".into();
     let mut learning = unit(3, "a.rs");
     learning.mode = WorkUnitMode::Learning;
-    let mut snapshot = snap(vec![
-        change.clone(),
-        change,
-        second,
-        learning,
-        unit(4, "a.rs"),
-    ]);
+    let mut snapshot = snap(vec![change.clone(), change, second, learning, unit(4, "a.rs")]);
     snapshot.insights.reverse();
     let mut book = Book::new(KEY);
     book.items = model::rebuild(&snapshot, &[], None);
     assert_eq!(book.visible().count(), 4);
-    assert_eq!(
-        book.items
-            .iter()
-            .filter(|i| i.category == Topic::Configuration)
-            .count(),
-        1
-    );
+    assert_eq!(book.items.iter().filter(|i| i.category == Topic::Configuration).count(), 1);
     assert_eq!(book.items[0].source_refs[0], unit(4, "").id);
     book.preferences.learning = true;
     assert_eq!(book.visible().count(), 5);
@@ -408,10 +312,7 @@ fn verified_results_are_scoped_and_corrections_have_their_own_guid() {
     assert_eq!(book.feed_items(book.rss.as_ref().unwrap()).count(), 2);
     assert_eq!(model::rebuild(&s, &items, None), items);
     s.work_units[0].tests[1].status = TestStatus::Skipped;
-    assert_eq!(
-        model::rebuild(&s, &items, None)[0].verification,
-        Verification::Unknown
-    );
+    assert_eq!(model::rebuild(&s, &items, None)[0].verification, Verification::Unknown);
 }
 
 #[test]
@@ -425,26 +326,14 @@ fn local_day_and_first_publication_are_independent() {
     let now = then + Duration::minutes(2);
     assert!(model::today(&items, now, zone).is_empty());
     assert_eq!(model::today(&items, now, Some(chrono_tz::UTC)).len(), 1);
-    assert_eq!(
-        model::rebuild(&s, &items, Some(chrono_tz::Asia::Tokyo)),
-        items
-    );
+    assert_eq!(model::rebuild(&s, &items, Some(chrono_tz::Asia::Tokyo)), items);
 }
 
 #[test]
 fn qq_numbers_are_scoped_stable_and_short_lived() {
     let mut book = Book::new(KEY);
     book.preferences.timezone = "UTC".into();
-    book.items = model::rebuild(
-        &snap(vec![
-            unit(1, "doc.md"),
-            unit(2, "src/ui.rs"),
-            unit(3, "db.rs"),
-            unit(4, "login.rs"),
-        ]),
-        &[],
-        None,
-    );
+    book.items = model::rebuild(&snap(vec![unit(1, "doc.md"), unit(2, "src/ui.rs"), unit(3, "db.rs"), unit(4, "login.rs")]), &[], None);
     let identity = qq::Identity::desktop();
     let mut group = identity.clone();
     group.private = false;
@@ -454,10 +343,7 @@ fn qq_numbers_are_scoped_stable_and_short_lived() {
     let first = session.reply(&identity, &book, "今日简报", now).unwrap();
     assert!(first.contains("今天有 4 条，3 条待确认"));
     assert!(!first.contains("4. ") && first.contains("3. "));
-    assert!(session
-        .reply(&identity, &book, "详情 4", now)
-        .unwrap()
-        .contains("已显示"));
+    assert!(session.reply(&identity, &book, "详情 4", now).unwrap().contains("已显示"));
     assert!(session.reply(&group, &book, "今日简报", now).is_none());
     let mut other = identity.clone();
     other.sender.push('x');
@@ -465,70 +351,30 @@ fn qq_numbers_are_scoped_stable_and_short_lived() {
     let mut other = identity.clone();
     other.conversation.push('x');
     assert!(session.reply(&other, &book, "下一页", now).is_none());
-    assert!(session
-        .reply(&identity, &Book::new("fedcba9876543210"), "详情 1", now)
-        .is_none());
-    for bad in [
-        "详情 0",
-        "详情 -1",
-        "详情 1; echo test",
-        "启动 Agent",
-        "help",
-        "今日简报 1",
-    ] {
+    assert!(session.reply(&identity, &Book::new("fedcba9876543210"), "详情 1", now).is_none());
+    for bad in ["详情 0", "详情 -1", "详情 1; echo test", "启动 Agent", "help", "今日简报 1"] {
         assert!(session.reply(&identity, &book, bad, now).is_none());
     }
     let original = session.reply(&identity, &book, "详情 1", now).unwrap();
     let added = model::rebuild(&snap(vec![unit(30, "a.rs")]), &[], None);
     book.items.insert(0, added[0].clone());
-    assert_eq!(
-        session.reply(&identity, &book, "详情 1", now).unwrap(),
-        original
-    );
-    assert!(session
-        .reply(&identity, &book, "下一页", now)
-        .unwrap()
-        .contains("4. 项目文档"));
-    assert!(session
-        .reply(&identity, &book, "详情 1", now + Duration::minutes(10))
-        .unwrap()
-        .contains("过期"));
-    assert!(!session
-        .reply(&identity, &book, "待确认", now)
-        .unwrap()
-        .contains("项目文档"));
+    assert_eq!(session.reply(&identity, &book, "详情 1", now).unwrap(), original);
+    assert!(session.reply(&identity, &book, "下一页", now).unwrap().contains("4. 项目文档"));
+    assert!(session.reply(&identity, &book, "详情 1", now + Duration::minutes(10)).unwrap().contains("过期"));
+    assert!(!session.reply(&identity, &book, "待确认", now).unwrap().contains("项目文档"));
     book.items[0].revision += 1;
-    assert!(session
-        .reply(&identity, &book, "详情 1", now)
-        .unwrap()
-        .contains("过期"));
+    assert!(session.reply(&identity, &book, "详情 1", now).unwrap().contains("过期"));
 }
 
 #[test]
 fn preview_is_project_bound_single_use_and_expires_on_revision() {
     let dir = tempfile::tempdir().unwrap();
-    let p = project_for(
-        &Briefings::default(),
-        &dir,
-        &snap(vec![unit(1, "login.rs")]),
-    );
-    for alias in [
-        SECRET,
-        "https://intranet",
-        "<script>",
-        "a\nb",
-        "token_ab",
-        "127.0.0.1",
-    ] {
-        assert!(p
-            .preview(Proposal::Preferences {
-                preferences: Preferences {
-                    alias: alias.into(),
-                    timezone: "".into(),
-                    learning: false
-                }
-            })
-            .is_err());
+    let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));
+    for alias in [SECRET, "https://intranet", "<script>", "a\nb", "token_ab", "127.0.0.1"] {
+        assert!(
+            p.preview(Proposal::Preferences { preferences: Preferences { alias: alias.into(), timezone: "".into(), learning: false } })
+                .is_err()
+        );
     }
     let preview = p.preview(Proposal::Rss).unwrap();
     assert!(preview["rss"]["sample"].as_str().unwrap().contains("登录"));
@@ -540,35 +386,20 @@ fn preview_is_project_bound_single_use_and_expires_on_revision() {
     assert!(p.view().unwrap().rss.is_none());
     let preview = p.preview(Proposal::Rss).unwrap();
     let token = preview["token"].as_str().unwrap().to_owned();
-    let password = p
-        .apply(Action::Confirm {
-            token: token.clone(),
-        })
-        .unwrap()
-        .unwrap();
+    let password = p.apply(Action::Confirm { token: token.clone() }).unwrap().unwrap().password.unwrap();
     assert!(p.apply(Action::Confirm { token }).is_err());
-    assert!(!fs::read_to_string(p.directory.join(STORE))
-        .unwrap()
-        .contains(&password));
+    assert!(!fs::read_to_string(p.directory.join(STORE)).unwrap().contains(&password));
     assert!(!p.status(true).unwrap().to_string().contains(&password));
 }
 
 #[test]
 fn corrupted_or_mismatched_storage_does_not_publish_or_get_overwritten() {
     let dir = tempfile::tempdir().unwrap();
-    let p = project_for(
-        &Briefings::default(),
-        &dir,
-        &snap(vec![unit(1, "login.rs")]),
-    );
+    let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));
     confirm(&p, Proposal::Rss);
     let path = p.directory.join(STORE);
     let valid = fs::read_to_string(&path).unwrap();
-    for malformed in [
-        "{".to_owned(),
-        valid.replace(KEY, "bbbbbbbbbbbbbbbb"),
-        valid.replace("\"version\":1", "\"version\":2"),
-    ] {
+    for malformed in ["{".to_owned(), valid.replace(KEY, "bbbbbbbbbbbbbbbb"), valid.replace("\"version\":1", "\"version\":2")] {
         fs::write(&path, &malformed).unwrap();
         assert!(p.refresh().is_err());
         assert!(p.view().is_none());
@@ -587,12 +418,7 @@ fn vault_restart_retry_revision_and_disable_preserve_annotations() {
     let vault = tempfile::tempdir().unwrap();
     let mut s = snap(vec![unit(1, "src/login.rs")]);
     let p = project_for(&Briefings::default(), &data, &s);
-    let preview = p
-        .preview(Proposal::Vault {
-            root: vault.path().into(),
-            folder: "KVBA".into(),
-        })
-        .unwrap();
+    let preview = p.preview(Proposal::Vault { root: vault.path().into(), folder: "KVBA".into() }).unwrap();
     assert!(!vault.path().join("KVBA").exists());
     let token = preview["token"].as_str().unwrap().to_owned();
     p.apply(Action::Confirm { token }).unwrap();
@@ -631,29 +457,9 @@ fn vault_restart_retry_revision_and_disable_preserve_annotations() {
 fn vault_rejects_unsafe_folders_and_never_replaces_racing_user_notes() {
     let data = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
-    let p = project_for(
-        &Briefings::default(),
-        &data,
-        &snap(vec![unit(1, "view.vue")]),
-    );
-    for folder in [
-        "",
-        "/",
-        "D:/other",
-        "..",
-        "KVBA/../escape",
-        "A\\B",
-        ".obsidian",
-        "NUL",
-        "A//B",
-        "name:stream",
-    ] {
-        assert!(p
-            .preview(Proposal::Vault {
-                root: vault.path().into(),
-                folder: folder.into()
-            })
-            .is_err());
+    let p = project_for(&Briefings::default(), &data, &snap(vec![unit(1, "view.vue")]));
+    for folder in ["", "/", "D:/other", "..", "KVBA/../escape", "A\\B", ".obsidian", "NUL", "A//B", "name:stream"] {
+        assert!(p.preview(Proposal::Vault { root: vault.path().into(), folder: folder.into() }).is_err());
     }
     bind_vault(&p, vault.path());
     let book = p.view().unwrap();
@@ -674,11 +480,7 @@ fn vault_does_not_follow_directory_links() {
     let data = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
-    let p = project_for(
-        &Briefings::default(),
-        &data,
-        &snap(vec![unit(1, "view.vue")]),
-    );
+    let p = project_for(&Briefings::default(), &data, &snap(vec![unit(1, "view.vue")]));
     bind_vault(&p, vault.path());
     let link = vault.path().join("KVBA");
     #[cfg(unix)]
@@ -686,9 +488,16 @@ fn vault_does_not_follow_directory_links() {
     #[cfg(windows)]
     {
         let status = std::process::Command::new("powershell.exe")
-            .env("LINK",&link).env("DEST",outside.path())
-            .args(["-NoProfile","-NonInteractive","-Command","New-Item -ItemType Junction -Path $env:LINK -Target $env:DEST -ErrorAction Stop | Out-Null"])
-            .status().unwrap();
+            .env("LINK", &link)
+            .env("DEST", outside.path())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:LINK -Target $env:DEST -ErrorAction Stop | Out-Null",
+            ])
+            .status()
+            .unwrap();
         assert!(status.success());
     }
     assert!(p.export().is_err());
@@ -716,46 +525,23 @@ async fn rss_real_http_authorization_caching_isolation_and_offline_vault() {
     bind_vault(&p, vault.path());
     vault.close().unwrap();
     assert!(p.export().is_err());
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server =
-        tokio::spawn(async move { axum::serve(listener, rss::router(service)).await.unwrap() });
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, rss::router(service)).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
     let url = format!("{base}/feeds/{}", feed.id);
     let get = |password: &str| client.get(&url).basic_auth("kvba", Some(password));
-    for bad in [
-        client.get(&url),
-        client.get(&url).header("X-KVBA-Token", "not-an-rss-secret"),
-        get(&other_password),
-        get("invalid"),
-    ] {
+    for bad in [client.get(&url), client.get(&url).header("X-KVBA-Token", "not-an-rss-secret"), get(&other_password), get("invalid")] {
         let response = bad.header(IF_NONE_MATCH, "*").send().await.unwrap();
         assert_eq!(response.status(), 401);
         assert_eq!(response.text().await.unwrap(), "");
     }
     assert_eq!(client.post(&url).send().await.unwrap().status(), 405);
-    assert_eq!(
-        client
-            .post(format!("{base}/kvba/events"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        404
-    );
+    assert_eq!(client.post(format!("{base}/kvba/events")).send().await.unwrap().status(), 404);
     let response = get(&first).send().await.unwrap();
     assert_eq!(response.status(), 200);
     let tag = response.headers()[ETAG].clone();
-    assert_eq!(
-        response.headers()[CONTENT_TYPE],
-        "application/rss+xml; charset=utf-8"
-    );
+    assert_eq!(response.headers()[CONTENT_TYPE], "application/rss+xml; charset=utf-8");
     let body = response.text().await.unwrap();
     assert_eq!(body.matches("<item>").count(), 50);
     assert_eq!(body.matches("<guid isPermaLink=\"false\">").count(), 50);
@@ -766,43 +552,18 @@ async fn rss_real_http_authorization_caching_isolation_and_offline_vault() {
     let mut reader = quick_xml::Reader::from_str(&body);
     while reader.read_event().unwrap() != quick_xml::events::Event::Eof {}
     p.refresh().unwrap();
-    let cached = get(&second)
-        .header(
-            IF_NONE_MATCH,
-            format!("\"old\", W/{}", tag.to_str().unwrap()),
-        )
-        .send()
-        .await
-        .unwrap();
+    let cached = get(&second).header(IF_NONE_MATCH, format!("\"old\", W/{}", tag.to_str().unwrap())).send().await.unwrap();
     assert_eq!(cached.status(), 304);
     assert_eq!(cached.headers()[ETAG], tag);
     assert_eq!(cached.text().await.unwrap(), "");
-    p.apply(Action::Revoke {
-        id: feed.credentials[0].id.clone(),
-    })
-    .unwrap();
-    assert_eq!(
-        get(&first)
-            .header(IF_NONE_MATCH, &tag)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        401
-    );
-    assert_eq!(
-        get(&second).send().await.unwrap().text().await.unwrap(),
-        body
-    );
+    p.apply(Action::Revoke { id: feed.credentials[0].id.clone() }).unwrap();
+    assert_eq!(get(&first).header(IF_NONE_MATCH, &tag).send().await.unwrap().status(), 401);
+    assert_eq!(get(&second).send().await.unwrap().text().await.unwrap(), body);
     // Continue committing and publishing new work while the Vault is absent.
     s.work_units.push(unit(55, "app.vue"));
     cognition_store::save(&p.directory, KEY, &s).unwrap();
     p.refresh().unwrap();
-    let changed = get(&second)
-        .header(IF_NONE_MATCH, &tag)
-        .send()
-        .await
-        .unwrap();
+    let changed = get(&second).header(IF_NONE_MATCH, &tag).send().await.unwrap();
     assert_eq!(changed.status(), 200);
     assert_ne!(changed.headers()[ETAG], tag);
     assert!(changed.text().await.unwrap().contains("界面"));
@@ -826,12 +587,7 @@ fn only_structured_risk_signals_with_matching_evidence_are_published() {
     let u = unit(1, "");
     let event = NormalizedEvent {
         id: u.events[0].clone(),
-        excerpt: Excerpt {
-            intent: SECRET.into(),
-            has_api_call: true,
-            has_error_path: true,
-            ..Default::default()
-        },
+        excerpt: Excerpt { intent: SECRET.into(), has_api_call: true, has_error_path: true, ..Default::default() },
         ..Default::default()
     };
     let insights = crate::insight::analyze(&u, &[event]);
@@ -848,19 +604,11 @@ fn only_structured_risk_signals_with_matching_evidence_are_published() {
 fn conflicting_note_does_not_block_unrelated_exports() {
     let data = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
-    let p = project_for(
-        &Briefings::default(),
-        &data,
-        &snap(vec![unit(1, "ui.vue"), unit(2, "login.rs")]),
-    );
+    let p = project_for(&Briefings::default(), &data, &snap(vec![unit(1, "ui.vue"), unit(2, "login.rs")]));
     bind_vault(&p, vault.path());
     let book = p.view().unwrap();
     let target = &book.vault.as_ref().unwrap().target;
-    let location = |i: &BriefItem| {
-        target
-            .directory(KEY, i)
-            .join(vault::filename(i, i.revision))
-    };
+    let location = |i: &BriefItem| target.directory(KEY, i).join(vault::filename(i, i.revision));
     let original = location(&book.items[0]);
     fs::create_dir_all(original.parent().unwrap()).unwrap();
     fs::write(&original, "私人记录").unwrap();
@@ -877,39 +625,15 @@ fn conflicting_note_does_not_block_unrelated_exports() {
 fn replay_repository_history() {
     use std::process::Command;
     fn git(args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args([
-                "--no-optional-locks",
-                "-c",
-                "core.quotepath=false",
-                "-C",
-                "..",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
+        let output = Command::new("git").args(["--no-optional-locks", "-c", "core.quotepath=false", "-C", ".."]).args(args).output().unwrap();
         assert!(output.status.success(), "repository history unavailable");
         String::from_utf8(output.stdout).unwrap()
     }
-    let commits = git(&[
-        "rev-list",
-        "--no-merges",
-        "--reverse",
-        "05b0db6553fbd2aef68fc0e4505fef455347e4ca",
-    ]);
+    let commits = git(&["rev-list", "--no-merges", "--reverse", "05b0db6553fbd2aef68fc0e4505fef455347e4ca"]);
     let mut units = vec![];
     let mut labels = BTreeMap::new();
     for (index, sha) in commits.lines().enumerate() {
-        let stat = git(&[
-            "show",
-            "--format=%ct",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--numstat",
-            sha,
-            "--",
-        ]);
+        let stat = git(&["show", "--format=%ct", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", sha, "--"]);
         let mut files = BTreeMap::new();
         crate::workunit::git::merge_numstat(&mut files, stat.as_bytes());
         if files.is_empty() {
@@ -934,23 +658,8 @@ fn replay_repository_history() {
             sha,
             "--",
         ]);
-        u.change_set.formatting_only = if u
-            .change_set
-            .files
-            .iter()
-            .all(|file| file.path.ends_with(".rs"))
-        {
-            let patch = git(&[
-                "show",
-                "--format=",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                "--no-color",
-                "--unified=0",
-                sha,
-                "--",
-            ]);
+        u.change_set.formatting_only = if u.change_set.files.iter().all(|file| file.path.ends_with(".rs")) {
+            let patch = git(&["show", "--format=", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--unified=0", sha, "--"]);
             crate::workunit::layout::only_layout(&patch)
         } else {
             non_blank.trim().is_empty()
@@ -976,10 +685,7 @@ fn replay_repository_history() {
     let mut texts = std::collections::BTreeSet::new();
     let mut repeat = 0;
     for u in &s.work_units {
-        let rows = items
-            .iter()
-            .filter(|i| i.source_refs[0] == u.id)
-            .collect::<Vec<_>>();
+        let rows = items.iter().filter(|i| i.source_refs[0] == u.id).collect::<Vec<_>>();
         if rows.is_empty() {
             empty += 1
         }
@@ -992,23 +698,24 @@ fn replay_repository_history() {
                 repeat += 1
             }
         }
-        println!(
-            "{} | {} | {:?}",
-            labels[&u.id],
-            rows.len(),
-            rows.iter().map(|i| i.category).collect::<Vec<_>>()
-        );
+        println!("{} | {} | {:?}", labels[&u.id], rows.len(), rows.iter().map(|i| i.category).collect::<Vec<_>>());
     }
     let feed = book.rss.as_ref().unwrap();
     assert_eq!(book.exported.values().next().unwrap().len(), items.len());
     assert_eq!(feed.published.len(), items.len().min(50));
-    println!("nonempty={} empty_projections={empty} briefs={} pending={} duplicate_text={repeat} rss={} exported={} topics={topics:?}",
-        s.work_units.len(),items.len(),items.iter().filter(|i|i.pending()).count(),feed.published.len(),book.exported.values().next().unwrap().len());
+    println!(
+        "nonempty={} empty_projections={empty} briefs={} pending={} duplicate_text={repeat} rss={} exported={} topics={topics:?}",
+        s.work_units.len(),
+        items.len(),
+        items.iter().filter(|i| i.pending()).count(),
+        feed.published.len(),
+        book.exported.values().next().unwrap().len()
+    );
 }
 
 #[cfg(all(windows, target_env = "msvc"))]
 #[link(name = "resource", kind = "static", modifiers = "-bundle")]
-extern "C" {}
+unsafe extern "C" {}
 
 /// Run separately. Requires a Windows desktop runtime and the local RSS port.
 /// No windows, tray, application plugins, production data or external requests.
@@ -1043,28 +750,18 @@ fn windows_ingest_to_rss() {
     let repo = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let path = repo.path().to_str().unwrap();
-    assert!(std::process::Command::new("git")
-        .args(["init", "-q", path])
-        .status()
-        .unwrap()
-        .success());
+    assert!(std::process::Command::new("git").args(["init", "-q", path]).status().unwrap().success());
     fs::write(repo.path().join("login.rs"), SECRET).unwrap();
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();
-    let app = tauri::Builder::default()
-        .any_thread()
-        .build(context)
-        .unwrap();
+    let app = tauri::Builder::default().any_thread().build(context).unwrap();
     let state = crate::state::AppState::init_in(app.handle(), dir.path().to_owned()).unwrap();
     app.manage(state.clone());
-    state.core.blocking_lock().project_live(path).facts = Some(crate::memory::Facts::default());
+    state.core.lock().project_live(path).facts = Some(crate::memory::Facts::default());
     let key = crate::state::project_key(path);
-    let p = state
-        .briefings
-        .project(&key, state.ensure_project_dir(path))
-        .unwrap();
+    let p = state.briefings.project(&key, state.ensure_project_dir(path)).unwrap();
     p.refresh().unwrap();
-    assert!(state.briefings.listener.lock().unwrap().is_none());
+    assert!(state.briefings.listener.lock().is_none());
     let password = confirm(&p, Proposal::Rss).unwrap();
     bind_vault(&p, vault.path());
     vault.close().unwrap();
@@ -1080,16 +777,9 @@ fn windows_ingest_to_rss() {
         .await
         .unwrap();
         let endpoint = state.endpoint.get().unwrap();
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Timeout::from_secs(4))
-            .build()
-            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().timeout(Timeout::from_secs(4)).build().unwrap();
         let url = format!("http://127.0.0.1:{}/kvba/events", endpoint.port);
-        for (n, kind) in ["tool.completed", "turn.ended", "turn.ended"]
-            .iter()
-            .enumerate()
-        {
+        for (n, kind) in ["tool.completed", "turn.ended", "turn.ended"].iter().enumerate() {
             let event = NormalizedEvent {
                 schema: SCHEMA.into(),
                 id: if n == 0 { "tool".into() } else { "end".into() },
@@ -1099,24 +789,12 @@ fn windows_ingest_to_rss() {
                 event_type: kind.to_string(),
                 ts: WHEN,
                 tool_name: "bash".into(),
-                excerpt: Excerpt {
-                    intent: format!("cargo test {SECRET}"),
-                    ..Default::default()
-                },
+                excerpt: Excerpt { intent: format!("cargo test {SECRET}"), ..Default::default() },
             };
-            let response = client
-                .post(&url)
-                .header("X-KVBA-Token", &endpoint.event_token)
-                .json(&event)
-                .send()
-                .await
-                .unwrap();
+            let response = client.post(&url).header("X-KVBA-Token", &endpoint.event_token).json(&event).send().await.unwrap();
             assert_eq!(response.status(), 200);
             if n == 2 {
-                assert_eq!(
-                    response.json::<serde_json::Value>().await.unwrap()["duplicate"],
-                    true
-                )
+                assert_eq!(response.json::<serde_json::Value>().await.unwrap()["duplicate"], true)
             }
         }
         tokio::time::timeout(Timeout::from_secs(15), async {
@@ -1135,12 +813,12 @@ fn windows_ingest_to_rss() {
         assert!(body.contains("登录") && body.contains("快照中出现") && body.contains("结果未知"));
         assert!(!body.contains(SECRET) && !body.contains(&endpoint.event_token));
         assert!(!LEAK.load(Ordering::SeqCst));
-        assert_eq!(state.core.blocking_lock().events_ingested, 2);
-        state.core.blocking_lock().queue.clear();
+        assert_eq!(state.core.lock().events_ingested, 2);
+        state.core.lock().queue.clear();
         assert_eq!(get().send().await.unwrap().text().await.unwrap(), body);
         p.apply(Action::DisableRss).unwrap();
         assert_eq!(get().send().await.unwrap().status(), 401);
         state.briefings.sync_listener().unwrap();
-        assert!(state.briefings.listener.lock().unwrap().is_none());
+        assert!(state.briefings.listener.lock().is_none());
     });
 }

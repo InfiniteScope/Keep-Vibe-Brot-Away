@@ -11,165 +11,68 @@ export type InsightType = "risk" | "decision" | "test-gap" | "explain" | "questi
 export type EvidenceKind = "file" | "line" | "diff" | "test" | "event";
 export type RiskLevel = "info" | "P2" | "P1" | "P0";
 
-export interface Evidence {
-  kind: EvidenceKind;
-  ref: string;
-  excerpt: string;
-}
+export interface Evidence { kind: EvidenceKind; ref: string; excerpt: string }
 
 export interface Insight {
-  id: string;
-  workUnitId: string;
-  type: InsightType;
-  conclusion: string;
-  evidence: Evidence[];
-  importance: string;
-  suggestedAction: string;
-  riskLevel: RiskLevel;
+  id: string; workUnitId: string; type: InsightType; conclusion: string; evidence: Evidence[];
+  importance: string; suggestedAction: string; riskLevel: RiskLevel; confidence: number;
   riskSignals?: ("externalApi" | "errorPath" | "todo")[];
-  confidence: number;
 }
 
+type Source = { path: string; detail: string };
 export interface ChangeReview {
-  fileCount: number;
-  comparedTo: number | null;
-  initial?: boolean;
-  examples?: { path: string; detail: string }[];
-  items: {
-    kind: string;
-    title: string;
-    impact: string;
-    check: string;
-    sources: { path: string; line: number | null; detail: string }[];
-  }[];
+  fileCount: number; comparedTo: number | null; initial?: boolean; examples?: Source[];
+  items: { kind: string; title: string; impact: string; check: string; sources: (Source & { line: number | null })[] }[];
 }
 
 export interface Card {
-  id: string;
-  type: "review" | "tips" | "awareness";
-  severity: "info" | "P1" | "P0";
-  text: string;
-  options: string[];
-  theme: string;
-  refFiles: string[];
-  refEventId: string;
-  createdAt: number;
-  status: "pending" | "answered" | "dismissed" | "stale" | "read";
-  answer: string;
-  optimizedPrompt: string;
-  projectPath: string;
-  insight?: Insight;
-  review?: ChangeReview;
+  id: string; type: "review" | "tips" | "awareness"; severity: Exclude<RiskLevel, "P2">;
+  text: string; options: string[]; theme: string; projectPath: string; refFiles: string[]; refEventId: string;
+  createdAt: number; status: "pending" | "answered" | "dismissed" | "stale" | "read";
+  answer: string; optimizedPrompt: string; insight?: Insight; review?: ChangeReview;
 }
 
-export interface Settings {
-  codexProject: string | null;
-  codexAllSessions: boolean;
-  codexShowNames: boolean;
-  provider: "openai" | "google" | "anthropic";
-  model: string;
-  baseUrl: string | null;
-  dailyBudget: number;
-  paused: boolean;
-  autostart: boolean;
-  p0ReplaceQueue: boolean;
-  dockX: number | null;
-  dockY: number | null;
-  capsuleHidden: boolean;
+interface ActivitySettings {
+  codexProject: string | null; codexAllSessions: boolean; codexShowNames: boolean; paused: boolean;
+}
+export interface Settings extends ActivitySettings {
+  provider: "openai" | "google" | "anthropic"; model: string; baseUrl: string | null;
+  dailyBudget: number; autostart: boolean; p0ReplaceQueue: boolean;
+  dockX: number | null; dockY: number | null; capsuleHidden: boolean;
 }
 
 export interface DecisionEntry {
-  ts: number;
-  level: string;
-  pass: boolean;
-  reason: string;
-  branch: string | null;
-  score: number | null;
-  elapsedMs: number;
-  project: string;
+  ts: number; level: string; pass: boolean; reason: string;
+  branch: string | null; score: number | null; elapsedMs: number; project: string;
 }
-
 export interface Facts {
-  framework: string;
-  techStack: string[];
-  dirSummary: string;
-  keyEntryPoints: string[];
-  decisions: string[];
-  awarenessFacts: string[];
-  generatedAt: number;
+  framework: string; techStack: string[]; dirSummary: string; keyEntryPoints: string[];
+  decisions: string[]; awarenessFacts: string[]; generatedAt: number;
 }
 
-export interface BudgetInfo {
-  used: number;
-  limit: number;
-  rejected: number;
-}
-
-export interface EndpointInfo {
-  port: number;
-  helloToken: string;
-  eventToken: string;
-}
-
-/** 胶囊前端状态机(与 Rust Core.capsule_state 取值一致) */
+export interface BudgetInfo { used: number; limit: number; rejected: number }
+export interface EndpointInfo { port: number; helloToken: string; eventToken: string }
 export type CapsuleState = "idle" | "active" | "popup";
 
 export interface SessionStatus {
-  linked: boolean;
-  projectName?: string;
-  phase: "active" | "quiet" | "ended" | "interrupted";
-  startedAt: number;
-  lastActivityAt: number;
+  linked: boolean; projectName?: string; phase: "active" | "quiet" | "ended" | "interrupted";
+  startedAt: number; lastActivityAt: number;
 }
-
 export interface PracticeSet {
   project: string | null;
-  questions: {
-    prompt: string;
-    choices: [string, string, string];
-    correct: number;
-    explanation: string;
-    source: string;
-  }[];
+  questions: { prompt: string; choices: [string, string, string]; correct: number; explanation: string; source: string; }[];
 }
 
-/** 运行统计(§1.5 成功度量本地埋点):当日计数 + 历史累计 */
-export interface StatsInfo {
-  codexProject: string | null;
-  codexAllSessions: boolean;
-  codexShowNames: boolean;
+interface Counts {
+  cardsCreated: number; answers: number; unsatisfied: number; cardsLlm: number; cardsTemplate: number; cardsEvidence: number;
+}
+export interface StatsInfo extends Counts, ActivitySettings {
   codexCheck: "checking" | "gitError" | "clean" | "delivered" | "filtered" | "noFinding" | "unchanged" | null;
   codex: {
-    phase: "waiting" | "active" | "quiet" | "ended" | "interrupted" | "unavailable";
-    lastActivityAt: number | null;
-    sessions: SessionStatus[];
-    recent: SessionStatus[];
+    phase: SessionStatus["phase"] | "waiting" | "unavailable"; lastActivityAt: number | null;
+    sessions: SessionStatus[]; recent: SessionStatus[];
   };
-  paused: boolean;
-  lastAgent: string | null;
-  lastEventIn: number | null;
-  /** 本次进程累计摄入事件数:区分"链路通了但 Agent 闲置"与"一条都没进来" */
-  eventsIngested: number;
-  activeProject: string;
-  capsuleState: CapsuleState;
-  cardsCreated: number;
-  answers: number;
-  unsatisfied: number;
-  /** 当日真由 LLM 出的稿数。cardsCreated 与它不等,就说明有卡片其实来自模板兜底 */
-  cardsLlm: number;
-  /** 当日退用模板兜底的稿数:持续走高 = 契约或传输坏了,而界面上一切"正常" */
-  cardsTemplate: number;
-  /** 由本地 WorkUnit + 证据链确定性生成，不依赖 LLM。 */
-  cardsEvidence: number;
-  todayAnswerRate: number;
-  total: {
-    cardsCreated: number;
-    answers: number;
-    unsatisfied: number;
-    answerRate: number;
-    cardsLlm: number;
-    cardsTemplate: number;
-    cardsEvidence: number;
-  };
-  batched: number;
+  lastAgent: string | null; lastEventIn: number | null; eventsIngested: number;
+  activeProject: string; capsuleState: CapsuleState; batched: number;
+  todayAnswerRate: number; total: Counts & { answerRate: number };
 }

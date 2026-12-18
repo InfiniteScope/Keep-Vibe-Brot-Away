@@ -1,11 +1,7 @@
 use super::*;
 
 fn pair(path: &str, old: &str, new: &str) -> files::Pair {
-    files::Pair {
-        path: path.to_owned(),
-        old: old.to_owned(),
-        new: new.to_owned(),
-    }
+    files::Pair { path: path.to_owned(), old: old.to_owned(), new: new.to_owned() }
 }
 
 #[tokio::test]
@@ -18,34 +14,18 @@ async fn replay_change_cards() {
         assert!(output.status.success(), "repository history unavailable");
         String::from_utf8(output.stdout).unwrap()
     }
-    let commits = git_output(&[
-        "rev-list",
-        "--parents",
-        "--no-merges",
-        "--reverse",
-        "05b0db6553fbd2aef68fc0e4505fef455347e4ca",
-    ])
-    .await;
+    let commits = git_output(&["rev-list", "--parents", "--no-merges", "--reverse", "05b0db6553fbd2aef68fc0e4505fef455347e4ca"]).await;
     let mut nonempty = 0;
     let mut cards = 0;
     let mut kinds = BTreeMap::<Kind, usize>::new();
     let mut titles = std::collections::BTreeSet::new();
     let mut repeated = 0;
     let mut stream_regression = false;
+    let mut sets = vec![];
     for line in commits.lines() {
         let mut words = line.split_whitespace();
         let sha = words.next().unwrap();
-        let stat = git_output(&[
-            "show",
-            "--format=",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--numstat",
-            sha,
-            "--",
-        ])
-        .await;
+        let stat = git_output(&["show", "--format=", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", sha, "--"]).await;
         let mut paths = BTreeMap::new();
         git::merge_numstat(&mut paths, stat.as_bytes());
         if paths.is_empty() {
@@ -59,29 +39,18 @@ async fn replay_change_cards() {
             head_ref: Some(sha.to_owned()),
             ..Default::default()
         };
-        let pairs = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            files::history("..", &changes),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let pairs = tokio::time::timeout(std::time::Duration::from_secs(10), files::history("..", &changes)).await.unwrap().unwrap();
         let mut items = observations::summarize(&pairs);
         items.retain(|i| i.kind.automatic());
-        let page = compare(&changes, None, items).page;
+        let review = compare(&changes, None, items);
+        let page = review.page.clone();
+        sets.push(ChangeSet { review: Some(review), ..changes });
         if sha == "6cc84e4be6a3ccb1e48c913860937b4190e2a38c" {
             let stream = page.items.iter().find(|i| i.kind == Kind::Stream).unwrap();
-            let file = pairs
-                .iter()
-                .find(|f| f.path == "src-tauri/src/llm/providers.rs")
-                .unwrap();
+            let file = pairs.iter().find(|f| f.path == "src-tauri/src/llm/providers.rs").unwrap();
             assert!(stream.title.contains("漏行") && stream.title.contains("乱码"));
             for needle in ["multi_line_chunk", "multibyte_char_split"] {
-                let evidence = stream
-                    .sources
-                    .iter()
-                    .find(|s| s.detail.contains(needle))
-                    .unwrap();
+                let evidence = stream.sources.iter().find(|s| s.detail.contains(needle)).unwrap();
                 assert_eq!(evidence.path, file.path);
                 let declaration = file.new.lines().nth(evidence.line.unwrap() - 1).unwrap();
                 assert!(declaration.contains(needle));
@@ -94,38 +63,26 @@ async fn replay_change_cards() {
         cards += 1;
         for item in &page.items {
             assert!(!item.title.is_empty() && !item.impact.is_empty() && !item.check.is_empty());
-            assert!(
-                !item.sources.is_empty()
-                    && item
-                        .sources
-                        .iter()
-                        .all(|s| pairs.iter().any(|p| p.path == s.path))
-            );
+            assert!(!item.sources.is_empty() && item.sources.iter().all(|s| pairs.iter().any(|p| p.path == s.path)));
             assert!(!item.title.contains("项目级选择"));
             *kinds.entry(item.kind).or_default() += 1;
             repeated += usize::from(!titles.insert(item.title.clone()));
         }
-        eprintln!(
-            "{} | {} | {}",
-            &sha[..7],
-            page.items.len(),
-            page.items[0].title
-        );
+        eprintln!("{} | {} | {}", &sha[..7], page.items.len(), page.items[0].title);
     }
     assert_eq!(nonempty, 30);
     assert!(stream_regression);
+    crate::briefing::verify_history(sets);
     assert!(cards > 0 && cards < nonempty);
-    eprintln!(
-        "nonempty={nonempty} cards={cards} quiet={} duplicate_titles={repeated} kinds={kinds:?}",
-        nonempty - cards
-    );
+    eprintln!("nonempty={nonempty} cards={cards} quiet={} duplicate_titles={repeated} kinds={kinds:?}", nonempty - cards);
 }
 
 #[test]
 fn numeric_timing_changes_need_a_use_and_simple_expression() {
-    let file = pair("queue.rs",
+    let file = pair(
+        "queue.rs",
         "const DEDUP_SECS: u64 = 15;",
-        "const DEDUP_SECS: u64 = 2 * 60;\nif now - t < DEDUP_SECS {}\nconst COOL_DOWN_SECS: i64 = 10;"
+        "const DEDUP_SECS: u64 = 2 * 60;\nif now - t < DEDUP_SECS {}\nconst COOL_DOWN_SECS: i64 = 10;",
     );
     let items = observations::summarize(&[file]);
     assert_eq!(items.len(), 1);
@@ -151,20 +108,60 @@ fn numeric_timing_changes_need_a_use_and_simple_expression() {
     ] {
         // A real test declaration can still be listed in a manual preview.
         let items = observations::summarize(&[pair("queue.rs", "", text)]);
-        assert!(
-            items.iter().all(|i| i.kind == Kind::Test),
-            "{text}: {items:?}"
-        );
+        assert!(items.iter().all(|i| i.kind == Kind::Test), "{text}: {items:?}");
+    }
+}
+
+#[test]
+fn only_removing_an_explicit_publish_block_from_the_same_package_is_a_decision() {
+    let old = r#"{"name":"confidential","private":true}"#;
+    for new in [r#"{"name":"confidential","private":false}"#, r#"{"name":"confidential"}"#] {
+        let items = observations::summarize(&[pair("apps/lib/package.json", old, new)]);
+        assert_eq!(items[0].kind, Kind::Publish);
+        assert!(!serde_json::to_string(&items).unwrap().contains("confidential"));
+    }
+    for new in [
+        "",
+        "{}",
+        old,
+        "{",
+        r#"{"name":"replaced"}"#,
+        r#"{"name":"confidential","private":null}"#,
+        r#"{"name":"confidential","private":"false"}"#,
+    ] {
+        assert!(observations::summarize(&[pair("package.json", old, new)]).is_empty());
+    }
+    let current = "[package]\nname = 'example'\nversion = '0.2.1'\n";
+    let disabled = format!("{current}publish = false\n");
+    for flag in ["", "publish = true"] {
+        let v = observations::summarize(&[pair("Cargo.toml", &disabled, &format!("{current}{flag}"))]);
+        assert_eq!(v[0].kind, Kind::Publish);
+    }
+    for flag in ["publish.workspace = true", "publish = false", "publish = ['internal']"] {
+        assert!(observations::summarize(&[pair("Cargo.toml", &disabled, &format!("{current}{flag}"))]).is_empty());
+    }
+    assert!(observations::summarize(&[pair("Cargo.toml", &disabled, "[package]\nname='example'")]).is_empty());
+}
+
+#[test]
+fn the_six_item_card_retains_an_action_when_other_topics_compete() {
+    let mut items =
+        observations::summarize(&[pair("package.json", r#"{"name":"app","private":true,"scripts":{"test":"old"}}"#, r#"{"name":"app"}"#)]);
+    let mut extra = items[0].clone();
+    for kind in [Kind::Display, Kind::Action, Kind::ReadingFilter, Kind::Visibility, Kind::Rename, Kind::Timing, Kind::Dependency] {
+        extra.kind = kind;
+        items.push(extra.clone());
+    }
+    let review = compare(&ChangeSet::default(), None, items);
+    assert_eq!(review.page.items.len(), 6);
+    for urgent in [Kind::Publish, Kind::Script] {
+        assert!(review.page.items.iter().any(|i| i.kind == urgent));
     }
 }
 
 #[test]
 fn distinguish_app_version_from_dependency_versions_and_publication() {
-    let items = observations::summarize(&[pair(
-        "package.json",
-        r#"{"name":"app","version":"0.1.0"}"#,
-        r#"{"name":"app","version":"0.2.0"}"#,
-    )]);
+    let items = observations::summarize(&[pair("package.json", r#"{"name":"app","version":"0.1.0"}"#, r#"{"name":"app","version":"0.2.0"}"#)]);
     assert_eq!(items[0].kind, Kind::Version);
     assert!(items[0].title.contains("从 0.1.0 改为 0.2.0"));
     assert!(items[0].check.contains("0.2.0"));
@@ -181,29 +178,18 @@ fn manifest_reports_dependencies_and_script_entries_without_commands_or_secrets(
     let items = observations::summarize(&[file]);
     let json = serde_json::to_string(&items).unwrap();
     assert_eq!(items.len(), 4);
-    assert_eq!(
-        items.iter().filter(|i| i.kind == Kind::Dependency).count(),
-        3
-    );
+    assert_eq!(items.iter().filter(|i| i.kind == Kind::Dependency).count(), 3);
     let script = items.iter().find(|i| i.kind == Kind::Script).unwrap();
     assert!(script.title.contains("dev"));
     assert!(json.contains("pinia") && json.contains("legacy") && json.contains("^2.7 → ^3.5"));
     assert!(!json.contains("keep") && !json.contains("do-not-expose") && !json.contains("sk-test"));
-    let file = pair(
-        "Cargo.toml",
-        "[dependencies]\nabc = \"1\"\n",
-        "[dependencies]\nabc = { version = \"2\", features = [\"time\"] }\n",
-    );
+    let file = pair("Cargo.toml", "[dependencies]\nabc = \"1\"\n", "[dependencies]\nabc = { version = \"2\", features = [\"time\"] }\n");
     assert!(observations::summarize(&[file])[0].title.contains("1 → 2"));
 }
 
 #[test]
 fn script_comparisons_do_not_collapse_argument_content_or_publish_commands() {
-    let file = pair(
-        "apps/web/package.json",
-        r#"{"scripts":{"test":"node run 'a  b'"}}"#,
-        r#"{"scripts":{"test":"node run 'a b'"}}"#,
-    );
+    let file = pair("apps/web/package.json", r#"{"scripts":{"test":"node run 'a  b'"}}"#, r#"{"scripts":{"test":"node run 'a b'"}}"#);
     let items = observations::summarize(&[file]);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].kind, Kind::Script);
@@ -233,11 +219,7 @@ fn an_escaped_script_key_must_not_point_to_an_unrelated_dependency() {
 #[test]
 fn a_new_switch_is_evidence_but_a_filename_or_lockfile_alone_is_not() {
     let files = [
-        pair(
-            "src/Settings.vue",
-            "",
-            r#"<label><input type="checkbox" /><span>显示行号</span></label>"#,
-        ),
+        pair("src/Settings.vue", "", r#"<label><input type="checkbox" /><span>显示行号</span></label>"#),
         pair("src/Cargo.lock", "old", "new"),
         pair("package.json", "{}", "invalid JSON"),
     ];
@@ -251,16 +233,8 @@ fn a_new_switch_is_evidence_but_a_filename_or_lockfile_alone_is_not() {
 #[test]
 fn an_unexplained_toggle_does_not_become_a_circular_instruction() {
     let files = [
-        pair(
-            "Prefs.vue",
-            "",
-            r#"<label><input type="checkbox"><span>高级模式</span></label>"#,
-        ),
-        pair(
-            "Docs.vue",
-            "",
-            r#"<label><input type="checkbox"><span>单独显示学习内容</span></label>"#,
-        ),
+        pair("Prefs.vue", "", r#"<label><input type="checkbox"><span>高级模式</span></label>"#),
+        pair("Docs.vue", "", r#"<label><input type="checkbox"><span>单独显示学习内容</span></label>"#),
     ];
     assert!(observations::summarize(&files).is_empty());
 }
@@ -287,22 +261,12 @@ fn renamed_buttons_need_a_unique_identity_and_ignore_reordering() {
 #[test]
 fn test_declarations_have_a_reproducible_check_but_never_claim_a_result() {
     let files = [
-        pair(
-            "src/lib.rs",
-            "",
-            "#[test]\nfn missing_file_is_handled() {}\n#[test]\n#[ignore]\nfn dont_run() {}",
-        ),
-        pair(
-            "tests/app.test.js",
-            "",
-            "test('保存后仍能打开草稿', () => {})\ntest('sk-test', () => {})",
-        ),
+        pair("src/lib.rs", "", "#[test]\nfn missing_file_is_handled() {}\n#[test]\n#[ignore]\nfn dont_run() {}"),
+        pair("tests/app.test.js", "", "test('保存后仍能打开草稿', () => {})\ntest('sk-test', () => {})"),
     ];
     let items = observations::summarize(&files);
     assert_eq!(items.len(), 2);
-    assert!(items[0]
-        .check
-        .contains("cargo test missing_file_is_handled"));
+    assert!(items[0].check.contains("cargo test missing_file_is_handled"));
     assert!(items[1].check.contains("保存后仍能打开草稿"));
     let json = serde_json::to_string(&items).unwrap();
     assert!(!json.contains("dont_run") && !json.contains("已通过") && !json.contains("sk-test"));
@@ -322,10 +286,7 @@ fn a_rust_scenario_needs_a_live_assertion_in_the_same_test() {
     ] {
         let text = format!("#[test]\nfn sessions_are_separate() {{ {body} }}");
         let found = observations::summarize(&[pair("app.rs", "", &text)]);
-        assert!(
-            found.iter().all(|i| !i.kind.automatic()),
-            "{body}: {found:?}"
-        );
+        assert!(found.iter().all(|i| !i.kind.automatic()), "{body}: {found:?}");
     }
 }
 
@@ -355,14 +316,7 @@ mod checks {
     let encoded = serde_json::to_string(item).unwrap();
     assert!(encoded.contains("multiple_lines_in_one_chunk"));
     assert!(encoded.contains("utf8_split_across_chunks"));
-    for forbidden in [
-        "sk-test",
-        "data:",
-        "已修复",
-        "已通过",
-        "assert_eq!",
-        "decode_stream",
-    ] {
+    for forbidden in ["sk-test", "data:", "已修复", "已通过", "assert_eq!", "decode_stream"] {
         assert!(!encoded.contains(forbidden));
     }
     assert!(observations::summarize(&[pair("reader.rs", code, &format!("\n{code}"))]).is_empty());
@@ -390,12 +344,8 @@ fn multiple_lines_in_one_chunk() {
         code.replace("assert_eq!", "// assert_eq!"),
         code.replace("assert_eq!", "let mut records = vec![1,2]; assert_eq!"),
         code.replace(r"data: a\ndata: b\n", "single"),
-        code.replace(
-            r#""data: a\ndata: b\n")"#,
-            r#""single").expect("bad\ninput")"#,
-        ),
-        code.replace("decode_lines", "fake_lines_without_input")
-            .replace(r#""data: a\ndata: b\n""#, ""),
+        code.replace(r#""data: a\ndata: b\n")"#, r#""single").expect("bad\ninput")"#),
+        code.replace("decode_lines", "fake_lines_without_input").replace(r#""data: a\ndata: b\n""#, ""),
     ] {
         let items = observations::summarize(&[pair("reader.rs", "", &text)]);
         assert!(items.iter().all(|i| !i.kind.automatic()), "{text}");
@@ -419,9 +369,12 @@ fn split_utf8_chunks() {
     assert_eq!(valid[0].sources[0].line, Some(2));
     assert!(valid[0].title.contains("字符") && !valid[0].title.contains("多行"));
     let dynamic = code
-        .replace("let bytes = \"例子\".as_bytes();",
-                 "let raw = \"前缀例子\"; let bytes = raw.as_bytes(); let at = raw.find('例').unwrap(); let cut = at + 1;")
-        .replace("..1", "..cut").replace("1..", "cut..");
+        .replace(
+            "let bytes = \"例子\".as_bytes();",
+            "let raw = \"前缀例子\"; let bytes = raw.as_bytes(); let at = raw.find('例').unwrap(); let cut = at + 1;",
+        )
+        .replace("..1", "..cut")
+        .replace("1..", "cut..");
     assert_eq!(observed(&dynamic)[0].kind, Kind::Stream);
     for fake in [
         code.replace("bytes[1..]", "other[1..]"),
@@ -429,18 +382,14 @@ fn split_utf8_chunks() {
         code.replace("[left, right]", "[left, left]"),
         code.replace("assert_eq!(text", "assert_eq!(other"),
         code.replace("parse_stream", "debug"),
-        code.replace("例子", "abc")
-            .replace("text, \"abc\"", "text, \"中文\""),
+        code.replace("例子", "abc").replace("text, \"abc\"", "text, \"中文\""),
         code.replace("..1", "..3").replace("1..", "3.."),
         code.replace("..1", "..8").replace("1..", "8.."),
         dynamic.replace("at + 1", "at + 3"),
         dynamic.replace("find('例')", "find('无')"),
         dynamic.replace("let right =", "let cut = 8; let right ="),
     ] {
-        assert!(
-            observed(&fake).iter().all(|i| !i.kind.automatic()),
-            "{fake}"
-        );
+        assert!(observed(&fake).iter().all(|i| !i.kind.automatic()), "{fake}");
     }
     let duplicate = format!("// fn split_utf8_chunks() {{}}\n{code}");
     assert_eq!(observed(&duplicate)[0].sources[0].line, None);
@@ -498,17 +447,9 @@ async fn git_snapshot_groups_script_and_stream_checks_once_without_executing_eit
             fs::write(root.join("package.json"), r#"{"scripts":{"test":"old"}}"#).unwrap();
         }
         let result = git::git_command(repo, args).output().await.unwrap();
-        assert!(
-            result.status.success(),
-            "{:?}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        assert!(result.status.success(), "{:?}", String::from_utf8_lossy(&result.stderr));
     }
-    fs::write(
-        root.join("package.json"),
-        r#"{"scripts":{"test":"echo sk-private > not-run","local-name":"only-local"}}"#,
-    )
-    .unwrap();
+    fs::write(root.join("package.json"), r#"{"scripts":{"test":"echo sk-private > not-run","local-name":"only-local"}}"#).unwrap();
     fs::write(
         root.join("reader.rs"),
         r#"#[test]
@@ -522,38 +463,23 @@ fn one_chunk_many_lines() {
     assert_eq!(changes.scope, ChangeScope::WorktreeAtTurnEnd);
     assert!(changes.base_ref.is_some());
     let review = inspect(repo, &changes, None, false).await.unwrap();
-    assert_eq!(
-        review
-            .page
-            .items
-            .iter()
-            .map(|item| item.kind)
-            .collect::<Vec<_>>(),
-        [Kind::Stream, Kind::Script]
-    );
+    assert_eq!(review.page.items.iter().map(|item| item.kind).collect::<Vec<_>>(), [Kind::Stream, Kind::Script]);
     let json = serde_json::to_string(&review).unwrap();
-    for forbidden in [
-        "sk-private",
-        "local-name",
-        "only-local",
-        "echo ",
-        "data: hello",
-    ] {
+    for forbidden in ["sk-private", "local-name", "only-local", "echo ", "data: hello"] {
         assert!(!json.contains(forbidden));
     }
     let prior = WorkUnit {
         id: "wu_first".into(),
         project_id: "project".into(),
         session_id: "session".into(),
+        agent: String::new(),
         goal: String::new(),
         mode: Default::default(),
         start_at: 10,
+        active_since: None,
         end_at: 20,
         events: vec![],
-        change_set: ChangeSet {
-            review: Some(serde_json::from_str(&json).unwrap()),
-            ..changes.clone()
-        },
+        change_set: ChangeSet { review: Some(serde_json::from_str(&json).unwrap()), ..changes.clone() },
         tests: vec![],
     };
     let repeated = inspect(repo, &changes, Some(&prior), false).await.unwrap();
@@ -567,22 +493,14 @@ fn one_chunk_many_lines() {
 
 #[test]
 fn comparison_is_stable_across_line_moves_and_the_display_limit_but_resets_at_a_new_base() {
-    let changes = ChangeSet {
-        base_ref: Some("a".repeat(40)),
-        scope: ChangeScope::WorktreeAtTurnEnd,
-        ..Default::default()
-    };
+    let changes = ChangeSet { base_ref: Some("a".repeat(40)), scope: ChangeScope::WorktreeAtTurnEnd, ..Default::default() };
     let mut items = (0..8)
         .map(|i| Item {
             kind: Kind::Toggle,
             title: format!("选项 {i}"),
             impact: "影响".into(),
             check: "验证".into(),
-            sources: vec![Source {
-                path: "src/Settings.vue".into(),
-                line: Some(1),
-                detail: "开关".into(),
-            }],
+            sources: vec![Source { path: "src/Settings.vue".into(), line: Some(1), detail: "开关".into() }],
         })
         .collect::<Vec<_>>();
     let initial = compare(&changes, None, items.clone());
@@ -592,15 +510,14 @@ fn comparison_is_stable_across_line_moves_and_the_display_limit_but_resets_at_a_
         id: "first".into(),
         project_id: "repo".into(),
         session_id: "session".into(),
+        agent: String::new(),
         goal: String::new(),
         mode: Default::default(),
         start_at: 10,
+        active_since: None,
         end_at: 20,
         events: vec![],
-        change_set: ChangeSet {
-            review: Some(initial),
-            ..changes.clone()
-        },
+        change_set: ChangeSet { review: Some(initial), ..changes.clone() },
         tests: vec![],
     };
     items[0].sources[0].line = Some(200);
@@ -611,15 +528,81 @@ fn comparison_is_stable_across_line_moves_and_the_display_limit_but_resets_at_a_
     assert_eq!(repeated.seen.len(), 8);
     items[0].title = "新选项".into();
     items.push(items[0].clone());
-    assert_eq!(
-        compare(&changes, Some(&previous), items.clone()).page.items,
-        [items[0].clone()]
-    );
-    let new_base = ChangeSet {
-        base_ref: Some("b".repeat(40)),
-        ..changes
-    };
+    assert_eq!(compare(&changes, Some(&previous), items.clone()).page.items, [items[0].clone()]);
+    let new_base = ChangeSet { base_ref: Some("b".repeat(40)), ..changes };
     let fresh = compare(&new_base, Some(&previous), items);
     assert!(fresh.page.compared_to.is_none());
     assert_eq!(fresh.page.items.len(), 6);
+}
+
+#[test]
+fn comments_script_literals_and_disabled_reveal_are_not_achievements() {
+    for template in [
+        r#"<!-- <label><input type="checkbox"/>显示隐藏按钮</label> -->"#,
+        r#"<script>let example = '<label><input type="checkbox">显示按钮</label>'</script>"#,
+        r#"<button disabled>看看答案</button>正确答案 {{ explanation }} {{ source }}"#,
+        r#"<button>看看答案</button><!-- 正确答案 --> {{ explanation }} {{ source }}"#,
+    ] {
+        assert!(observations::summarize(&[pair("Quiz.vue", "", template)]).is_empty(), "{template}");
+    }
+    let content = r#"<template><label><input type = "checkbox"><span>显示菜单</span></label>
+      <button v-if="n > 0" @click="go">看看答案</button>
+      <div>正确答案 {{ explanation }} {{ source }}</div></template>"#;
+    let items = observations::summarize(&[pair("Quiz.vue", "", content)]);
+    assert_eq!(items.iter().map(|i| i.kind).collect::<Vec<_>>(), [Kind::Toggle, Kind::Action]);
+}
+
+#[test]
+fn template_rename_requires_stable_identity_across_markup() {
+    let before = r#"<template><button @click = "save">保存</button></template>"#;
+    let after = r#"<template><button @click="save"><span>保存草稿</span></button></template>"#;
+    let items = observations::summarize(&[pair("notes.vue", before, after)]);
+    assert_eq!(items[0].title, "「保存」按钮改叫「保存草稿」");
+}
+
+#[test]
+fn workflow_reports_operations_from_steps_not_script_text_or_labels() {
+    let flow = |row: &str| format!("on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - {row}\n");
+    let path = ".github/workflows/check.yml";
+    let selected = |old: &str, new: &str| {
+        let card = actions::change(&pair(path, old, new))?;
+        verified_step(&card.title).map(|g| g.0)
+    };
+    for (row, title) in [
+        ("run: npm test", "自动测试"),
+        ("run: cargo build --release", "构建步骤"),
+        ("uses: actions/upload-artifact@v4\n        with:\n          path: files", "产物上传"),
+        ("run: tsc --noEmit", "类型检查"),
+        ("name: private\n        run: node --check out.js", "脚本语法检查"),
+    ] {
+        let yaml = flow(row);
+        assert!(selected("", &yaml).unwrap().contains(title));
+        assert!(selected(&yaml, &yaml).is_none());
+    }
+    let f = flow("name: 检查构建\n        run: echo not-a-build");
+    assert!(actions::change(&pair(path, "", &f)).is_some());
+    assert!(selected("", &f).is_none());
+    let build = flow("name: 构建\n        run: npm run build");
+    let renamed = build.replace("构建", "新名称");
+    assert!(selected(&build, &renamed).is_none());
+    assert!(selected("on: [", &build).is_none());
+    assert!(selected("", &format!("jobs: []\n{build}")).is_none());
+    for row in [
+        "run: |\n          echo '- name: 新增构建'\n          echo 'run: npm run build'",
+        "name: 运行检查\n        if: false\n        run: npm test",
+        "name: 运行检查\n        if: ${{ false }}\n        run: npm test",
+        "run: npm test && echo ready",
+        "run: echo npm test",
+        "run: npm test --help",
+        "uses: another/upload-artifact@v4",
+        "uses: actions/upload-artifact@v4\n        run: cargo test",
+        "name: 测试步骤",
+        "run: | \n          # npm test",
+    ] {
+        assert!(selected("", &flow(row)).is_none(), "{row}");
+    }
+    let aliases = flow("run: *alias");
+    assert!(selected("", &format!("command: &alias cargo test\n{aliases}")).is_none());
+    assert!(selected("", &format!("deep: {}1{}\n{build}", "[".repeat(64), "]".repeat(64))).is_none());
+    assert!(selected("", &format!("{build}---\n{build}")).is_none());
 }

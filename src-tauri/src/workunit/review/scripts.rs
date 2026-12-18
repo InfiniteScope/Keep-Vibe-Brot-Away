@@ -1,178 +1,86 @@
-use serde_json::{Map, Value};
+//! Compare only well-formed, familiar package scripts. Never persist their commands.
+use super::*;
 
-use super::{files::Pair, Item, Kind, Source};
+// A script key, the affected step and the evidence to check. No command text.
+pub(crate) type Script = crate::Guide;
+const ENTRIES: [Script; 6] = [
+    ("build", "打包和部署", "确认打包产物的生成方式。若部署仍依赖旧入口，恢复它或更新发布流程。"),
+    ("test", "自动测试", "合并前查看最近一次自动检查，确认目标用例确实执行了。"),
+    ("dev", "本地开发服务", "按项目说明启动开发服务，核对访问地址。"),
+    ("start", "应用启动", "确认启动配置和部署文档指向同一个可用入口。"),
+    ("lint", "代码规范检查", "核对提交钩子和自动检查是否仍会检查改动文件。"),
+    ("typecheck", "类型检查", "核对自动检查是否仍会运行类型检查，并在出错时报告失败。"),
+];
+const CHANGES: [crate::Guide; 3] = [
+    ("新增", "新增的入口可能被开发工具、钩子或自动化流程调用。", "对照清单，核对运行目标、参数与前置条件，注意外部调用和写入。"),
+    ("修改", "同名指令可能改变检查范围、构建产物或运行方式。", "对照新旧清单，确认本地与自动化流程的执行步骤一致。"),
+    ("移除", "仍调用旧入口的流程可能中断。", "搜索文档、脚本和自动化流程中的旧入口，确认是否已完成迁移。"),
+];
 
-const SCRIPT_WHITELIST: [&str; 6] = ["build", "test", "dev", "start", "lint", "typecheck"];
+// An absent entry is empty. A malformed one is inconclusive.
+queries! { scripts(package: &Value) -> Option<&Value> =
+package.as_object()?.get("scripts").map_or(Some(&Value::Null), |s| s.is_object().then_some(s)); }
 
-pub(super) fn summarize(file: &Pair, out: &mut Vec<Item>) {
-    if !is_package_json(&file.path) || file.old.trim().is_empty() || file.new.trim().is_empty() {
-        return;
+pub(super) fn summarize<'a>(file: &Pair, before: &'a Value, after: &'a Value, out: &mut Vec<Item>) {
+    let (Some(old), Some(new)) = (scripts(before), scripts(after)) else { return };
+    let mut groups: [Vec<&str>; 3] = Default::default();
+    for (key, ..) in ENTRIES {
+        let read = |v: &'a Value| v.get(key).map_or(Some(""), |cmd| cmd.as_str().map(str::trim));
+        let Some((a, b)) = read(old).zip(read(new)).filter(|(a, b)| a != b) else { continue };
+        let group = if a.is_empty() {
+            0
+        } else if b.is_empty() {
+            2
+        } else {
+            1
+        };
+        groups[group].push(key);
     }
+    for (keys, (verb, impact, check)) in groups.into_iter().zip(CHANGES).filter(|(keys, _)| !keys.is_empty()) {
+        let location = |k| if verb == "移除" { None } else { find_script_line(&file.new, k) };
+        let sources = keys.iter().map(|k| file.at(location(k), format!("{verb} {k} 脚本"))).collect();
+        out.push(finding!(Kind::Script, format!("{verb} {} 脚本", keys.join("、")), impact, check => sources));
+    }
+}
 
-    let Some(old_scripts) = parse_scripts_object(&file.old) else {
-        return;
-    };
-    let Some(new_scripts) = parse_scripts_object(&file.new) else {
-        return;
-    };
+// Reconstruct from closed vocabulary, even after reloading a saved snapshot.
+impl Item {
+    queries! { pub(super) removals(&self) -> impl Iterator<Item = &str> =
+    self.entries().filter_map(|(path, _, verb)| (verb == "移除").then_some(path)); }
 
-    let mut added = Vec::new();
-    let mut modified = Vec::new();
-    let mut removed = Vec::new();
-
-    for key in SCRIPT_WHITELIST {
-        match (
-            read_script_entry(old_scripts.as_ref(), key),
-            read_script_entry(new_scripts.as_ref(), key),
-        ) {
-            (ScriptEntry::Invalid, _) | (_, ScriptEntry::Invalid) => {}
-            (ScriptEntry::Absent, ScriptEntry::Command(_)) => added.push(key),
-            (ScriptEntry::Command(_), ScriptEntry::Absent) => removed.push(key),
-            (ScriptEntry::Command(prev), ScriptEntry::Command(curr)) if prev != curr => {
-                modified.push(key);
+    // Both the desktop priority and phone copy use only these fixed operations.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, Script, &'static str)> {
+        self.sources.iter().filter_map(|s| {
+            let path = s.path.as_str();
+            if self.kind == Kind::Publish {
+                let (key, _, rule) = super::observations::publish_rule(path).filter(|(_, _, r)| *r == s.detail)?;
+                return Some((path, (key, rule, "核对发布流程仍遵守包的发布限制。"), "移除"));
             }
-            _ => {}
-        }
-    }
-
-    push_group(out, &file.path, &added, ChangeKind::Added, Some(&file.new));
-    push_group(
-        out,
-        &file.path,
-        &modified,
-        ChangeKind::Modified,
-        Some(&file.new),
-    );
-    push_group(out, &file.path, &removed, ChangeKind::Removed, None);
-}
-
-#[derive(Clone, Copy)]
-enum ChangeKind {
-    Added,
-    Modified,
-    Removed,
-}
-
-impl ChangeKind {
-    fn verb(self) -> &'static str {
-        match self {
-            Self::Added => "新增",
-            Self::Modified => "修改",
-            Self::Removed => "移除",
-        }
-    }
-
-    fn impact(self) -> &'static str {
-        match self {
-            Self::Added => "新增常用脚本入口会扩展本地构建、测试或运行入口，可能被开发工具、Hook 或 CI 流程调用。",
-            Self::Modified => "改动后同名脚本入口可能改变检查范围、构建产物或运行方式，导致本地与 CI 行为不一致。",
-            Self::Removed => "移除常用脚本入口后，依赖该名称的本地命令、Git Hook 或 CI 步骤可能直接失败。",
-        }
-    }
-
-    fn check(self) -> &'static str {
-        match self {
-            Self::Added => "请打开 package.json 核对新增条目的运行目标、参数与前置条件，确认无非预期外部调用或破坏性操作。",
-            Self::Modified => "请对比 package.json 变更前后对应条目的运行目标与参数差异，确认受影响的检查范围及是否需同步调整文档或 CI。",
-            Self::Removed => "请搜索文档、脚本及 CI 配置中对旧入口名称的引用，确认已迁移至替代入口或确实不再需要。",
-        }
-    }
-}
-
-fn push_group(
-    out: &mut Vec<Item>,
-    path: &str,
-    keys: &[&'static str],
-    change: ChangeKind,
-    new_raw: Option<&str>,
-) {
-    if keys.is_empty() {
-        return;
-    }
-
-    let verb = change.verb();
-    let sources = keys
-        .iter()
-        .map(|key| Source {
-            path: path.to_string(),
-            line: new_raw.and_then(|raw| find_script_line(raw, key)),
-            detail: format!("{verb} {key} 脚本"),
+            return_if!(self.kind != Kind::Script || path.rsplit(['/', '\\']).next() != Some("package.json"), None);
+            let (action, name) = s.detail.strip_suffix(" 脚本")?.split_once(' ')?;
+            let (verb, ..) = CHANGES.into_iter().find(|c| c.0 == action)?;
+            Some((path, ENTRIES.into_iter().find(|(k, ..)| *k == name)?, verb))
         })
-        .collect();
-
-    out.push(Item {
-        kind: Kind::Script,
-        title: format!("{verb} {} 脚本", keys.join("、")),
-        impact: change.impact().to_string(),
-        check: change.check().to_string(),
-        sources,
-    });
-}
-
-fn is_package_json(path: &str) -> bool {
-    path.rsplit(['/', '\\']).next() == Some("package.json")
-}
-
-fn parse_scripts_object(raw: &str) -> Option<Option<Map<String, Value>>> {
-    let Value::Object(mut obj) = serde_json::from_str::<Value>(raw).ok()? else {
-        return None;
-    };
-
-    match obj.remove("scripts") {
-        None => Some(None),
-        Some(Value::Object(scripts)) => Some(Some(scripts)),
-        Some(_) => None,
-    }
-}
-
-enum ScriptEntry<'a> {
-    Absent,
-    Invalid,
-    Command(&'a str),
-}
-
-fn read_script_entry<'a>(scripts: Option<&'a Map<String, Value>>, key: &str) -> ScriptEntry<'a> {
-    let Some(map) = scripts else {
-        return ScriptEntry::Absent;
-    };
-    let Some(value) = map.get(key) else {
-        return ScriptEntry::Absent;
-    };
-    let Value::String(cmd) = value else {
-        return ScriptEntry::Invalid;
-    };
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        ScriptEntry::Absent
-    } else {
-        ScriptEntry::Command(trimmed)
     }
 }
 
 fn find_script_line(raw: &str, key: &str) -> Option<usize> {
-    if raw.contains("\\u") || raw.matches("\"scripts\"").count() != 1 {
-        return None;
-    }
     let quoted = format!("\"{key}\"");
-    if raw.matches(&quoted).count() != 1 {
-        return None;
-    }
-    raw.lines().enumerate().find_map(|(idx, line)| {
-        let rest = line.trim_start().strip_prefix(&quoted)?;
-        rest.trim_start().starts_with(':').then_some(idx + 1)
-    })
+    return_if!(raw.contains("\\u") || raw.matches("\"scripts\"").count() != 1 || raw.matches(&quoted).count() != 1, None);
+    raw.lines().enumerate().find_map(|(idx, line)| line.trim_start().strip_prefix(&quoted)?.trim_start().starts_with(':').then_some(idx + 1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn summarize(file: &Pair, out: &mut Vec<Item>) {
+        let all = super::super::observations::summarize(std::slice::from_ref(file));
+        out.extend(all.into_iter().filter(|i| i.kind == Kind::Script));
+    }
+
     fn pair(path: &str, old: &str, new: &str) -> Pair {
-        Pair {
-            path: path.to_string(),
-            old: old.to_string(),
-            new: new.to_string(),
-        }
+        Pair { path: path.to_string(), old: old.to_string(), new: new.to_string() }
     }
 
     #[test]
@@ -202,16 +110,8 @@ mod tests {
         assert_eq!(
             out[0].sources,
             vec![
-                Source {
-                    path: "apps/web/package.json".to_string(),
-                    line: Some(5),
-                    detail: "新增 test 脚本".to_string(),
-                },
-                Source {
-                    path: "apps/web/package.json".to_string(),
-                    line: Some(6),
-                    detail: "新增 lint 脚本".to_string(),
-                },
+                Source { path: "apps/web/package.json".to_string(), line: Some(5), detail: "新增 test 脚本".to_string() },
+                Source { path: "apps/web/package.json".to_string(), line: Some(6), detail: "新增 lint 脚本".to_string() },
             ]
         );
     }
@@ -303,16 +203,8 @@ mod tests {
         assert_eq!(
             out[0].sources,
             vec![
-                Source {
-                    path: "package.json".to_string(),
-                    line: None,
-                    detail: "移除 start 脚本".to_string(),
-                },
-                Source {
-                    path: "package.json".to_string(),
-                    line: None,
-                    detail: "移除 typecheck 脚本".to_string(),
-                },
+                Source { path: "package.json".to_string(), line: None, detail: "移除 start 脚本".to_string() },
+                Source { path: "package.json".to_string(), line: None, detail: "移除 typecheck 脚本".to_string() },
             ]
         );
     }
@@ -405,10 +297,7 @@ mod tests {
             "AWS_KEY",
             "secret_new",
         ] {
-            assert!(
-                !serialized.contains(forbidden),
-                "unexpectedly leaked {forbidden} in {serialized}"
-            );
+            assert!(!serialized.contains(forbidden), "unexpectedly leaked {forbidden} in {serialized}");
         }
     }
 

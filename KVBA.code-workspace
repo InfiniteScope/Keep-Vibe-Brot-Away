@@ -1,0 +1,7 @@
+{
+  "folders": [
+    { "name": "KVBA · 桌面", "path": "." },
+    { "name": "KVBA · 安卓", "path": "../kvba-android" },
+    { "name": "KVBA · 适配器", "path": "../kvba-adapters" }
+  ]
+}

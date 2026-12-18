@@ -1,249 +1,100 @@
 //! Phase 1 orchestration: boundary event -> WorkUnit -> evidence -> Insight -> capsule.
 
-use crate::events::NormalizedEvent;
-use crate::insight::Insight;
-use crate::state::AppState;
-use crate::workunit::WorkUnit;
-use std::sync::Arc;
+use crate::prelude::*;
+use crate::workunit::{CompletedWorkUnit, git};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AutomaticRoute {
-    WorkUnit,
-    LegacyWatcher,
-    AwaitBoundary,
-}
+records! { local #[derive(Copy, PartialEq, Eq)] pub enum AutomaticRoute { WorkUnit, LegacyWatcher, AwaitBoundary } }
 
 pub fn automatic_route(event: &NormalizedEvent) -> AutomaticRoute {
-    if crate::workunit::is_completion_boundary(event) {
-        AutomaticRoute::WorkUnit
-    } else if event.emitter == "claude-code-watcher" {
-        // The JSONL watcher currently emits tool events only. Keep its previous
-        // behavior until the adapter can provide a real turn boundary.
-        AutomaticRoute::LegacyWatcher
-    } else {
-        AutomaticRoute::AwaitBoundary
-    }
+    use AutomaticRoute::*;
+    return_if!(workunit::is_completion_boundary(event), WorkUnit);
+    // The JSONL watcher emits tool events only.
+    if event.emitter == "claude-code-watcher" { LegacyWatcher } else { AwaitBoundary }
 }
 
-pub fn schedule_boundary(state: &Arc<AppState>, event: &NormalizedEvent) {
-    let state = state.clone();
-    let project_path = event.project_path.clone();
-    let boundary_event_id = event.id.clone();
-    let local_codex = event.emitter == crate::codex::EMITTER;
-    tauri::async_runtime::spawn(async move {
-        let events = {
-            let core = state.core.blocking_lock();
-            core.projects
-                .get(&crate::state::project_key(&project_path))
-                .map(|project| project.events.clone())
-        };
-        let Some(events) = events else {
-            log::warn!("WorkUnit 收口失败:项目事件窗口不存在({project_path})");
-            return;
-        };
-        let Some(completed) = crate::workunit::aggregate_at_boundary(&events, &boundary_event_id)
-        else {
-            return;
-        };
-        process_completed(state.clone(), completed).await;
-        if local_codex {
-            crate::state::emit(&state.app, "activity:changed", &());
-        }
+// Reserve the project's position while the event is still under the ingestion
+// lock. No async operation or Git I/O runs under that lock. A dropped sender
+// (including cancellation) releases the next turn in the same project.
+pub(crate) fn schedule_boundary(state: &Arc<AppState>, live: &mut ProjectLive, event: &NormalizedEvent) {
+    let Some(turn) = workunit::aggregate_at_boundary(&live.events, &event.id) else { return };
+    let (done, wait) = tokio::sync::oneshot::channel();
+    let (previous, state) = (live.completion.replace(wait), state.clone());
+    let local = event.emitter == crate::codex::EMITTER;
+    spawn(async move {
+        let _ = futures_util::future::OptionFuture::from(previous).await;
+        process_completed(&state, turn, local).await;
+        when!(local => emit(&state.app, "activity:changed", &()));
+        drop(done);
     });
 }
 
-async fn process_completed(
-    state: Arc<AppState>,
-    mut completed: crate::workunit::CompletedWorkUnit,
-) {
-    let local = completed
-        .source_events
-        .last()
-        .is_some_and(|e| e.emitter == crate::codex::EMITTER);
-    let prior = if local {
-        let core = state.core.blocking_lock();
-        if core.settings.codex_project.as_deref() != Some(&completed.project_path) {
-            return;
+impl ProjectLive {
+    fn record(&mut self, unit: &WorkUnit, findings: &[Insight]) -> bool {
+        return_if!(self.work_units.iter().any(|u| u.id == unit.id), false);
+        push_recent(&mut self.work_units, unit.clone(), workunit::WORKUNIT_KEEP);
+        for i in findings {
+            when!(!self.insights.iter().any(|old| old.id == i.id) => push_recent(&mut self.insights, i.clone(), crate::insight::INSIGHT_KEEP));
         }
-        core.projects
-            .get(&crate::state::project_key(&completed.project_path))
-            .and_then(|p| {
-                p.work_units.iter().rev().find(|w| {
-                    w.session_id == completed.work_unit.session_id
-                        && w.end_at <= completed.work_unit.start_at
-                })
-            })
-            .cloned()
+        true
+    }
+}
+
+async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, local: bool) {
+    let CompletedWorkUnit { project_path: path, boundary_event_id, source_events, work_unit: mut unit } = turn;
+    let (key, connected) = (project_key(&path), |c: &Core| !local || c.settings.codex_project.as_deref() == Some(&path));
+    let prior = if local {
+        let core = state.core.lock();
+        return_if!(!connected(&core));
+        let previous =
+            |w: &&WorkUnit| w.session_id == unit.session_id && w.end_at <= unit.start_at && (w.agent.is_empty() || w.agent == unit.agent);
+        core.projects.get(&key).and_then(|p| p.work_units.iter().rfind(previous)).cloned()
     } else {
         None
     };
-    let git_changes = if local {
-        crate::workunit::git::collect_linked(&completed.project_path).await
-    } else {
-        crate::workunit::git::collect(&completed.project_path).await
-    };
-    completed.work_unit.change_set = if git_changes.files.is_empty() {
-        let mut fallback = crate::workunit::changes_from_events(
-            &completed.source_events,
-            git_changes.collection_error.clone(),
-        );
-        if fallback.files.is_empty() {
-            git_changes
-        } else {
-            fallback.base_ref = git_changes.base_ref;
-            fallback
-        }
-    } else {
-        git_changes
-    };
+    let mut changes = if local { git::collect_linked(&path).await } else { git::collect(&path).await };
+    if changes.files.is_empty() {
+        let fallback = workunit::changes_from_events(&source_events, changes.collection_error.clone());
+        when!(!fallback.files.is_empty() => changes = workunit::ChangeSet { base_ref: changes.base_ref, ..fallback });
+    }
     if local {
-        let review = crate::workunit::review::inspect(
-            &completed.project_path,
-            &completed.work_unit.change_set,
-            prior.as_ref(),
-            false,
-        )
-        .await;
-        // An unavailable comparison must not revive filename-only briefings.
-        let changes = &mut completed.work_unit.change_set;
-        if review.is_none() && changes.collection_error.is_none() {
-            changes.collection_error = Some("无法完整对比工作区和基准提交。".into());
-        }
-        changes.review = Some(review.unwrap_or_default());
+        changes.review = Some(review::inspect(&path, &changes, prior.as_ref(), false).await.unwrap_or_else(|| {
+            changes.collection_error.get_or_insert_with(|| "无法完整对比工作区和基准提交。".into());
+            review::Review::default()
+        }));
     }
-    let insights = crate::insight::analyze(&completed.work_unit, &completed.source_events);
-
-    let inserted = {
-        let mut core = state.core.blocking_lock();
-        if local && core.settings.codex_project.as_deref() != Some(&completed.project_path) {
-            return;
-        }
-        let project = core.project_live(&completed.project_path);
-        if project
-            .work_units
-            .iter()
-            .any(|unit| unit.id == completed.work_unit.id)
-        {
-            false
-        } else {
-            project.work_units.push_back(completed.work_unit.clone());
-            while project.work_units.len() > crate::workunit::WORKUNIT_KEEP {
-                project.work_units.pop_front();
-            }
-            for insight in &insights {
-                if !project
-                    .insights
-                    .iter()
-                    .any(|existing| existing.id == insight.id)
-                {
-                    project.insights.push_back(insight.clone());
-                }
-            }
-            while project.insights.len() > crate::insight::INSIGHT_KEEP {
-                project.insights.pop_front();
-            }
-            true
-        }
+    unit.change_set = changes;
+    let insights = crate::insight::analyze(&unit, &source_events);
+    let snapshot = {
+        let mut core = state.core.lock();
+        return_if!(!connected(&core));
+        let live = core.projects.entry(key.clone()).or_default();
+        return_if!(!live.record(&unit, &insights));
+        let blocked = state.cognition_blocked.contains(&key);
+        (!blocked).then(|| store::CognitionSnapshot::new(&key, live.work_units.clone().into(), live.insights.clone().into()))
     };
-    if !inserted {
-        return;
+    if let Some(snapshot) = snapshot {
+        let dir = state.project_dir(&path);
+        match store::save(&dir, &key, &snapshot) {
+            Ok(_) => state.briefings.schedule(&key, dir, std::iter::empty()),
+            Err(e @ store::CognitionStoreError::Durability { .. }) => log::error!("快照已更新，断电后是否保留尚未确认。{e}"),
+            Err(e) => log::error!("本轮认知产物仅保留在内存。{e}"),
+        }
+    } else {
+        log::error!("项目 {key} 的认知快照此前加载失败，本轮仅保留在内存。请先备份并修复 cognition.json");
     }
-
-    persist_project_artifacts(&state, &completed.project_path).await;
-    crate::state::emit(&state.app, "workunit:completed", &completed.work_unit);
-    for insight in &insights {
-        crate::state::emit(&state.app, "insight:new", insight);
-    }
-
+    emit(&state.app, "workunit:completed", &unit);
+    insights.iter().for_each(|i| emit(&state.app, "insight:new", i));
     if let Some(primary) = crate::insight::primary(&insights) {
-        let outcome = crate::queue::push_insight_card(
-            &state.app,
-            &state,
-            primary,
-            completed.boundary_event_id,
-            completed.project_path,
-            completed
-                .work_unit
-                .change_set
-                .review
-                .as_ref()
-                .map(|r| r.page.clone()),
-        );
-        log::info!(
-            "WorkUnit 已收口:id={} insights={} card={outcome:?}",
-            completed.work_unit.id,
-            insights.len()
-        );
+        let outcome = queue::push_insight_card(state, primary, boundary_event_id, path, unit.change_set.review.map(|r| r.page));
+        log::info!("WorkUnit 已收口:id={} insights={} card={outcome:?}", unit.id, insights.len());
     } else {
-        log::info!(
-            "WorkUnit 已收口但无可投递证据:id={}",
-            completed.work_unit.id
-        );
+        log::info!("WorkUnit 已收口但无可投递证据:id={}", unit.id);
     }
 }
 
-async fn persist_project_artifacts(state: &Arc<AppState>, project_path: &str) {
-    let _persist_guard = state.artifact_persist.lock().await;
-    let project_key = crate::state::project_key(project_path);
-    if state.cognition_persistence_blocked(&project_key) {
-        log::error!(
-            "项目 {project_key} 的认知快照此前加载失败，本轮仅保留在内存；请先备份并修复 cognition.json"
-        );
-        return;
-    }
-    let (work_units, insights) = {
-        let core = state.core.blocking_lock();
-        let Some(project) = core.projects.get(&project_key) else {
-            return;
-        };
-        (
-            project.work_units.iter().cloned().collect::<Vec<_>>(),
-            project.insights.iter().cloned().collect::<Vec<_>>(),
-        )
-    };
-    let directory = state.project_dir(project_path);
-    let snapshot =
-        crate::cognition_store::CognitionSnapshot::new(project_key.clone(), work_units, insights);
-    if let Err(error) = crate::cognition_store::save(&directory, &project_key, &snapshot) {
-        let path = directory.join(crate::cognition_store::COGNITION_FILE);
-        match &error {
-            crate::cognition_store::CognitionStoreError::Durability { .. } => log::error!(
-                "{} 已替换为新快照，但父目录同步失败:{error} —— 当前内容可读，断电耐久性未确认",
-                path.display()
-            ),
-            _ => log::error!(
-                "原子写入 {} 失败:{error} —— 本轮认知产物仅保留在内存",
-                path.display()
-            ),
-        }
-    } else {
-        state.briefings.schedule(&project_key, directory);
-    }
-}
+state_command!(work_units_list -> Vec<WorkUnit>, |state| state.core.lock().active().map(|p| p.work_units.iter().rev().cloned().collect()).unwrap_or_default());
 
-#[tauri::command]
-pub fn work_units_list(state: tauri::State<'_, Arc<AppState>>) -> Vec<WorkUnit> {
-    let core = state.core.blocking_lock();
-    let Some(key) = core.active_project.as_ref() else {
-        return vec![];
-    };
-    core.projects
-        .get(key)
-        .map(|project| project.work_units.iter().rev().cloned().collect())
-        .unwrap_or_default()
-}
-
-#[tauri::command]
-pub fn insights_list(state: tauri::State<'_, Arc<AppState>>) -> Vec<Insight> {
-    let core = state.core.blocking_lock();
-    let Some(key) = core.active_project.as_ref() else {
-        return vec![];
-    };
-    core.projects
-        .get(key)
-        .map(|project| project.insights.iter().rev().cloned().collect())
-        .unwrap_or_default()
-}
+state_command!(insights_list -> Vec<Insight>, |state| state.core.lock().active().map(|p| p.insights.iter().rev().cloned().collect()).unwrap_or_default());
 
 #[cfg(test)]
 mod tests {
@@ -260,38 +111,73 @@ mod tests {
             ts: 1,
             project_path: "C:/repo".into(),
             session_id: "session".into(),
-            excerpt: Excerpt {
-                intent: intent.into(),
-                ..Default::default()
-            },
+            excerpt: Excerpt { intent: intent.into(), ..Default::default() },
         }
     }
 
     #[test]
     fn automatic_pipeline_waits_for_turn_boundary() {
-        assert_eq!(
-            automatic_route(&event("opencode", "tool.completed", "edit")),
-            AutomaticRoute::AwaitBoundary
-        );
-        assert_eq!(
-            automatic_route(&event("opencode", "turn.ended", "回合结束")),
-            AutomaticRoute::WorkUnit
-        );
+        assert_eq!(automatic_route(&event("opencode", "tool.completed", "edit")), AutomaticRoute::AwaitBoundary);
+        assert_eq!(automatic_route(&event("opencode", "turn.ended", "回合结束")), AutomaticRoute::WorkUnit);
     }
 
     #[test]
     fn watcher_without_boundary_keeps_legacy_route() {
-        assert_eq!(
-            automatic_route(&event("claude-code-watcher", "tool.completed", "edit")),
-            AutomaticRoute::LegacyWatcher
-        );
+        assert_eq!(automatic_route(&event("claude-code-watcher", "tool.completed", "edit")), AutomaticRoute::LegacyWatcher);
     }
 
     #[test]
     fn subagent_stop_does_not_route_as_completed_workunit() {
-        assert_eq!(
-            automatic_route(&event("claude-code-bridge", "turn.ended", "子代理回合结束")),
-            AutomaticRoute::AwaitBoundary
-        );
+        assert_eq!(automatic_route(&event("claude-code-bridge", "turn.ended", "子代理回合结束")), AutomaticRoute::AwaitBoundary);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Windows Tauri integration, run in a dedicated test process"]
+    fn windows_two_turns_in_same_second() {
+        use crate::events::EventStore;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let path = repo.path().to_str().unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q", path]).status().unwrap().success());
+        let mut context = tauri::generate_context!();
+        context.config_mut().app.windows.clear();
+        let app = tauri::Builder::default().any_thread().build(context).unwrap();
+        let state = AppState::init_in(app.handle(), dir.path().to_owned()).unwrap();
+        let (hold, wait) = tokio::sync::oneshot::channel();
+        state.core.lock().project_live(path).completion = Some(wait);
+        for (n, exit) in [1, 0].into_iter().enumerate() {
+            let mut check = event("opencode-plugin", "tool.completed", "cargo test");
+            check.id = format!("check-{n}");
+            check.project_path = path.into();
+            check.tool_name = "bash".into();
+            check.excerpt.exit_code = Some(exit);
+            let mut end = event("opencode-plugin", "turn.ended", "本轮处理结束");
+            end.id = format!("end-{n}");
+            end.project_path = path.into();
+            assert!(EventStore::ingest(&state, check).unwrap().is_some());
+            assert!(EventStore::ingest(&state, end.clone()).unwrap().is_some());
+            assert!(EventStore::ingest(&state, end).unwrap().is_none());
+        }
+        let final_wait = {
+            let mut core = state.core.lock();
+            let live = core.project_live(path);
+            assert!(live.work_units.is_empty());
+            // The older boundary must survive eviction from the incoming event window.
+            live.events.clear();
+            live.completion.take().unwrap()
+        };
+        drop(hold);
+        tauri::async_runtime::block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(16), final_wait).await.unwrap();
+        });
+        let saved = crate::cognition_store::load(&state.project_dir(path), &project_key(path)).unwrap().unwrap();
+        let units = &saved.work_units;
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].events, ["check-0", "end-0"]);
+        assert_eq!(units[1].events, ["check-1", "end-1"]);
+        assert_eq!(units[0].tests[0].status, workunit::TestStatus::Failed);
+        assert_eq!(units[1].tests[0].status, workunit::TestStatus::Passed);
     }
 }

@@ -5,7 +5,8 @@
 //! <dataDir>/
 //! ├─ settings.json        设置(非机密)
 //! ├─ secrets.enc          密钥(AES-256-GCM 加密,密钥由 HKDF(机器指纹,salt) 派生)
-//! ├─ queue.json           待答队列 + 历史
+//! ├─ queue.json           待答队列
+//! ├─ history.json         已归档卡片
 //! ├─ cooldown.json        主题冷却矩阵
 //! ├─ budget.json          当日 LLM 调用预算快照
 //! ├─ stats.json           运行统计(当日 + 历史累计)
@@ -21,60 +22,27 @@
 //!
 //! `work-units.json` / `insights.json` 仅作为 v0.2.0 迁移输入保留，不再写入。
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::Arc;
-
-use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager};
-
-/// 核心状态锁:std 互斥(临界区极短,无 await 依赖),保证异步/同步上下文通用
-pub struct CoreLock(std::sync::Mutex<Core>);
-
-impl CoreLock {
-    pub fn blocking_lock(&self) -> std::sync::MutexGuard<'_, Core> {
-        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
-    }
-}
-
-impl From<Core> for CoreLock {
-    fn from(core: Core) -> Self {
-        CoreLock(std::sync::Mutex::new(core))
-    }
-}
-
-use crate::events::NormalizedEvent;
-use crate::memory::Facts;
-use crate::queue::{Card, CooldownMap};
-use crate::settings::Settings;
+use crate::prelude::*;
+pub type App<'a> = tauri::State<'a, Arc<AppState>>;
 
 /// 项目路径归一化。
 /// 不同适配器(甚至同一适配器的不同会话)会给出 `C:\repo\app`、`c:/repo/app/` 等
 /// 多种写法;不归一就会让**同一个项目裂成两个记忆目录**,事件窗口与 facts 互相
 /// 看不见 —— 表现为"记忆总是空的、facts 永远生成不出来"。
 pub fn normalize_project_path(p: &str) -> String {
-    let mut s = p.trim().replace('\\', "/");
-    while s.contains("//") {
-        s = s.replace("//", "/");
-    }
-    while s.len() > 1 && s.ends_with('/') {
-        s.pop();
-    }
+    let path = p.trim();
+    let mut parts = path.split(['/', '\\']).filter(|s| !s.is_empty());
+    let mut s = if path.starts_with(['/', '\\']) { "/".to_owned() } else { String::new() };
+    s.push_str(&parts.join("/"));
     #[cfg(windows)]
-    {
-        // Windows 路径大小写不敏感
-        s = s.to_ascii_lowercase();
-    }
+    s.make_ascii_lowercase();
     s
 }
 
 /// 项目键:由**归一化后**的项目路径计算(sha256 前缀),作为事件/记忆隔离的 key
 pub fn project_key(project_path: &str) -> String {
     use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(normalize_project_path(project_path).as_bytes());
-    let out = format!("{:x}", h.finalize());
-    out[..16].to_string()
+    format!("{:x}", Sha256::digest(normalize_project_path(project_path)))[..16].to_string()
 }
 
 /// 对话窗口条数(仅用于「下一轮优化提示词」的上下文,零 LLM 成本)
@@ -82,214 +50,114 @@ pub const DIALOG_WINDOW: usize = 3;
 /// 单条对话原始 JSON 的字符上限
 pub const DIALOG_MAX_CHARS: usize = 3000;
 
+records! { runtime
 /// 单项目活数据:滚动事件窗口 + 记忆 + 对话窗口
-#[derive(Default)]
 pub struct ProjectLive {
-    /// 最近 ROLLING_LIMIT 条事件(内存镜像,与 events.log 同步)
-    pub events: VecDeque<NormalizedEvent>,
-    /// 项目全局记忆(None = 尚未生成)
-    pub facts: Option<Facts>,
-    /// 对话记忆:最近 DIALOG_WINDOW 条事件原始 JSON 截断副本(每条 ≤3KB)
-    pub dialog: VecDeque<String>,
-    /// 自上次增量精炼以来被消费的问题数(≥20 触发合并)
-    pub consumed_since_merge: u32,
-    /// 已递过"开场破冰卡"的会话 id。每个 session 只破冰一次(瞬态,不落盘):
-    /// 破冰旁路频控与主题冷却,若允许它每轮都触发,产品就退化成弹窗广告。
-    pub opener_session: Option<String>,
-    /// 已完成 WorkUnit 与证据化 Insight 的内存投影；领域对象独立于胶囊卡片。
-    pub work_units: VecDeque<crate::workunit::WorkUnit>,
-    pub insights: VecDeque<crate::insight::Insight>,
+    /// Rolling mirror of events.log. The opener bypass applies once per session.
+    pub events: VecDeque<NormalizedEvent>, pub opener_session: Option<String>,
+    pub facts: Option<Facts>, pub(crate) memory: crate::memory::Refresh,
+    pub work_units: VecDeque<WorkUnit>, pub insights: VecDeque<Insight>,
+    /// Preserve completion order within a project. Other projects run independently.
+    pub(crate) completion: Option<tokio::sync::oneshot::Receiver<()>>,
+} }
+
+// 每日 LLM 预算快照
+records! { defaults DailyBudget {date: String = local_date(), used: u64, #[serde(default)] rejected: u64} }
+
+queries! {
+    /// 今日日期(本地时区 yyyy-mm-dd)
+    pub local_date() -> String = chrono::Local::now().format("%Y-%m-%d").to_string();
+    /// 时间戳(秒)
+    pub now_ts() -> i64 = Utc::now().timestamp();
 }
 
-/// 本地 HTTP 端点信息(写入 endpoint.json 供适配器读取)
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct EndpointInfo {
-    pub port: u16,
-    pub hello_token: String,
-    pub event_token: String,
+pub use crate::agent::EndpointInfo;
+
+records! { derive(Debug)
+    /// 已通过 G1 到 G6 的上下文快照。G7 预算耗尽时暂存，额度恢复后由维护任务补发。
+    pub struct BatchItem { pub pass: GatePass, pub project_path: String, pub ref_event_id: String, pub created_at: i64, }
 }
 
-/// 每日 LLM 预算快照
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct DailyBudget {
-    pub date: String,
-    /// 今日请求已用次数
-    pub used: u64,
-    /// 今日被预算拒绝的次数(统计用)
-    pub rejected: u64,
-}
-
-impl Default for DailyBudget {
-    fn default() -> Self {
-        Self {
-            date: local_date(),
-            used: 0,
-            rejected: 0,
-        }
-    }
-}
-
-/// 今日日期(本地时区 yyyy-mm-dd)
-pub fn local_date() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
-}
-
-/// 时间戳(秒)
-pub fn now_ts() -> i64 {
-    chrono::Utc::now().timestamp()
-}
-
-/// 攒批项:门控通过(G1-G6)但 G7 预算耗尽时暂存的上下文快照,
-/// 待额度恢复(次日或当日腾出)后由维护任务补发分析。
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BatchItem {
-    pub pass: crate::gate::GatePass,
-    pub project_path: String,
-    pub ref_event_id: String,
-    pub created_at: i64,
-}
-
+records! { runtime
 /// 可串行访问的核心状态
 pub struct Core {
     pub settings: Settings,
-    pub projects: HashMap<String, ProjectLive>,
-    /// 当前活动项目键(最近产生事件的项目)
-    pub active_project: Option<String>,
-    pub queue: VecDeque<Card>,
-    pub history: Vec<Card>,
-    pub cooldowns: CooldownMap,
-    pub budget: DailyBudget,
-    /// 门控决策日志(内存,同时滚动落盘)
-    pub decision_log: VecDeque<crate::gate::DecisionEntry>,
-    /// 攒批缓冲(预算耗尽时累计,恢复后消费)
-    pub pending_batch: Vec<BatchItem>,
-    /// 距上次弹卡时间 (ts)
-    pub last_card_at: Option<i64>,
-    /// 今日总计:派发卡片数 / 用户回答数 / 不满意次数(成功度量,落盘持久)
-    pub stats: Stats,
-    /// 预算耗尽今日提示过(托盘气泡 once/day)
-    pub budget_toast_shown: bool,
-    /// 上次摄入事件时间(活性检测)
-    pub last_event_in: Option<i64>,
-    /// 本次进程累计成功摄入的事件条数(不含被内容判重丢弃的):
-    /// 只给 `last_event_in` 无法区分"链路通了但 Agent 闲置"与"一条都没进来"
-    pub events_ingested: u64,
-    pub(crate) codex: crate::codex::Activity,
-    /// 被暂停(设置) / 胶囊隐藏标记
-    pub paused: bool,
-    pub capsule_hidden: bool,
-    /// 胶囊前端状态机(idle / active / popup),由前端上报、设置面板显示
-    pub capsule_state: String,
-    /// 正在生成 facts 首版的项目键(事件逐条进来,不去重就会每条都烧一次 LLM 预算)
-    pub facts_inflight: HashSet<String>,
-    /// facts 首版**连败**的项目键 → (失败次数, 冷却截止时间戳)。
-    /// `facts_inflight` 只挡并发,挡不住"这次失败了 → 下一条事件又来一遍":
-    /// 那是一条注定失败的路径在反复扣预算(实测单日 52 格里 47 格烧在这)。纯瞬态,不落盘。
-    pub facts_fail: HashMap<String, (u32, i64)>,
-    /// 内容级判重缓冲:(事件秒, emitter 无关指纹)。
-    /// bridge 与 watcher 同开时同一动作会被报两遍,而 id 由各适配器自生成、两边不同,
-    /// 靠 id 去不了重 —— 只能按内容指纹短期判重。纯瞬态,不落盘。
+    /// Project keyed by its normalized path. Activity and Codex sessions are transient.
+    pub projects: HashMap<String, ProjectLive>, pub active_project: Option<String>,
+    pub(crate) codex: crate::codex::Activity, pub capsule_state: String,
+    pub queue: VecDeque<Card>, pub history: Vec<Card>, pub last_card_at: Option<i64>,
+    pub cooldowns: CooldownMap, pub stats: Stats,
+    /// Rolling gate history and deferred work share the snapshot cadence.
+    pub decision_log: VecDeque<crate::gate::DecisionEntry>, pub pending_batch: VecDeque<BatchItem>,
+    pub budget: DailyBudget, pub budget_toast_shown: bool,
+    /// Accepted events distinguish a quiet session from a broken adapter.
+    pub last_event_in: Option<i64>, pub events_ingested: u64,
+    /// A bridge and a watcher can report the same activity under different event IDs.
     pub recent_event_fp: VecDeque<(i64, String)>,
-}
+} }
 
-/// 运行统计(§1.5 成功度量的本地埋点):当日计数 + 历史累计,持久化到 stats.json
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Stats {
-    /// 当日计数所属日期(跨日 roll 时并入累计并清零)
-    pub date: String,
-    pub cards_created: u64,
-    pub answers: u64,
-    pub unsatisfied: u64,
-    pub total_cards_created: u64,
-    pub total_answers: u64,
-    pub total_unsatisfied: u64,
-    /// 正文真由 LLM 出的卡数。与 `cards_created` 分开记,是因为解析失败会静默
-    /// 回填模板文案并照样入队 —— 只记后者的话,「今日发卡 N 张」这张绿灯
-    /// 在 LLM 全挂的情况下依然会正常计数(实测 5 张里 4 张是模板)。
-    #[serde(default)]
-    pub cards_llm: u64,
-    /// 退用模板兜底的卡数。持续走高 = 契约或传输坏了,而界面上一切"正常"
-    #[serde(default)]
-    pub cards_template: u64,
-    #[serde(default)]
-    pub total_cards_llm: u64,
-    #[serde(default)]
-    pub total_cards_template: u64,
-    /// 由本地 WorkUnit 证据链生成的卡片，不属于 LLM 稿或模板兜底。
-    #[serde(default)]
-    pub cards_evidence: u64,
-    #[serde(default)]
-    pub total_cards_evidence: u64,
-}
+// A single column list owns the flat keys on disk, rollover arithmetic,
+// and both rows on the settings page. Old snapshots lack origin counts.
+macro_rules! metrics {
+    ($($day:ident => $total:ident $( [$default:meta] )?),+ ;
+     |$core:ident, $last:ident| { $($vis:vis $field:ident: $ty:ty = $value:expr,)+ }) => {
+        records! { derive(Debug, Default) pub struct Stats {
+            pub date: String, $($(#[$default])? pub $day: u64, $(#[$default])? pub $total: u64,)+
+        } }
+        records! { view
+            pub struct StatsTotals { $(pub $day: u64,)+ pub answer_rate: f64 }
+            pub struct StatsInfo {
+                $($vis $field: $ty,)+ $(pub $day: u64,)+
+                pub today_answer_rate: f64, pub total: StatsTotals,
+            }
+        }
 
-impl Stats {
-    pub fn today() -> Self {
-        Self {
-            date: local_date(),
-            cards_created: 0,
-            answers: 0,
-            unsatisfied: 0,
-            total_cards_created: 0,
-            total_answers: 0,
-            total_unsatisfied: 0,
-            cards_llm: 0,
-            cards_template: 0,
-            total_cards_llm: 0,
-            total_cards_template: 0,
-            cards_evidence: 0,
-            total_cards_evidence: 0,
+        impl Stats {
+            pub fn today() -> Self { Self { date: local_date(), ..Default::default() } }
+
+            pub fn roll_to_today(&mut self) -> bool {
+                let date = local_date();
+                if self.date == date { return false; }
+                *self = Self { date, $($total: self.$total.saturating_add(self.$day),)+ ..Default::default() };
+                true
+            }
+        }
+
+        impl Core {
+            fn stats_info(&$core) -> StatsInfo {
+                let (s, $last) = (&$core.stats, $core.active().and_then(|p| p.events.back()));
+                let total = StatsTotals { $($day: s.$total,)+ answer_rate: answer_rate(s.total_answers, s.total_cards_created) };
+                StatsInfo { $($field: $value,)+ $($day: s.$day,)+ today_answer_rate: answer_rate(s.answers, s.cards_created), total }
+            }
         }
     }
+}
 
-    /// 若日期已变更:当日计数并入累计,当日清零
-    pub fn roll_to_today(&mut self) {
-        let today = local_date();
-        if self.date != today {
-            self.total_cards_created += self.cards_created;
-            self.total_answers += self.answers;
-            self.total_unsatisfied += self.unsatisfied;
-            self.total_cards_llm += self.cards_llm;
-            self.total_cards_template += self.cards_template;
-            self.total_cards_evidence += self.cards_evidence;
-            self.cards_created = 0;
-            self.answers = 0;
-            self.unsatisfied = 0;
-            self.cards_llm = 0;
-            self.cards_template = 0;
-            self.cards_evidence = 0;
-            self.date = today;
-        }
+metrics! {
+    cards_created => total_cards_created, answers => total_answers, unsatisfied => total_unsatisfied,
+    cards_llm => total_cards_llm [serde(default)], cards_template => total_cards_template [serde(default)],
+    cards_evidence => total_cards_evidence [serde(default)];
+    |self, last| {
+        pub(crate) codex: crate::codex::Activity = self.codex.clone(),
+        pub codex_project: Option<String> = self.settings.codex_project.clone(),
+        pub codex_all_sessions: bool = self.settings.codex_all_sessions,
+        pub codex_show_names: bool = self.settings.codex_show_names,
+        pub codex_check: Option<&'static str> = crate::codex::last_check(self),
+        pub paused: bool = self.settings.paused,
+        pub last_agent: Option<String> = last.map(|ev| crate::events::agent_family(&ev.emitter).to_owned()),
+        pub last_event_in: Option<i64> = self.last_event_in,
+        pub events_ingested: u64 = self.events_ingested,
+        pub active_project: String = last.map(|e| e.project_path.clone()).unwrap_or_default(),
+        pub capsule_state: String = self.capsule_state.clone(),
+        pub batched: usize = self.pending_batch.len(),
     }
 }
 
 impl Core {
-    pub fn empty(settings: Settings) -> Self {
-        Self {
-            settings,
-            projects: HashMap::new(),
-            active_project: None,
-            queue: VecDeque::new(),
-            history: Vec::new(),
-            cooldowns: CooldownMap::default(),
-            budget: DailyBudget::default(),
-            decision_log: VecDeque::new(),
-            pending_batch: Vec::new(),
-            last_card_at: None,
-            stats: Stats::today(),
-            budget_toast_shown: false,
-            last_event_in: None,
-            events_ingested: 0,
-            codex: Default::default(),
-            paused: false,
-            capsule_hidden: false,
-            capsule_state: "idle".into(),
-            facts_inflight: HashSet::new(),
-            facts_fail: HashMap::new(),
-            recent_event_fp: VecDeque::new(),
-        }
+    queries! {
+        pub(crate) active(&self) -> Option<&ProjectLive> = self.projects.get(self.active_project.as_ref()?);
+        pub empty(settings: Settings) -> Self =
+            Self { settings, stats: Stats::today(), capsule_state: "idle".into(), ..Default::default() };
     }
 
     pub fn project_live(&mut self, path: &str) -> &mut ProjectLive {
@@ -300,550 +168,368 @@ impl Core {
 /// 全局应用状态(Tauri manage 的是一份 Arc,供命令与 HTTP 任务共享)
 pub struct AppState {
     pub(crate) briefings: Arc<crate::briefing::Briefings>,
-    pub core: CoreLock,
+    pub core: Mutex<Core>,
     pub data_dir: PathBuf,
-    pub app: tauri::AppHandle,
+    pub app: AppHandle,
     /// 本次进程的真实端点:HTTP 服务绑定成功后写一次,此前为空
     pub endpoint: std::sync::OnceLock<EndpointInfo>,
-    /// 串行化认知产物落盘，避免并发回合用旧快照覆盖新快照。
-    pub artifact_persist: tokio::sync::Mutex<()>,
     /// 权威快照损坏时禁止继续覆盖。必须保留原文件给用户恢复，不能把解析
     /// 失败静默当成空账本后用下一轮数据覆盖掉。
-    pub cognition_blocked: std::sync::Mutex<HashSet<String>>,
+    pub(crate) cognition_blocked: HashSet<String>,
 }
 
 impl AppState {
-    pub fn init(app: &tauri::AppHandle) -> anyhow::Result<Arc<Self>> {
+    pub(crate) fn notify(&self, title: &str, body: &str) {
+        use tauri_plugin_notification::NotificationExt;
+        let _ = self.app.notification().builder().title(title).body(body).show();
+    }
+
+    pub fn init(app: &AppHandle) -> anyhow::Result<Arc<Self>> {
         Self::init_in(app, app.path().app_data_dir()?)
     }
 
-    pub(crate) fn init_in(app: &tauri::AppHandle, data_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
-        std::fs::create_dir_all(&data_dir)?;
-
-        let state = Arc::new(Self {
-            briefings: Arc::default(),
-            // 设置与各持久化文件统一由 load_persisted 载入,此处只建空壳
-            core: CoreLock::from(Core::empty(Settings::default())),
-            data_dir,
-            app: app.clone(),
-            endpoint: std::sync::OnceLock::new(),
-            artifact_persist: tokio::sync::Mutex::new(()),
-            cognition_blocked: std::sync::Mutex::new(HashSet::new()),
-        });
-
-        load_persisted(&state)?;
-        Ok(state)
+    pub(crate) fn init_in(app: &AppHandle, data_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
+        fs::create_dir_all(&data_dir)?;
+        let (core, cognition_blocked) = load_persisted(&data_dir)?;
+        let (app, core, endpoint, briefings) = (app.clone(), Mutex::new(core), Default::default(), Arc::default());
+        Ok(Arc::new(Self { app, data_dir, core, cognition_blocked, endpoint, briefings }))
     }
 
-    /// 项目数据子目录
-    pub fn project_dir(&self, project_path: &str) -> PathBuf {
-        self.data_dir
-            .join("projects")
-            .join(project_key(project_path))
-    }
+    queries! { pub project_dir(&self, path: &str) -> PathBuf = self.data_dir.join("projects").join(project_key(path)); }
 
     pub fn ensure_project_dir(&self, project_path: &str) -> PathBuf {
         let dir = self.project_dir(project_path);
-        let _ = std::fs::create_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
         dir
-    }
-
-    pub fn block_cognition_persistence(&self, key: &str) {
-        self.cognition_blocked
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(key.to_string());
-    }
-
-    pub fn cognition_persistence_blocked(&self, key: &str) -> bool {
-        self.cognition_blocked
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .contains(key)
     }
 }
 
 /// 引擎向窗口广播事件的统一入口(保持事件名集中管理)
-pub fn emit(app: &tauri::AppHandle, event: &str, payload: &impl Serialize) {
-    if let Err(error) = app.emit(event, payload) {
-        log::warn!("窗口事件 {event} 发送失败，{error}");
+pub fn emit(app: &AppHandle, event: &str, payload: &impl Serialize) {
+    app.emit(event, payload).unwrap_or_else(|error| log::warn!("窗口事件 {event} 发送失败，{error}"));
+}
+
+pub(crate) fn push_recent<T>(list: &mut VecDeque<T>, item: T, keep: usize) {
+    list.push_back(item);
+    list.drain(..list.len().saturating_sub(keep));
+}
+
+// Event history and decision history share one JSONL representation.
+pub(crate) fn write_log<T: Serialize>(path: &Path, log: &VecDeque<T>) -> anyhow::Result<()> {
+    let mut bytes = Vec::new();
+    for value in log {
+        serde_json::to_writer(&mut bytes, value)?;
+        bytes.push(b'\n');
+    }
+    store::write_atomic(path, &bytes).map_err(Into::into)
+}
+
+pub(crate) fn append_log<T: Serialize>(path: &Path, log: &VecDeque<T>, limit: usize) -> anyhow::Result<()> {
+    use std::io::Write;
+    let Some(value) = log.back() else { return Ok(()) };
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(&bytes)?;
+    let oversized = fs::read(path)?.iter().filter(|&&c| c == b'\n').nth(limit).is_some();
+    if oversized { write_log(path, log) } else { Ok(()) }
+}
+
+// Optional UI caches may be missing. Cognition has its own checked loader below.
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Option<T> {
+    store::read_optional(path.as_ref()).ok().flatten()
+}
+
+pub(crate) fn write_json(path: impl AsRef<Path>, data: &impl Serialize) -> anyhow::Result<()> {
+    store::write_atomic(path.as_ref(), &serde_json::to_vec(data)?).map_err(Into::into)
+}
+
+fn recent<T: serde::de::DeserializeOwned>(path: PathBuf, limit: usize) -> VecDeque<T> {
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| {
+        when!(e.kind() != std::io::ErrorKind::NotFound => log::warn!("读取 {} 失败，{e}", path.display()));
+        String::new()
+    });
+    let lines = text.lines().rev().take(limit);
+    let (count, mut records) = (lines.clone().count(), VecDeque::new());
+    lines.filter_map(|line| serde_json::from_str(line).ok()).for_each(|v| records.push_front(v));
+    when!(records.len() < count => log::warn!("{} 有 {} 条记录无法解析，已跳过", path.display(), count - records.len()));
+    records
+}
+
+fn load_cognition(dir: &Path, key: &str) -> Result<Option<store::CognitionSnapshot>, store::CognitionStoreError> {
+    return_if!(let Some(snapshot) = store::load(dir,key)?, Ok(Some(snapshot)));
+    let Some(legacy) = store::load_legacy(dir)? else { return Ok(None) };
+    let (complete, snapshot) = (legacy.is_complete(), legacy.into_snapshot(key.to_owned()));
+    match complete.then(|| store::save(dir, key, &snapshot)) {
+        Some(Ok(path)) => log::info!("已迁移 WorkUnit/Insight 到原子快照，{}", path.display()),
+        Some(Err(e)) => log::error!("项目 {key} 迁移失败，已保留旧文件。{e}"),
+        None => log::warn!("项目 {key} 的旧认知文件不完整，已恢复有效部分并保留旧文件"),
+    }
+    Ok(Some(snapshot))
+}
+
+fn restore_cards(core: &mut Core, dir: &Path, now: i64) {
+    // Older versions stored archived cards in the queue. History wins on duplicate IDs.
+    let mut seen = HashSet::new();
+    let load = |name| read_json::<Vec<Card>>(dir.join(name)).unwrap_or_default().into_iter();
+    let mut fresh = |c: &Card| seen.insert(c.id.clone());
+    core.history.extend(load("history.json").filter(&mut fresh));
+    for c in load("queue.json").filter(fresh) {
+        match c.status.as_str() {
+            "pending" if now.saturating_sub(c.created_at) <= queue::TTL_SECS => core.queue.push_back(c),
+            "pending" => {}
+            _ => core.history.push(c),
+        }
     }
 }
 
-/// 管线快照(仅在 pipeline 内部使用;字段由同步段填充后逐段消费)
-pub struct PipelineSnapshot {
-    pub project_path: String,
-    pub now: i64,
-    pub batch: Vec<NormalizedEvent>,
-    pub queue_len: usize,
-    pub pending: Vec<crate::queue::Card>,
-    pub last_card_at: Option<i64>,
-    pub facts: Option<Facts>,
-    pub cooldowns: crate::queue::CooldownMap,
-    pub history: Vec<crate::queue::Card>,
-    /// 本批是否为「会话开场破冰」(该 session 尚未递过话)
-    pub opener: bool,
-    pub last_event_id: String,
+fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
+    let (mut blocked, mut core) = (HashSet::new(), Core::empty(crate::settings::load_settings(dir)?));
+    let now = now_ts();
+    restore_cards(&mut core, dir, now);
+    core.cooldowns = read_json(dir.join("cooldown.json")).unwrap_or_default();
+    core.budget = read_json::<DailyBudget>(dir.join("budget.json")).filter(|b| b.date == local_date()).unwrap_or_default();
+    core.stats = read_json(dir.join("stats.json")).unwrap_or_else(Stats::today);
+    core.stats.roll_to_today();
+    core.pending_batch = read_json(dir.join("batch.json")).unwrap_or_default();
+    core.pending_batch.retain(BatchItem::fresh(now));
+    core.decision_log = recent(dir.join("decision-log.jsonl"), crate::gate::DECISION_LOG_KEEP);
+    let (mut newest_event, mut newest_cognition) = (None, None);
+    for entry in fs::read_dir(dir.join("projects")).into_iter().flatten().flatten() {
+        let (path, key) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+        if key.len() != 16 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            log::warn!("忽略无法识别的项目数据目录 {}", path.display());
+            continue;
+        }
+        let newest = |slot: &mut Option<(i64, String)>, ts| {
+            when!(slot.as_ref().is_none_or(|(t, _)| ts > *t) => *slot = Some((ts, key.clone())));
+        };
+        let events = recent(path.join("events.log"), crate::events::ROLLING_LIMIT);
+        let mut live = ProjectLive { events, facts: crate::memory::load_facts(&path), ..Default::default() };
+        if let Some(last) = live.events.back() {
+            when!(project_key(&last.project_path) != key => log::error!("项目目录键 {key} 与事件路径不一致，按目录隔离加载"));
+            newest(&mut newest_event, last.ts);
+        }
+        let snapshot = load_cognition(&path, &key).unwrap_or_else(|error| {
+            log::error!("项目 {key} 的认知文件无法恢复，禁止覆盖。{error}");
+            blocked.insert(key.clone());
+            None
+        });
+        if let Some(s) = snapshot {
+            newest(&mut newest_cognition, s.saved_at);
+            live.work_units = tail(s.work_units, crate::workunit::WORKUNIT_KEEP);
+            live.insights = tail(s.insights, crate::insight::INSIGHT_KEEP);
+        } else if live.events.is_empty() && live.facts.is_none() {
+            continue;
+        }
+        core.projects.insert(key, live);
+    }
+    core.active_project = select_active_project(newest_event, newest_cognition);
+    Ok((core, blocked))
 }
 
-/// 持久化载入:settings/queue/cooldown/budget/stats/facts(项目按需)
-pub fn load_persisted(state: &Arc<AppState>) -> anyhow::Result<()> {
-    let dir = &state.data_dir;
-    let mut core = state.core.blocking_lock();
-
-    core.settings = crate::settings::load_settings(dir)?;
-    core.paused = core.settings.paused;
-
-    // 队列与历史:旧版把两者混存于 queue.json,这里按状态分流 + 按 id 去重
-    {
-        let mut seen: HashSet<String> = HashSet::new();
-        if let Ok(raw) = std::fs::read_to_string(dir.join("history.json")) {
-            if let Ok(cards) = serde_json::from_str::<Vec<Card>>(&raw) {
-                for c in cards {
-                    if seen.insert(c.id.clone()) {
-                        core.history.push(c);
-                    }
-                }
-            }
-        }
-        if let Ok(raw) = std::fs::read_to_string(dir.join("queue.json")) {
-            if let Ok(list) = serde_json::from_str::<Vec<Card>>(&raw) {
-                for c in list {
-                    if !seen.insert(c.id.clone()) {
-                        continue;
-                    }
-                    if c.status == "pending" && now_ts() - c.created_at <= crate::queue::TTL_SECS {
-                        core.queue.push_back(c);
-                    } else if c.status != "pending" {
-                        // 兼容旧版混存:非 pending 归档进历史
-                        core.history.push(c);
-                    }
-                }
-            }
-        }
-    }
-
-    // 冷却矩阵
-    if let Ok(raw) = std::fs::read_to_string(dir.join("cooldown.json")) {
-        if let Ok(map) = serde_json::from_str::<CooldownMap>(&raw) {
-            core.cooldowns = map;
-        }
-    }
-
-    // 预算(跨日期自动归零)
-    if let Ok(raw) = std::fs::read_to_string(dir.join("budget.json")) {
-        if let Ok(b) = serde_json::from_str::<DailyBudget>(&raw) {
-            if b.date == local_date() {
-                core.budget = b;
-            }
-        }
-    }
-
-    // 运行统计(载入后先做跨日归并:昨日计数并入累计)
-    if let Ok(raw) = std::fs::read_to_string(dir.join("stats.json")) {
-        if let Ok(s) = serde_json::from_str::<Stats>(&raw) {
-            core.stats = s;
-            core.stats.roll_to_today();
-        }
-    }
-
-    // 攒批缓冲(丢弃超过保鲜期的陈旧项)
-    if let Ok(raw) = std::fs::read_to_string(dir.join("batch.json")) {
-        if let Ok(list) = serde_json::from_str::<Vec<BatchItem>>(&raw) {
-            let now = now_ts();
-            core.pending_batch = list
-                .into_iter()
-                .filter(|b| now - b.created_at < crate::llm::budget::BATCH_TTL_SECS)
-                .collect();
-        }
-    }
-
-    // 决策日志(滚动 DECISION_LOG_KEEP,取最近若干行)
-    if let Ok(raw) = std::fs::read_to_string(dir.join("decision-log.jsonl")) {
-        let lines: Vec<&str> = raw.lines().collect();
-        let start = lines.len().saturating_sub(crate::gate::DECISION_LOG_KEEP);
-        for line in &lines[start..] {
-            if let Ok(e) = serde_json::from_str::<crate::gate::DecisionEntry>(line) {
-                core.decision_log.push_back(e);
-            }
-        }
-    }
-
-    // 项目恢复:事件与认知快照彼此独立。即使 events.log 缺失或损坏，
-    // 已完成的 WorkUnit/Insight 也必须能恢复，不能被当成空账本覆盖。
-    let projects_dir = dir.join("projects");
-    if let Ok(entries) = std::fs::read_dir(&projects_dir) {
-        let mut newest_event: Option<(i64, String)> = None;
-        let mut newest_cognition: Option<(i64, String)> = None;
-        for entry in entries.flatten() {
-            let project_dir = entry.path();
-            let key = entry.file_name().to_string_lossy().into_owned();
-            if key.len() != 16 || !key.chars().all(|ch| ch.is_ascii_hexdigit()) {
-                log::warn!("忽略无法识别的项目数据目录:{}", project_dir.display());
-                continue;
-            }
-
-            let mut live = ProjectLive::default();
-            let mut has_project_data = false;
-            let mut events: Vec<NormalizedEvent> = Vec::new();
-            let log_path = project_dir.join("events.log");
-            match std::fs::read_to_string(&log_path) {
-                Ok(raw) => {
-                    let mut invalid_lines = 0usize;
-                    for line in raw.lines().rev().take(crate::events::ROLLING_LIMIT) {
-                        match serde_json::from_str::<NormalizedEvent>(line) {
-                            Ok(event) => events.push(event),
-                            Err(_) => invalid_lines += 1,
-                        }
-                    }
-                    if invalid_lines > 0 {
-                        log::warn!(
-                            "{} 含 {invalid_lines} 条无法解析的事件，已跳过",
-                            log_path.display()
-                        );
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    log::warn!("读取 {} 失败:{error}", log_path.display());
-                }
-            }
-            events.reverse();
-            if !events.is_empty() {
-                has_project_data = true;
-                let path = events.last().unwrap().project_path.clone();
-                let event_key = project_key(&path);
-                if event_key != key {
-                    log::error!(
-                        "项目目录键与事件路径不一致:dir={key},event={event_key}；按目录隔离加载"
-                    );
-                }
-                // 从最近 DIALOG_WINDOW 条中恢复，但保持旧→新的运行期顺序。
-                // 单纯 rev().take() 会把上下文倒过来，重启前后提示词语义不一致。
-                for ev in events.iter().rev().take(DIALOG_WINDOW).rev() {
-                    let raw = serde_json::to_string(ev).unwrap_or_default();
-                    live.dialog
-                        .push_back(raw.chars().take(DIALOG_MAX_CHARS).collect());
-                }
-                live.events = events.into_iter().collect();
-                let ts = live.events.back().map(|event| event.ts).unwrap_or(0);
-                if newest_event
-                    .as_ref()
-                    .map(|(newest_ts, _)| ts > *newest_ts)
-                    .unwrap_or(true)
-                {
-                    newest_event = Some((ts, key.clone()));
-                }
-            }
-
-            if let Some(facts) = crate::memory::load_facts(&project_dir) {
-                live.facts = Some(facts);
-                has_project_data = true;
-            }
-
-            match crate::cognition_store::load(&project_dir, &key) {
-                Ok(Some(snapshot)) => {
-                    if newest_cognition
-                        .as_ref()
-                        .map(|(newest_ts, _)| snapshot.saved_at > *newest_ts)
-                        .unwrap_or(true)
-                    {
-                        newest_cognition = Some((snapshot.saved_at, key.clone()));
-                    }
-                    restore_cognition(&mut live, snapshot.work_units, snapshot.insights);
-                    has_project_data = true;
-                }
-                Ok(None) => match crate::cognition_store::load_legacy(&project_dir) {
-                    Ok(Some(legacy)) => {
-                        let complete = legacy.is_complete();
-                        let snapshot = legacy.into_snapshot(key.clone());
-                        if newest_cognition
-                            .as_ref()
-                            .map(|(newest_ts, _)| snapshot.saved_at > *newest_ts)
-                            .unwrap_or(true)
-                        {
-                            newest_cognition = Some((snapshot.saved_at, key.clone()));
-                        }
-                        if complete {
-                            match crate::cognition_store::save(&project_dir, &key, &snapshot) {
-                                Ok(path) => log::info!(
-                                    "已迁移 WorkUnit/Insight 到原子快照:{}",
-                                    path.display()
-                                ),
-                                Err(error) => log::error!(
-                                    "迁移项目 {key} 的认知快照失败:{error}；旧文件仍保留"
-                                ),
-                            }
-                        } else {
-                            log::warn!(
-                                "项目 {key} 的旧认知文件不完整；已恢复有效部分，旧文件仍保留"
-                            );
-                        }
-                        restore_cognition(&mut live, snapshot.work_units, snapshot.insights);
-                        has_project_data = true;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        log::error!(
-                            "项目 {key} 的旧认知文件无法迁移:{error}；已禁止覆盖以保留恢复机会"
-                        );
-                        state.block_cognition_persistence(&key);
-                    }
-                },
-                Err(error) => {
-                    log::error!("项目 {key} 的权威认知快照损坏或不可读:{error}；已禁止覆盖原文件");
-                    state.block_cognition_persistence(&key);
-                }
-            }
-
-            if has_project_data {
-                core.projects.insert(key, live);
-            }
-        }
-        core.active_project = select_active_project(newest_event, newest_cognition);
-    }
-
-    drop(core);
-    Ok(())
+fn tail<T>(mut data: Vec<T>, keep: usize) -> VecDeque<T> {
+    data.split_off(data.len().saturating_sub(keep)).into()
 }
 
-fn select_active_project(
-    newest_event: Option<(i64, String)>,
-    newest_cognition: Option<(i64, String)>,
-) -> Option<String> {
+fn select_active_project(event: Option<(i64, String)>, saved: Option<(i64, String)>) -> Option<String> {
     // 事件代表用户当前正在工作的项目；只有完全没有可用事件时，才退回到
     // 最近保存的认知快照，让 cognition-only 项目仍可由列表命令访问。
-    newest_event
-        .or(newest_cognition)
-        .map(|(_, project_key)| project_key)
+    event.or(saved).map(|(_, key)| key)
 }
 
-fn restore_cognition(
-    live: &mut ProjectLive,
-    work_units: Vec<crate::workunit::WorkUnit>,
-    insights: Vec<crate::insight::Insight>,
-) {
-    live.work_units = work_units
-        .into_iter()
-        .rev()
-        .take(crate::workunit::WORKUNIT_KEEP)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    live.insights = insights
-        .into_iter()
-        .rev()
-        .take(crate::insight::INSIGHT_KEEP)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-}
-
-/// 持久化各文件(在变更点调用;自行加锁)
-pub fn save_core(state: &Arc<AppState>) {
-    let dir = state.data_dir.clone();
-    let core = state.core.blocking_lock();
-    save_core_locked(&dir, &core);
-}
-
-/// 无锁变体:调用方必须已持有 core 锁(否则死锁)
-pub fn save_core_locked(dir: &std::path::Path, core: &Core) {
+/// 持有核心锁时保存当前状态。
+pub fn save_core_locked(dir: &Path, core: &Core) {
     let _ = crate::settings::save_settings(dir, &core.settings);
     let _ = crate::queue::persist_queue(core, dir);
-    let _ = std::fs::write(
-        dir.join("cooldown.json"),
-        serde_json::to_string(&core.cooldowns).unwrap_or_default(),
-    );
-    let _ = std::fs::write(
-        dir.join("budget.json"),
-        serde_json::to_string(&core.budget).unwrap_or_default(),
-    );
-    let _ = std::fs::write(
-        dir.join("stats.json"),
-        serde_json::to_string(&core.stats).unwrap_or_default(),
-    );
-    let _ = std::fs::write(
-        dir.join("batch.json"),
-        serde_json::to_string(&core.pending_batch).unwrap_or_default(),
-    );
+    let _ = write_json(dir.join("cooldown.json"), &core.cooldowns);
+    let _ = write_json(dir.join("budget.json"), &core.budget);
+    let _ = write_json(dir.join("stats.json"), &core.stats);
+    let _ = write_json(dir.join("batch.json"), &core.pending_batch);
 
     // 决策日志滚动写
-    let entries: Vec<_> = core.decision_log.iter().collect();
-    let mut text = String::new();
-    for e in entries {
-        if let Ok(l) = serde_json::to_string(e) {
-            text.push_str(&l);
-            text.push('\n');
-        }
-    }
-    let _ = std::fs::write(dir.join("decision-log.jsonl"), text);
+    let _ = write_log(&dir.join("decision-log.jsonl"), &core.decision_log);
 }
 
-/// 历史卡片列表(设置面板「历史」Tab)
-#[tauri::command]
-pub fn history_list(state: tauri::State<'_, Arc<AppState>>) -> Vec<Card> {
-    state.core.blocking_lock().history.clone()
+// 历史卡片列表(设置面板「历史」Tab)
+state_command!(history_list -> Vec<Card>, |state| state.core.lock().history.clone());
+
+// Only the running process can report an endpoint. The previous one may be on disk.
+state_command!(endpoint_info -> EndpointInfo, |state| state.endpoint.get().cloned().unwrap_or_default());
+
+// 活动项目的记忆(设置面板展示)
+state_command!(facts_get -> Option<Facts>, |state| state.core.lock().active()?.facts.clone());
+
+queries! {
+    /// 回答率，发卡数为零时记零。
+    answer_rate(answers: u64, cards: u64) -> f64 = if cards == 0 { 0.0 } else { answers as f64 * 100.0 / cards as f64 };
 }
 
-/// 本地端点信息(设置面板诊断)。
-/// 只信内存里本次进程的真实值:磁盘上的 endpoint.json 可能属于上一次进程,
-/// 拿它兜底会显示一个早已失效的端口,反而把"适配器连不通"误导成"端点正常"。
-#[tauri::command]
-pub fn endpoint_info(state: tauri::State<'_, Arc<AppState>>) -> EndpointInfo {
-    state.endpoint.get().cloned().unwrap_or_default()
-}
-
-/// 活动项目的记忆(设置面板展示)
-#[tauri::command]
-pub fn facts_get(state: tauri::State<'_, Arc<AppState>>) -> Option<Facts> {
-    let core = state.core.blocking_lock();
-    core.active_project
-        .as_ref()
-        .and_then(|key| core.projects.get(key))
-        .and_then(|live| live.facts.clone())
-}
-
-/// 累计口径的成功度量(设置面板「累计」行)
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StatsTotals {
-    pub cards_created: u64,
-    pub answers: u64,
-    pub unsatisfied: u64,
-    pub answer_rate: f64,
-    /// 累计里真由 LLM 出的稿数(与 cardsCreated 不等即说明有卡片走了模板兜底)
-    pub cards_llm: u64,
-    pub cards_template: u64,
-    pub cards_evidence: u64,
-}
-
-/// `stats_info` 的响应契约(与前端 lib/types.ts 的 StatsInfo 一一对应)
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StatsInfo {
-    pub(crate) codex: crate::codex::Activity,
-    pub codex_project: Option<String>,
-    pub codex_all_sessions: bool,
-    pub codex_show_names: bool,
-    pub codex_check: Option<&'static str>,
-    pub paused: bool,
-    pub last_agent: Option<String>,
-    pub last_event_in: Option<i64>,
-    /// 本次进程摄入的事件条数(诊断"适配器到底通没通")
-    pub events_ingested: u64,
-    pub active_project: String,
-    /// 胶囊当前态(idle/active/popup):排查"卡片进了队列但看不见"时的第一手线索
-    pub capsule_state: String,
-    pub cards_created: u64,
-    pub answers: u64,
-    pub unsatisfied: u64,
-    /// 当日 LLM 出稿 / 模板兜底 的分账。卡片数相同,含义完全不同:
-    /// 前者说明闭环在工作,后者说明契约或传输坏了而界面上一切"正常"
-    pub cards_llm: u64,
-    pub cards_template: u64,
-    pub cards_evidence: u64,
-    pub today_answer_rate: f64,
-    pub total: StatsTotals,
-    pub batched: usize,
-}
-
-/// 回答率(0–100,分母为 0 时记 0)
-fn answer_rate(answers: u64, cards: u64) -> f64 {
-    if cards == 0 {
-        0.0
-    } else {
-        answers as f64 * 100.0 / cards as f64
-    }
-}
-
-/// 运行统计(设置面板诊断:适配器是否在打通 + §1.5 成功度量本地埋点)
-#[tauri::command]
-pub fn stats_info(state: tauri::State<'_, Arc<AppState>>) -> StatsInfo {
-    let mut core = state.core.blocking_lock();
-    // 读取时顺带跨日归并(避免隔夜仍显示昨日"当日"计数)
-    let rolled = core.stats.date != local_date();
-    core.stats.roll_to_today();
-    if rolled {
-        let _ = std::fs::write(
-            state.data_dir.join("stats.json"),
-            serde_json::to_string(&core.stats).unwrap_or_default(),
-        );
-    }
-    // 活动项目路径:取该项目窗口内最近事件的原始路径(内存中不单独存,故回查事件)
-    let last = core
-        .active_project
-        .as_ref()
-        .and_then(|key| core.projects.get(key))
-        .and_then(|live| live.events.back());
-    let s = &core.stats;
-    StatsInfo {
-        codex: core.codex.clone(),
-        codex_project: core.settings.codex_project.clone(),
-        codex_all_sessions: core.settings.codex_all_sessions,
-        codex_show_names: core.settings.codex_show_names,
-        codex_check: crate::codex::last_check(&core),
-        paused: core.paused,
-        last_agent: last.map(|ev| crate::events::agent_family(&ev.emitter).to_owned()),
-        last_event_in: core.last_event_in,
-        events_ingested: core.events_ingested,
-        active_project: last.map(|e| e.project_path.clone()).unwrap_or_default(),
-        capsule_state: core.capsule_state.clone(),
-        cards_created: s.cards_created,
-        answers: s.answers,
-        unsatisfied: s.unsatisfied,
-        cards_llm: s.cards_llm,
-        cards_template: s.cards_template,
-        cards_evidence: s.cards_evidence,
-        today_answer_rate: answer_rate(s.answers, s.cards_created),
-        total: StatsTotals {
-            cards_created: s.total_cards_created,
-            answers: s.total_answers,
-            unsatisfied: s.total_unsatisfied,
-            answer_rate: answer_rate(s.total_answers, s.total_cards_created),
-            cards_llm: s.total_cards_llm,
-            cards_template: s.total_cards_template,
-            cards_evidence: s.total_cards_evidence,
-        },
-        batched: core.pending_batch.len(),
-    }
-}
+// 运行统计(设置面板诊断:适配器是否在打通 + §1.5 成功度量本地埋点)
+state_command!(stats_info -> StatsInfo, |state| {
+    let mut core = state.core.lock();
+    when!(core.stats.roll_to_today() => _ = write_json(state.data_dir.join("stats.json"), &core.stats));
+    core.stats_info()
+});
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn all_metrics_roll_once_and_keep_the_old_flat_wire_keys() {
+        let mut core = Core {
+            stats: Stats {
+                date: "old".into(),
+                cards_created: 10,
+                answers: 8,
+                unsatisfied: 3,
+                cards_llm: 4,
+                cards_template: 1,
+                cards_evidence: 5,
+                ..Default::default()
+            },
+            ..Core::default()
+        };
+        let today = serde_json::to_value(core.stats_info()).unwrap();
+        assert_eq!(today["todayAnswerRate"], 80.0);
+        assert!(core.stats.roll_to_today());
+        assert!(!core.stats.roll_to_today());
+        let rolled = serde_json::to_value(core.stats_info()).unwrap();
+        let on_disk = serde_json::to_value(&core.stats).unwrap();
+        assert_eq!(rolled["total"]["answerRate"], 80.0);
+        for key in ["cardsCreated", "answers", "unsatisfied", "cardsLlm", "cardsTemplate", "cardsEvidence"] {
+            assert_eq!(rolled[key], 0);
+            assert_eq!(rolled["total"][key], today[key]);
+            let disk_key = format!("total{}{}", key[..1].to_ascii_uppercase(), &key[1..]);
+            assert_eq!(on_disk[disk_key], today[key]);
+        }
+    }
+
+    #[test]
     fn project_key_unifies_path_spellings() {
         // 同一目录的不同写法必须落到同一个键,否则记忆会裂成两个项目
-        assert_eq!(
-            project_key(r"C:\repo\app"),
-            project_key("C:/repo/app"),
-            "分隔符差异必须归一"
-        );
-        assert_eq!(
-            project_key(r"C:\repo\app"),
-            project_key(r"C:\repo\app\"),
-            "尾部斜杠必须归一"
-        );
-        assert_eq!(
-            project_key(r"C:\repo\app"),
-            project_key("C:\\\\repo//app"),
-            "重复分隔符必须归一"
-        );
+        assert_eq!(project_key(r"C:\repo\app"), project_key("C:/repo/app"), "分隔符差异必须归一");
+        assert_eq!(project_key(r"C:\repo\app"), project_key(r"C:\repo\app\"), "尾部斜杠必须归一");
+        assert_eq!(project_key(r"C:\repo\app"), project_key("C:\\\\repo//app"), "重复分隔符必须归一");
         #[cfg(windows)]
-        assert_eq!(
-            project_key(r"C:\repo\app"),
-            project_key(r"c:/REPO/app"),
-            "Windows 路径大小写不敏感"
-        );
+        assert_eq!(project_key(r"C:\repo\app"), project_key(r"c:/REPO/app"), "Windows 路径大小写不敏感");
+    }
+
+    #[test]
+    fn normalization_preserves_root_and_uses_windows_ascii_rules_only() {
+        for path in ["/", "\\", "///", "/\\", "  \\\\  "] {
+            assert_eq!(normalize_project_path(path), "/");
+        }
+        let old = |p: &str| {
+            let mut s = p.trim().replace('\\', "/");
+            while s.contains("//") {
+                s = s.replace("//", "/");
+            }
+            while s.len() > 1 && s.ends_with('/') {
+                s.pop();
+            }
+            if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+        };
+        for path in ["", "C:\\", "C:/ /demo", "//share//ROOT", " /\\\\示例/A/Ö ", " .\\..\\path"] {
+            assert_eq!(normalize_project_path(path), old(path));
+        }
+    }
+
+    #[test]
+    fn reload_isolates_corrupt_snapshots_before_serving_any_events() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let folders = dir.path().join("projects");
+        let (broken, migrated, partial) = (project_key("broken"), project_key("legacy"), project_key("partial"));
+        for key in [&broken, &migrated, &partial] {
+            fs::create_dir_all(folders.join(key)).unwrap();
+            fs::write(folders.join(key).join(store::LEGACY_WORK_UNITS_FILE), "[]").unwrap();
+        }
+        for key in [&broken, &migrated] {
+            fs::write(folders.join(key).join(store::LEGACY_INSIGHTS_FILE), "[]").unwrap();
+        }
+        let bad = folders.join(&broken).join(store::COGNITION_FILE);
+        fs::write(&bad, "{truncated").unwrap();
+        for _ in 0..2 {
+            let (core, blocked) = load_persisted(dir.path()).unwrap();
+            assert_eq!(blocked, HashSet::from([broken.clone()]));
+            assert_eq!(fs::read_to_string(&bad).unwrap(), "{truncated");
+            assert!(store::load(&folders.join(&migrated), &migrated).unwrap().is_some());
+            assert!(store::load(&folders.join(&partial), &partial).unwrap().is_none());
+            assert!(core.projects.contains_key(&migrated) && core.projects.contains_key(&partial));
+            assert!(folders.join(&partial).join(store::LEGACY_WORK_UNITS_FILE).exists());
+        }
     }
 
     #[test]
     fn project_key_keeps_different_projects_apart() {
         assert_ne!(project_key(r"C:\repo\app"), project_key(r"C:\repo\other"));
         assert_eq!(normalize_project_path(""), "");
+    }
+
+    #[test]
+    fn logs_remain_bounded_and_keep_order_on_compaction() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("decisions");
+        let mut log = VecDeque::new();
+        for n in 0..5 {
+            if log.len() == 2 {
+                log.pop_front();
+            }
+            log.push_back(n);
+            append_log(&path, &log, 4).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "3\n4\n");
+        assert_eq!(recent::<i32>(path, 2), log);
+    }
+
+    #[test]
+    fn recover_mixed_queues_and_preserve_history_on_interrupted_writes() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
+        let card = |id: &str, status: &str, created_at: i64| {
+            serde_json::json!({
+                "id":id,"status":status,"createdAt":created_at,"type":"tips","severity":"info","text":"fixture",
+                "options":[],"theme":"t","refFiles":[],"refEventId":"test"
+            })
+        };
+        let now = 16000;
+        write_json(dir.join("history.json"), &[card("a", "answered", now)]).unwrap();
+        write_json(
+            dir.join("queue.json"),
+            &[
+                card("a", "pending", now),
+                card("b", "pending", now),
+                card("c", "read", now),
+                card("d", "pending", now - crate::queue::TTL_SECS - 1),
+            ],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let mut core = Core::empty(Settings::default());
+            restore_cards(&mut core, dir, now);
+            assert_eq!(core.queue.len(), 1);
+            assert_eq!(core.queue[0].id, "b");
+            assert_eq!(core.history.iter().map(|c| (&*c.id, &*c.status)).collect::<Vec<_>>(), vec![("a", "answered"), ("c", "read")]);
+            crate::queue::persist_queue(&core, dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn read_older_daily_totals_without_resetting_the_spent_budget() {
+        let b: DailyBudget = serde_json::from_str(r#"{"date":"2026-12-18","used":43}"#).unwrap();
+        assert_eq!((b.used, b.rejected), (43, 0));
+        let old: Stats = serde_json::from_value(serde_json::json!({
+           "date":"2001-01-01","cardsCreated":3,"answers":2,"unsatisfied":1,
+           "totalCardsCreated":10,"totalAnswers":9,"totalUnsatisfied":0
+        }))
+        .unwrap();
+        let mut stats = old;
+        stats.roll_to_today();
+        assert_eq!(stats.total_cards_created, 13);
+        assert_eq!(stats.total_answers, 11);
+        assert_eq!(stats.total_cards_evidence, 0);
+        assert_eq!(serde_json::to_value(stats).unwrap()["totalUnsatisfied"], 1);
     }
 
     #[test]
@@ -874,19 +560,13 @@ mod tests {
 
     #[test]
     fn cognition_only_project_remains_selectable_after_restart() {
-        assert_eq!(
-            select_active_project(None, Some((20, "cognition-project".into()))),
-            Some("cognition-project".into())
-        );
+        assert_eq!(select_active_project(None, Some((20, "cognition-project".into()))), Some("cognition-project".into()));
     }
 
     #[test]
     fn recent_event_takes_priority_over_snapshot_fallback() {
         assert_eq!(
-            select_active_project(
-                Some((10, "active-event-project".into())),
-                Some((99, "newer-snapshot-project".into())),
-            ),
+            select_active_project(Some((10, "active-event-project".into())), Some((99, "newer-snapshot-project".into())),),
             Some("active-event-project".into())
         );
     }

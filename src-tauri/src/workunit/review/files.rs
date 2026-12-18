@@ -1,49 +1,27 @@
 //! Bounded local comparison. Only regular, project-relative source files from
-//! the Git change list are eligible. No checkouts, external diffs or scripts.
-use super::super::{git::git_command, ChangeSet};
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, OpenOptions};
-use std::io::{self, Read};
-use std::process::Stdio;
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+//! the Git change list and same-base manifest rechecks are eligible.
+//! No checkouts, external diffs or scripts.
+use super::super::git::bounded;
+use crate::prelude::*;
 
 const MAX_FILES: usize = 96;
 const MAX_BYTES: usize = 256 * 1024;
 const TOTAL: usize = 4 * 1024 * 1024;
 
-pub(super) struct Pair {
-    pub path: String,
-    pub old: String,
-    pub new: String,
-}
+records! {value pub(super) struct Pair { pub path: String, pub old: String, pub new: String } }
 
-pub(super) fn displayable(path: &str) -> bool {
-    path.len() <= 384
-        && !path.contains(['\\', ':', '"'])
-        && !path.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        && !path.split('/').any(|s| {
-            matches!(s, "" | "." | "..")
-                || s.eq_ignore_ascii_case(".git")
-                || s.to_ascii_lowercase().starts_with(".env")
-        })
+queries! {
+    safe_part(s: &str) -> bool = !matches!(s, "" | "." | "..") && !s.eq_ignore_ascii_case(".git")
+        && !s.to_ascii_lowercase().starts_with(".env");
+    pub(super) displayable(path: &str) -> bool = path.len() <= 384 && !path.contains(['\\', ':', '"'])
+        && !path.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        && path.split('/').all(safe_part);
 }
 
 fn priority(path: &str) -> Option<u8> {
     let lower = path.to_ascii_lowercase();
-    if !displayable(path)
-        || lower.contains(".min.")
-        || lower.contains(".generated.")
-        || lower.contains("node_modules/")
-    {
-        return None;
-    }
-    let file = path.rsplit('/').next()?;
-    if matches!(file, "Cargo.toml" | "package.json") {
-        return Some(1);
-    }
+    return_if!(!displayable(path) || contains_any(&lower, &[".min.", ".generated.", "node_modules/"]), None);
+    return_if!(super::observations::publish_rule(path).is_some(), Some(1));
     match lower.rsplit_once('.')?.1 {
         "vue" | "jsx" | "tsx" | "svelte" | "html" => Some(0),
         "yml" | "yaml" if lower.starts_with(".github/workflows/") => Some(2),
@@ -52,63 +30,18 @@ fn priority(path: &str) -> Option<u8> {
     }
 }
 
-fn read(root: &Dir, path: &str) -> Option<String> {
-    let mut dir = root.try_clone().ok()?;
-    let mut parts = path.split('/').peekable();
-    while let Some(name) = parts.next() {
-        if parts.peek().is_some() {
-            match dir.open_dir_nofollow(name) {
-                Ok(child) => dir = child,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(String::new()),
-                Err(_) => return None,
-            }
-            // Do not descend into nested checkouts or submodules.
-            if dir.symlink_metadata(".git").is_ok() {
-                return None;
-            }
-            continue;
-        }
-        let meta = match dir.symlink_metadata(name) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(String::new()),
-            Err(_) => return None,
-        };
-        if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
-            return None;
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        let f = dir.open_with(name, &options).ok()?;
-        if !f.metadata().ok()?.is_file() {
-            return None;
-        }
-        let mut value = String::new();
-        f.take((MAX_BYTES + 1) as u64)
-            .read_to_string(&mut value)
-            .ok()?;
-        return (value.len() <= MAX_BYTES && !value.contains('\0')).then_some(value);
-    }
-    None
-}
-
 fn current(project: &str, paths: Vec<String>) -> Option<Vec<Pair>> {
     crate::codex::validate_project(project).ok()?;
-    let root = Dir::open_ambient_dir(project, cap_std::ambient_authority()).ok()?;
-    let mut remaining = TOTAL;
-    let mut result = vec![];
+    let (root, mut remaining, mut result) = (project::open(project).ok()?, TOTAL, vec![]);
     for path in paths {
-        let Some(new) = read(&root, &path) else {
-            continue;
+        let new = match project::read(&root, &path, MAX_BYTES) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(_) => continue,
         };
-        if new.len() > remaining {
-            break;
-        }
-        remaining -= new.len();
-        result.push(Pair {
-            path,
-            new,
-            old: String::new(),
-        });
+        let Some(left) = remaining.checked_sub(new.len()) else { break };
+        remaining = left;
+        result.push(Pair { path, new, old: String::new() });
     }
     Some(result)
 }
@@ -116,28 +49,9 @@ fn current(project: &str, paths: Vec<String>) -> Option<Vec<Pair>> {
 // The batch protocol returns raw blobs, never textconv or a repository's
 // clean/smudge filter output. Missing paths are new relative to HEAD.
 async fn originals(project: &str, base: &str, files: &[Pair]) -> Option<Vec<u8>> {
-    if !matches!(base.len(), 40 | 64) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let input: String = files
-        .iter()
-        .map(|f| format!("{base}:{}\n", f.path))
-        .collect();
-    let mut child = git_command(project, &["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdin = child.stdin.take()?;
-    let mut out = child.stdout.take()?.take((TOTAL + 1) as u64);
-    let mut buf = Vec::new();
-    let write = async move { stdin.write_all(input.as_bytes()).await };
-    tokio::try_join!(write, out.read_to_end(&mut buf)).ok()?;
-    if buf.len() > TOTAL || !child.wait().await.ok()?.success() {
-        return None;
-    }
-    Some(buf)
+    return_if!(!matches!(base.len(), 40 | 64) || !base.bytes().all(|b| b.is_ascii_hexdigit()), None);
+    let input: String = files.iter().map(|f| format!("{base}:{}\n", f.path)).collect();
+    bounded(project, &["cat-file", "--batch"], input.as_bytes(), TOTAL, 3).await
 }
 
 fn decode(mut data: &[u8], files: &mut [Pair]) -> Option<()> {
@@ -148,16 +62,9 @@ fn decode(mut data: &[u8], files: &mut [Pair]) -> Option<()> {
         if header.ends_with(" missing") {
             continue;
         }
-        let (_, len) = header.split_once(" blob ")?;
-        let len = len.parse::<usize>().ok()?;
-        if data.get(len) != Some(&b'\n') {
-            return None;
-        }
-        let content = &data[..len];
-        if let Some(old) = std::str::from_utf8(content)
-            .ok()
-            .filter(|s| len <= MAX_BYTES && !s.contains('\0'))
-        {
+        let len = header.split_once(" blob ")?.1.parse::<usize>().ok()?;
+        return_if!(data.get(len) != Some(&b'\n'), None);
+        if let Some(old) = std::str::from_utf8(&data[..len]).ok().filter(|s| len <= MAX_BYTES && !s.contains('\0')) {
             file.old = old.to_string();
         } else {
             file.new.clear(); // Unreadable before-image cannot prove an addition.
@@ -168,31 +75,24 @@ fn decode(mut data: &[u8], files: &mut [Pair]) -> Option<()> {
 }
 
 fn eligible(changes: &ChangeSet) -> Vec<String> {
-    let mut paths: Vec<_> = changes
-        .files
-        .iter()
-        .filter_map(|f| Some((priority(&f.path)?, f.path.clone())))
-        .collect();
-    paths.sort();
-    paths.into_iter().take(MAX_FILES).map(|(_, p)| p).collect()
+    changes.files.iter().filter_map(|f| Some((priority(&f.path)?, &f.path))).k_smallest(MAX_FILES).map(|(_, p)| p.clone()).collect()
 }
 
-pub(super) async fn load(project: &str, changes: &ChangeSet) -> Option<Vec<Pair>> {
-    let paths = eligible(changes);
+pub(super) async fn load(project: &str, changes: &ChangeSet, checks: &mut BTreeMap<String, bool>) -> Option<Vec<Pair>> {
+    return_if!(checks.is_empty() && (changes.files.is_empty() || changes.formatting_only), Some(vec![]));
+    checks.retain(|path, _| priority(path) == Some(1));
+    let mut paths = eligible(changes);
+    // Never displace a changed file. An unreported path alone is no proof.
+    let primary = changes.files.iter().map(|f| f.path.as_str()).collect::<HashSet<_>>();
+    paths.extend(checks.keys().filter(|p| !primary.contains(p.as_str())).take(MAX_FILES.saturating_sub(paths.len())).cloned());
     let owned = project.to_owned();
-    let mut files = tauri::async_runtime::spawn_blocking(move || current(&owned, paths))
-        .await
-        .ok()??;
-    if !files.is_empty() {
-        if let Some(base) = &changes.base_ref {
-            let blob =
-                tokio::time::timeout(Duration::from_secs(3), originals(project, base, &files))
-                    .await
-                    .ok()??;
-            decode(&blob, &mut files)?;
-        }
-    }
-    files.retain(|f| f.old != f.new);
+    let mut files = spawn_blocking(move || current(&owned, paths)).await.ok()??;
+    when!(let Some(base) = changes.base_ref.as_ref().filter(|_| !files.is_empty()) => decode(&originals(project, base, &files).await?, &mut files)?);
+    files.retain(|f| {
+        when!(let Some(done) = checks.get_mut(&f.path) =>
+            *done = !f.old.is_empty() && f.old.replace("\r\n", "\n") == f.new.replace("\r\n", "\n"));
+        primary.contains(f.path.as_str()) && !changes.formatting_only && f.old != f.new
+    });
     Some(files)
 }
 
@@ -200,17 +100,8 @@ pub(super) async fn load(project: &str, changes: &ChangeSet) -> Option<Vec<Pair>
 /// access to the user's working tree contents.
 #[cfg(test)]
 pub(super) async fn history(project: &str, changes: &ChangeSet) -> Option<Vec<Pair>> {
-    let mut files = eligible(changes)
-        .into_iter()
-        .map(|path| Pair {
-            path,
-            old: String::new(),
-            new: String::new(),
-        })
-        .collect::<Vec<_>>();
-    if files.is_empty() {
-        return Some(files);
-    }
+    let mut files = eligible(changes).into_iter().map(|path| Pair { path, old: String::new(), new: String::new() }).collect::<Vec<_>>();
+    return_if!(files.is_empty(), Some(files));
     let after = originals(project, changes.head_ref.as_deref()?, &files).await?;
     decode(&after, &mut files)?;
     for file in &mut files {
@@ -222,4 +113,45 @@ pub(super) async fn history(project: &str, changes: &ChangeSet) -> Option<Vec<Pa
     }
     files.retain(|f| f.old != f.new);
     Some(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_selection_matches_full_priority_order_even_at_the_cutoff() {
+        let file = |path| FileChange { path, ..Default::default() };
+        let mut changes = ChangeSet::default();
+        let names = [
+            "view.vue",
+            "package.json",
+            "Cargo.toml",
+            "action.rs",
+            "module.ts",
+            "unused.png",
+            "view.min.js",
+            "node_modules/other.js",
+            "bad/.env/x.ts",
+            "../escape.rs",
+            "work.generated.ts",
+            "card.tsx",
+        ];
+        for i in 0..4096 {
+            let path = match i % 16 {
+                0 => format!(".github/workflows/check-{i:04}.yml"),
+                1 => "duplicate.rs".into(),
+                n => format!("src/{:04}/{}", 4096 - i, names[n % names.len()]),
+            };
+            changes.files.push(file(path));
+            if matches!(i, 0 | 1 | 94..=98 | 191..=195 | 255 | 511 | 2047 | 4095) {
+                let mut all = changes.files.iter().filter_map(|f| Some((priority(&f.path)?, f.path.clone()))).collect_vec();
+                all.sort();
+                let expected = all.into_iter().take(MAX_FILES).map(|(_, path)| path).collect_vec();
+                assert_eq!(eligible(&changes), expected);
+                changes.files.reverse();
+                assert_eq!(eligible(&changes), expected);
+            }
+        }
+    }
 }

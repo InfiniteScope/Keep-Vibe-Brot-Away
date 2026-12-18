@@ -1,8 +1,8 @@
 # KVBA 文档导航
 
-> 状态：Current ｜ 受众：使用者、贡献者与维护者 ｜ 权威范围：文档分工与阅读入口 ｜ 最近核对：2026-11-08
+> 状态：Current ｜ 受众：使用者、贡献者与维护者 ｜ 权威范围：文档分工与阅读入口 ｜ 最近核对：2026-12-18
 
-本页回答两个问题：应该读哪份文档，以及内容冲突时以谁为准。
+这里维护桌面端和跨仓接口的说明。先按[仓库分工](../README.md#选对仓库)找到要修改的仓库。
 
 ## 按任务找文档
 
@@ -12,7 +12,8 @@
 | 接入 opencode、Claude Code、Codex 或 Trae | [适配器指南](adapters.md) |
 | 理解当前代码如何工作 | [当前架构](architecture.md) |
 | 查看已实现能力与已知限制 | [当前状态](status.md) |
-| 修改代码、运行检查、准备发布 | [工程指南](engineering.md) |
+| 检查共享文件或准备安卓联调样本 | [跨仓验证](engineering.md#跨仓验证) |
+| 修改桌面代码、运行检查、准备发布 | [工程指南](engineering.md) |
 | 理解 WorkUnit 中心架构为什么被采用 | [RFC-0003](rfcs/RFC-0003-workunit-cognition-ledger.md) |
 | 评审 QQ Bot、RSS 与 Obsidian 项目简报方案 | [RFC-0004（草案）](rfcs/RFC-0004-project-briefings.md) |
 | 回看早期规格和历史排障 | [初始规格](InitPrompt.md)、[复盘记录](复盘与工程约定.md) |
@@ -24,7 +25,8 @@
 | 内容 | 唯一真相源 | 其他文档如何引用 |
 |---|---|---|
 | 产品定位与快速开始 | `README.md` | 只链接，不复制安装步骤 |
-| 适配器安装与验证 | `docs/adapters.md` | 示例配置文件保留机器可用模板 |
+| 桌面 Codex 检测与旧路径迁移 | `docs/adapters.md` | 外部钩子的安装和配置示例随 `kvba-adapters` 维护 |
+| 安卓本机阅读和设备验证 | `kvba-android` 的 README | 桌面仓库保留配对、发布与[使用指南](briefings.md) |
 | 当前实现架构 | `docs/architecture.md` | RFC 只解释决策，不描述每日进度 |
 | 当前能力与限制 | `docs/status.md` | README 只保留摘要 |
 | 长期工程规则 | `docs/engineering.md` | 历史复盘保留事故证据 |
