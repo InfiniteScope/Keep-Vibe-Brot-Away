@@ -19,7 +19,6 @@ env:
   NODE_VERSION: "20"
 
 jobs:
-  # 前端:vue-tsc 类型检查 + vite 构建;顺带校验 Node 钩子脚本与配置模板
   frontend:
     name: 前端 (vue-tsc + vite build)
     runs-on: ubuntu-latest
@@ -34,42 +33,18 @@ jobs:
       - name: 安装依赖
         run: npm ci
 
-      - name: Node 钩子语法与配置模板校验
+      - name: 验证 Qoder 钩子、配置模板和执行证据
         run: |
-          node --check adapters/claude-code-hook/kvba-claude-hook.mjs
-          node --check adapters/codex-notify/kvba-codex-hook.mjs
           node --check adapters/qoder-hook/kvba-qoder-hook.mjs
           node --check adapters/qoder-hook/install-settings.mjs
-          node -e "for (const f of ['adapters/claude-code-hook/hooks.sample.json','adapters/qoder-hook/hooks.sample.json']) JSON.parse(require('fs').readFileSync(f,'utf8'))"
+          node -e "JSON.parse(require('fs').readFileSync('adapters/qoder-hook/hooks.sample.json','utf8'))"
           node -e "const {execFileSync}=require('child_process');const out=execFileSync(process.execPath,['adapters/qoder-hook/kvba-qoder-hook.mjs'],{input:JSON.stringify({hook_event_name:'PostToolUse',session_id:'ci',cwd:process.cwd(),tool_name:'Bash',tool_input:{command:'cargo test'},tool_response:'',transcript_path:'adapters/qoder-hook/fixtures/transcript.jsonl'}),env:{...process.env,KVBA_HOOK_DRY_RUN:'1'}}).toString();const ev=JSON.parse(out);if(ev.execution?.exitCode!==1||ev.execution?.resultSource!=='transcript')throw new Error('execution evidence missing');"
 
       - name: 类型检查与构建
         run: npm run build
 
-  # opencode 插件是独立于前端的 TS 产物,单独给出信号
-  opencode-plugin:
-    name: opencode 插件类型检查
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-
-      - name: 安装类型依赖
-        run: npm install --no-save --no-audit --no-fund typescript@5.7.3 @types/node@22 "@opencode-ai/plugin@^1"
-
-      - name: tsc --noEmit
-        run: >
-          npx tsc --noEmit --strict --skipLibCheck
-          --target es2022 --module esnext --moduleResolution bundler
-          --types node adapters/opencode-plugin/kvba-plugin.ts
-
-  # Rust:主程序 + claude-code 适配器,三平台
   rust:
-    name: Rust (核心 + 适配器 / ${{ matrix.os }})
+    name: Rust (桌面端 / ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -93,9 +68,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            src-tauri
-            adapters/claude-code
+          workspaces: src-tauri
 
       - name: cargo fmt --check
         working-directory: src-tauri
@@ -109,15 +82,7 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked
 
-      - name: cargo fmt --check — claude-code 适配器
-        working-directory: adapters/claude-code
-        run: cargo fmt --all --check
-
-      - name: clippy — claude-code 适配器
-        working-directory: adapters/claude-code
-        run: cargo clippy --all-targets --locked -- -D warnings
-
-      - name: 单元测试 — claude-code 适配器
-        working-directory: adapters/claude-code
-        run: cargo test --locked
-
+      - name: Codex 本地接入与 Tauri 发卡通知
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        run: cargo test --locked --lib codex::tests::windows_repository_to_card -- --ignored --exact

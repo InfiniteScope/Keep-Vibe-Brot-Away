@@ -2,112 +2,89 @@
 //!
 //! secrets.enc 结构(JSON):{ salt, nonce, data } 其中 data = AES-GCM(keys_json)
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use crate::prelude::*;
 
-use aes_gcm::aead::rand_core::RngCore;
-use aes_gcm::aead::{Aead, KeyInit, OsRng};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
-use hkdf::Hkdf;
-use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use aes_gcm::Aes256Gcm;
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use rand::RngCore;
 
-const SALT_LEN: usize = 16;
-const NONCE_LEN: usize = 12;
+const SECRETS: &[u8] = b"kvba-v2-secrets";
 
 pub const PROVIDERS: &[&str] = &["openai", "google", "anthropic"];
 
-/// 机器指纹:Windows 用 MachineGuid,macOS 用 IOPlatformUUID,Linux 用 /etc/machine-id
-pub fn machine_id() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        use winreg::enums::HKEY_LOCAL_MACHINE;
-        use winreg::RegKey;
-        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-        if let Ok(val) = hklm.open_subkey("SOFTWARE\\Microsoft\\Cryptography") {
-            if let Ok(guid) = val.get_value::<String, _>("MachineGuid") {
-                return guid;
-            }
-        }
-        // 兜底:基于环境+架构的指纹(质量较低但可用)
-        format!(
-            "{}-{:?}",
-            std::env::var("COMPUTERNAME").unwrap_or_default(),
-            std::env::consts::ARCH
-        )
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // IOPlatformUUID(ioreg);失败回退 hostname
-        if let Ok(out) = std::process::Command::new("ioreg")
-            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-            .output()
-        {
-            let s = String::from_utf8_lossy(&out.stdout);
-            if let Some(pos) = s.find("IOPlatformUUID") {
-                // 形如: IOPlatformUUID = "XXXXXXXX-XXXX-…"
-                if let Some(v) = s[pos..].split('"').nth(1) {
-                    return v.to_string();
-                }
-            }
-        }
-        std::fs::read_to_string("/etc/hostname").unwrap_or_else(|_| "mac-unknown".into())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let id = std::fs::read_to_string("/etc/machine-id")
-            .or_else(|_| std::fs::read_to_string("/var/lib/dbus/machine-id"))
-            .unwrap_or_else(|_| "linux-unknown".into());
-        id.trim().to_string()
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    {
-        "unknown".into()
-    }
+// In quoted ioreg keys the first pair of adjacent quotes straddles '='.
+// Keep the old extraction only for authenticating previously saved envelopes.
+#[cfg(any(test, target_os = "macos"))]
+fn platform_uuid(text: &str) -> Option<(String, Option<String>)> {
+    let tail = text.split_once("IOPlatformUUID")?.1.lines().next()?;
+    let current = tail.split_once('=')?.1.split('"').nth(1)?.trim();
+    (!current.is_empty()).then(|| (current.into(), tail.split('"').nth(1).filter(|v| *v != current).map(str::to_owned)))
 }
 
-/// HKDF-SHA256(machine_id, salt) → 32 字节 AES 密钥
-pub fn derive_key(machine_id: &str, salt: &[u8]) -> [u8; 32] {
-    let hk = Hkdf::<Sha256>::new(Some(salt), machine_id.as_bytes());
-    let mut key = [0u8; 32];
-    hk.expand(b"kvba-v2-secrets", &mut key)
-        .expect("HKDF 不能失败");
+fn binding() -> (String, Option<String>) {
+    #[cfg(windows)]
+    let id = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey("SOFTWARE\\Microsoft\\Cryptography")
+        .and_then(|k| k.get_value("MachineGuid"))
+        .unwrap_or_else(|_| format!("{}-{:?}", std::env::var("COMPUTERNAME").unwrap_or_default(), std::env::consts::ARCH));
+    #[cfg(target_os = "macos")]
+    let id = {
+        if let Ok(out) = std::process::Command::new("ioreg").args(["-rd1", "-c", "IOPlatformExpertDevice"]).output()
+            && let Some(ids) = platform_uuid(&String::from_utf8_lossy(&out.stdout))
+        {
+            return ids;
+        }
+        std::fs::read_to_string("/etc/hostname").unwrap_or_else(|_| "mac-unknown".into())
+    };
+    #[cfg(target_os = "linux")]
+    let id = std::fs::read_to_string("/etc/machine-id")
+        .or_else(|_| std::fs::read_to_string("/var/lib/dbus/machine-id"))
+        .unwrap_or_else(|_| "linux-unknown".into())
+        .trim()
+        .to_owned();
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    let id = "unknown".into();
+    (id, None)
+}
+
+queries! { pub machine_id() -> String = binding().0; }
+
+fn expand(id: &str, salt: &[u8], usage: &[u8]) -> [u8; 32] {
+    let mut key = [0; 32];
+    hkdf::Hkdf::<sha2::Sha256>::new(Some(salt), id.as_bytes()).expand(usage, &mut key).expect("HKDF 32 bytes");
     key
 }
 
-#[derive(Serialize, Deserialize, Default, Clone)]
-pub struct KeysFile {
-    #[serde(default)]
-    pub keys: HashMap<String, String>,
+queries! { pub derive_key(machine_id: &str, salt: &[u8]) -> [u8; 32] = expand(machine_id, salt, SECRETS); }
+
+pub(crate) fn random<const N: usize>() -> Result<[u8; N], &'static str> {
+    let mut bytes = [0; N];
+    rand::rngs::OsRng.try_fill_bytes(&mut bytes).map_err(|_| "无法生成安全凭证。")?;
+    Ok(bytes)
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct SecretEnvelope {
-    pub salt: String,
-    pub nonce: String,
-    pub data: String,
-}
+records! { sealed derive(Clone, PartialEq, Eq) pub(crate) struct Wrapped { salt: [u8; 16], nonce: [u8; 12], pub ciphertext: Vec<u8> } }
 
-/// 十六进制编解码(secrets.enc 以 JSON 存放,故需可打印编码)
-fn hex_encode(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{:02x}", x)).collect()
-}
-
-// 取模写法保持 README 声明的 Rust 1.77 下限(is_multiple_of 需 1.87+)
-#[allow(clippy::manual_is_multiple_of)]
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
-        return None;
+impl Wrapped {
+    pub(crate) fn seal(usage: &[u8], aad: &str, msg: &[u8]) -> Result<Self, &'static str> {
+        let (salt, nonce) = (random::<16>()?, random::<12>()?);
+        let cipher = Aes256Gcm::new(&expand(&machine_id(), &salt, usage).into());
+        let ciphertext = cipher.encrypt((&nonce).into(), Payload { msg, aad: aad.as_bytes() }).map_err(|_| "本机加密失败。")?;
+        Ok(Self { salt, nonce, ciphertext })
     }
-    (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
-        .collect()
+
+    pub(crate) fn open(&self, usage: &[u8], aad: &str) -> Option<Vec<u8>> {
+        let (id, legacy) = binding();
+        std::iter::once(id).chain(legacy).find_map(|machine| {
+            let cipher = Aes256Gcm::new(&expand(&machine, &self.salt, usage).into());
+            cipher.decrypt((&self.nonce).into(), Payload { msg: &self.ciphertext, aad: aad.as_bytes() }).ok()
+        })
+    }
 }
 
-fn random_bytes<const N: usize>() -> [u8; N] {
-    let mut b = [0u8; N];
-    OsRng.fill_bytes(&mut b);
-    b
+records! { stored
+    #[derive(Default, Clone)] pub struct KeysFile { #[serde(default)] pub keys: HashMap<String, String> }
+    pub struct SecretEnvelope { pub salt: String, pub nonce: String, pub data: String }
 }
 
 /// 密钥环:负责加密读写 dataDir/secrets.enc
@@ -116,63 +93,33 @@ pub struct Keyring {
 }
 
 impl Keyring {
-    pub fn new(data_dir: &std::path::Path) -> Self {
-        Self {
-            path: data_dir.join("secrets.enc"),
-        }
-    }
+    queries! { pub new(data_dir: &Path) -> Self = Self { path: data_dir.join("secrets.enc") }; }
 
     /// 加密并写盘(生成新 salt/nonce)
     pub fn save(&self, keys: &KeysFile) -> anyhow::Result<()> {
-        let machine = machine_id();
-        let salt = random_bytes::<SALT_LEN>();
-        let nonce = random_bytes::<NONCE_LEN>();
-        let key = derive_key(&machine, &salt);
-
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
-        let plain = serde_json::to_vec(keys)?;
-        let ct = cipher
-            .encrypt(Nonce::from_slice(&nonce), plain.as_slice())
-            .map_err(|_| anyhow::anyhow!("AES-GCM 加密失败"))?;
-
-        let env = SecretEnvelope {
-            salt: hex_encode(&salt),
-            nonce: hex_encode(&nonce),
-            data: hex_encode(&ct),
-        };
-        std::fs::write(&self.path, serde_json::to_string(&env)?)?;
-        Ok(())
+        let Wrapped { salt, nonce, ciphertext } = Wrapped::seal(SECRETS, "", &serde_json::to_vec(keys)?).map_err(anyhow::Error::msg)?;
+        let env = SecretEnvelope { salt: hex::encode(salt), nonce: hex::encode(nonce), data: hex::encode(ciphertext) };
+        crate::state::write_json(&self.path, &env)
     }
 
     fn decrypt(&self) -> Option<KeysFile> {
-        let raw = std::fs::read_to_string(&self.path).ok()?;
-        let env: SecretEnvelope = serde_json::from_str(&raw).ok()?;
-        let salt = hex_decode(&env.salt)?;
-        let nonce = hex_decode(&env.nonce)?;
-        let data = hex_decode(&env.data)?;
-        let key = derive_key(&machine_id(), &salt);
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
-        let plain = cipher
-            .decrypt(Nonce::from_slice(&nonce), data.as_slice())
-            .ok()?;
-        serde_json::from_slice::<KeysFile>(&plain).ok()
+        let env: SecretEnvelope = crate::state::read_json(&self.path)?;
+        let (salt, nonce) = (hex::decode(env.salt).ok()?.try_into().ok()?, hex::decode(env.nonce).ok()?.try_into().ok()?);
+        serde_json::from_slice(&Wrapped { salt, nonce, ciphertext: hex::decode(env.data).ok()? }.open(SECRETS, "")?).ok()
     }
 
-    pub fn load(&self) -> KeysFile {
-        self.decrypt().unwrap_or_default()
-    }
-
-    pub fn get(&self, provider: &str) -> Option<String> {
-        self.load()
-            .keys
-            .get(provider)
-            .filter(|v| !v.is_empty())
-            .cloned()
+    queries! {
+        pub load(&self) -> KeysFile = self.decrypt().unwrap_or_default();
+        pub get(&self, provider: &str) -> Option<String> = self.load().keys.get(provider).filter(|v| !v.is_empty()).cloned();
     }
 
     /// 写入 / 清空(key 为空即删除条目)某个 provider 的密钥
     pub fn set(&self, provider: &str, key: &str) -> anyhow::Result<()> {
-        let mut keys = self.load();
+        let mut keys = if self.path.try_exists()? {
+            self.decrypt().ok_or_else(|| anyhow::anyhow!("无法读取原密钥文件，已保留原文件。"))?
+        } else {
+            KeysFile::default()
+        };
         if key.is_empty() {
             keys.keys.remove(provider);
         } else {
@@ -183,35 +130,68 @@ impl Keyring {
 
     /// 返回"已配 key 的 provider" 列表(不泄漏密钥本体)
     pub fn present_providers(&self) -> Vec<String> {
-        self.load()
-            .keys
-            .iter()
-            .filter(|(_, v)| !v.is_empty())
-            .map(|(k, _)| k.clone())
-            .collect()
+        self.load().keys.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| k.clone()).collect()
     }
 }
 
 /// 设置面板保存密钥(留空 = 清除该 provider 的密钥)
 #[tauri::command]
-pub fn secrets_put(
-    state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>,
-    provider: String,
-    key: String,
-) -> Result<(), String> {
-    if !PROVIDERS.contains(&provider.as_str()) {
-        return Err(format!("不支持的 provider:{provider}"));
-    }
-    let ring = Keyring::new(&state.data_dir);
-    ring.set(&provider, key.trim())
-        .map_err(|e| format!("写入失败:{e}"))
+pub fn secrets_put(state: App<'_>, provider: String, key: String) -> Result<(), String> {
+    reject_if!(!PROVIDERS.contains(&provider.as_str()), format!("不支持的 provider:{provider}"));
+    Keyring::new(&state.data_dir).set(&provider, key.trim()).map_err(|e| format!("写入失败:{e}"))
 }
 
-/// 测试是否已配置 provider(用于设置面板显示,不返回密钥)
-#[tauri::command]
-pub fn secrets_test(
-    state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>,
-) -> Vec<String> {
-    let ring = Keyring::new(&state.data_dir);
-    ring.present_providers()
+// 测试是否已配置 provider(用于设置面板显示,不返回密钥)
+state_command!(secrets_test -> Vec<String>, |s| Keyring::new(&s.data_dir).present_providers());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ioreg_identity_uses_the_value_not_the_space_between_quotes() {
+        let sample = r#""IOPlatformUUID" = "0000-ABCD""#;
+        assert_eq!(platform_uuid(sample), Some(("0000-ABCD".into(), Some(" = ".into()))));
+        assert_eq!(platform_uuid(r#"IOPlatformUUID = "0000-ABCD""#), Some(("0000-ABCD".into(), None)));
+        assert_eq!(platform_uuid("IOPlatformUUID\nunrelated = \"id\""), None);
+    }
+
+    #[test]
+    fn previous_formats_remain_readable_and_cannot_cross_purposes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Keyring::new(dir.path());
+        let mut key = [0; 32];
+        let salt = [5; 16];
+        let nonce = [7; 12];
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), machine_id().as_bytes()).expand(b"kvba-v2-secrets", &mut key).unwrap();
+        let json = br#"{"keys":{"openai":"fixture"}}"#;
+        let data = Aes256Gcm::new(&key.into()).encrypt((&nonce).into(), json.as_slice()).unwrap();
+        let env = SecretEnvelope { salt: hex::encode(salt), nonce: hex::encode(nonce), data: hex::encode(&data) };
+        crate::state::write_json(&ring.path, &env).unwrap();
+        assert_eq!(ring.get("openai").unwrap(), "fixture");
+        let envelope = Wrapped { salt, nonce, ciphertext: data };
+        assert!(envelope.open(b"kvba.pages.local.v1", "").is_none());
+        assert!(envelope.open(SECRETS, "unrelated").is_none());
+        ring.set("google", "test").unwrap();
+        assert_eq!(ring.get("openai").unwrap(), "fixture");
+    }
+    #[test]
+    fn old_envelope_roundtrips_and_damaged_keys_are_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Keyring::new(dir.path());
+        ring.set("openai", "sample-a").unwrap();
+        ring.set("google", "sample-b").unwrap();
+        ring.set("openai", "").unwrap();
+        assert_eq!(ring.present_providers(), vec!["google"]);
+        assert_eq!(ring.get("google").as_deref(), Some("sample-b"));
+        let mut file: SecretEnvelope = crate::state::read_json(&ring.path).unwrap();
+        for nonce in ["00", "a中"] {
+            file.nonce = nonce.into();
+            let previous = serde_json::to_vec(&file).unwrap();
+            std::fs::write(&ring.path, &previous).unwrap();
+            assert!(ring.get("google").is_none());
+            assert!(ring.set("google", "fake").is_err());
+            assert_eq!(std::fs::read(&ring.path).unwrap(), previous);
+        }
+    }
 }

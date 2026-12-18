@@ -2,7 +2,7 @@
 name = "kvba"
 version = "0.2.0"
 description = "Keep-Vibe-Brot-Away - 项目伴读:在 VibeCoding 间隙递知识、抛问题"
-edition = "2021"
+edition = "2024"
 
 [lib]
 name = "kvba_lib"
@@ -19,20 +19,40 @@ tauri-plugin-log = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 tokio = { version = "1", features = ["full"] }
+tokio-util = {version = "0.7", features = ["io", "codec"] }
 axum = "0.8"
 reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
 uuid = { version = "1", features = ["v4"] }
 anyhow = "1"
+thiserror = "2"
+hex = "0.4"
 log = "0.4"
 blake3 = "1"
 sha2 = "0.10"
 hkdf = "0.12"
 aes-gcm = "0.10"
 rand = "0.8"
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+cap-std = "4"
+cap-fs-ext = "4"
+base64 = "0.22"
+subtle = "2"
+qrcodegen = "1.8"
+quick-xml = "0.41"
+dom_query = "0.27"
+bumpalo = "3"
+proc-macro2 = "1"
 futures-util = "0.3"
+parking_lot = "0.12"
+itertools = "0.13"
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
