@@ -2,6 +2,7 @@
 
 use crate::codex::Connection;
 use crate::prelude::*;
+use crate::project_state::storage;
 use crate::workunit::{CompletedWorkUnit, git};
 
 records! { local #[derive(Copy, PartialEq, Eq)] pub enum AutomaticRoute { WorkUnit, LegacyWatcher, AwaitBoundary } }
@@ -59,24 +60,32 @@ async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, link:
         review::finish(&path, &mut unit, prior.as_ref(), start).await;
     }
     let insights = crate::insight::analyze(&unit, &source_events);
-    let snapshot = {
-        let mut core = state.core.lock();
+    let writer = storage::writer(state, &key).await;
+    // The directory can change while Git is being read. Keep this entire
+    // attempt private until it is still authorized and ready to publish.
+    let mut snapshot = {
+        let core = state.core.lock();
         return_if!(!connected(&core));
-        let live = core.projects.entry(key.clone()).or_default();
-        return_if!(!live.record(&unit, &insights));
-        let blocked = state.cognition_blocked.contains(&key);
-        (!blocked).then(|| live.snapshot(&key))
+        let Some(snapshot) = stage_turn(&core.projects[&key], &key, &unit, &insights) else { return };
+        snapshot
     };
-    if let Some(snapshot) = snapshot {
-        let dir = state.project_dir(&path);
-        match store::save(&dir, &key, &snapshot) {
-            Ok(_) => state.briefings.schedule(&key, dir, std::iter::empty()),
-            Err(e @ store::CognitionStoreError::Durability { .. }) => log::error!("快照已更新，断电后是否保留尚未确认。{e}"),
-            Err(e) => log::error!("本轮认知产物仅保留在内存。{e}"),
+    if local {
+        let segment = snapshot.project.timeline.segment;
+        snapshot.update_inventory(&path, true).await;
+        if !connected(&state.core.lock()) {
+            return;
         }
-    } else {
-        log::error!("项目 {key} 的认知快照此前加载失败，本轮仅保留在内存。请先备份并修复 cognition.json");
+        if segment != snapshot.project.timeline.segment {
+            snapshot.project.timeline.observe(&unit, snapshot.project.revision);
+        }
     }
+    snapshot.changed(now_ts());
+    match storage::write(state, snapshot, true).await {
+        Ok(true) => state.briefings.schedule(&key, state.project_dir(&path), std::iter::empty()),
+        Ok(false) => log::error!("项目 {key} 的新证据暂时仅保留在本机内存。请先备份并修复 cognition.json"),
+        Err(e) => log::error!("无法更新项目快照。{e}"),
+    }
+    drop(writer);
     emit(&state.app, "workunit:completed", &unit);
     insights.iter().for_each(|i| emit(&state.app, "insight:new", i));
     if let Some(primary) = crate::insight::primary(&insights) {
@@ -85,6 +94,16 @@ async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, link:
     } else {
         log::info!("WorkUnit 已收口但无可投递证据:id={}", unit.id);
     }
+}
+
+fn stage_turn(live: &ProjectLive, key: &str, unit: &WorkUnit, insights: &[Insight]) -> Option<store::CognitionSnapshot> {
+    let mut staged = ProjectLive {
+        work_units: live.work_units.clone(),
+        insights: live.insights.clone(),
+        project: live.project.clone(),
+        ..Default::default()
+    };
+    staged.record(unit, insights).then(|| staged.snapshot(key))
 }
 
 state_command!(work_units_list -> Vec<WorkUnit>, |state| state.core.lock().active().map(|p| p.work_units.iter().rev().cloned().collect()).unwrap_or_default());
@@ -175,5 +194,21 @@ mod tests {
         assert_eq!(units[1].events, ["check-1", "end-1"]);
         assert_eq!(units[0].tests[0].status, workunit::TestStatus::Failed);
         assert_eq!(units[1].tests[0].status, workunit::TestStatus::Passed);
+        // Simulate a disconnect during inventory collection, after staging a
+        // third turn. Dropping that attempt must not affect the next read.
+        let key = project_key(path);
+        let mut third = units[1].clone();
+        third.id = "wu_ffffffffffffffff".into();
+        third.end_at += 1;
+        let staged = stage_turn(&state.core.lock().projects[&key], &key, &third, &[]).unwrap();
+        assert_eq!(staged.work_units.len(), 3);
+        state.core.lock().settings.codex_project = None;
+        drop(staged);
+        let core = state.core.lock();
+        let live = &core.projects[&key];
+        assert_eq!(live.work_units.len(), 2);
+        assert_eq!(live.project, saved.project);
+        assert!(!live.unsaved);
+        assert_eq!(live.persisted_id.as_deref(), Some(saved.snapshot_id.as_str()));
     }
 }

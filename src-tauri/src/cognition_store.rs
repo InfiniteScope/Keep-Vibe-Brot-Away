@@ -1,13 +1,13 @@
 //! Crash-safe persistence for the WorkUnit/Insight cognition ledger.
 //!
-//! The two collections are stored in one snapshot so a process crash can
-//! never expose a new WorkUnit list with an old Insight list (or vice versa).
+//! Work units, insights and the project timeline are one atomic snapshot.
+//! v3 keeps v2 binaries from silently discarding decisions and acknowledgements.
 
 use crate::prelude::*;
 use std::io::Write;
 
 pub const COGNITION_FILE: &str = "cognition.json";
-pub const COGNITION_SCHEMA_VERSION: u32 = 2;
+pub const COGNITION_SCHEMA_VERSION: u32 = 3;
 pub const LEGACY_WORK_UNITS_FILE: &str = "work-units.json";
 pub const LEGACY_INSIGHTS_FILE: &str = "insights.json";
 
@@ -63,8 +63,12 @@ queries! { in CognitionStoreError;
 /// Missing files are normal on first run. Invalid JSON and permission errors must
 /// remain distinguishable so that a damaged ledger cannot be silently replaced.
 pub(crate) fn read_optional<T: serde::de::DeserializeOwned>(path: &Path) -> StoreResult<Option<T>> {
+    read_bytes(path)?.map(|bytes| serde_json::from_slice(&bytes).map_err(|e| CognitionStoreError::json("decode", path, e))).transpose()
+}
+
+fn read_bytes(path: &Path) -> StoreResult<Option<Vec<u8>>> {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| CognitionStoreError::json("decode", path, e)),
+        Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(CognitionStoreError::io("read", path, e)),
     }
@@ -79,25 +83,72 @@ pub(crate) fn restore(dir: &Path, key: &str) -> StoreResult<Option<CognitionSnap
     read_snapshot(dir, key, true)
 }
 
-fn read_snapshot(dir: &Path, key: &str, migrate: bool) -> StoreResult<Option<CognitionSnapshot>> {
-    let path = dir.join(COGNITION_FILE);
-    let Some(mut snapshot): Option<CognitionSnapshot> = read_optional(&path)? else { return Ok(None) };
-    let upgrade = snapshot.schema_version == 1;
-    if upgrade {
+// Check the schema before applying any serde defaults. Some fields may be
+// explicitly null, but silently losing them would discard a reader position
+// or a compaction boundary. IgnoredAny checks their presence without building
+// another copy of the (potentially large) work units or project state.
+records! { input
+    struct Header {
+        #[serde(rename="schemaVersion")] version:u32,
+        project: Option<ProjectFields>,
+    }
+    struct ProjectFields {
+        #[serde(rename="cursor")] _cursor:serde::de::IgnoredAny,
+        #[serde(rename="coveredSince")] _since:serde::de::IgnoredAny,
+        timeline:Option<TimelineFields>,
+    }
+    struct TimelineFields {
+        #[serde(rename="inventory")] _inventory:serde::de::IgnoredAny,
+        #[serde(rename="acknowledged")] _ack:serde::de::IgnoredAny,
+        #[serde(rename="acknowledgedAt")] _at:serde::de::IgnoredAny,
+        #[serde(rename="expiredAccepts")] expired_accepts:Option<serde::de::IgnoredAny>,
+    }
+}
+
+fn decode(path: &Path, key: &str, bytes: &[u8]) -> StoreResult<(u32, CognitionSnapshot)> {
+    let error = |e| CognitionStoreError::json("decode", path, e);
+    let Header { version, project } = serde_json::from_slice(bytes).map_err(error)?;
+    let supported = COGNITION_SCHEMA_VERSION;
+    reject_if!(!(1..=supported).contains(&version), CognitionStoreError::UnsupportedSchema { path: path.into(), found: version, supported });
+    let timeline = project.as_ref().and_then(|p| p.timeline.as_ref());
+    reject_if!(
+        (version == 1) != project.is_none() || (version == supported && timeline.is_none_or(|t| t.expired_accepts.is_none())),
+        CognitionStoreError::InvalidState { path: path.into() }
+    );
+    let mut snapshot: CognitionSnapshot = serde_json::from_slice(bytes).map_err(error)?;
+    if version == 1 {
         snapshot.project = ProjectState::from_window(key, &snapshot.work_units);
         snapshot.project.migrated = true;
-        snapshot.schema_version = COGNITION_SCHEMA_VERSION;
+    } else if version == 2 && timeline.is_none() {
+        // v2 already knows about the compacted prefix. Rebuild only the
+        // window's timeline and keep its cursor, checks and revision intact.
+        let window = ProjectState::from_window(key, &snapshot.work_units);
+        let offset = snapshot.project.revision.saturating_sub(window.revision);
+        snapshot.project.timeline = window.timeline;
+        for version in snapshot.project.timeline.unit_versions.values_mut() {
+            *version += offset;
+        }
     }
-    validate_snapshot(&path, key, &snapshot)?;
-    if upgrade && migrate {
-        let original = fs::read(&path).map_err(|e| CognitionStoreError::io("backup", &path, e))?;
-        let backup = dir.join(format!("cognition.v1-{}.json", short_id(&original, 16)));
+    snapshot.schema_version = supported;
+    validate_snapshot(path, key, &snapshot)?;
+    Ok((version, snapshot))
+}
+
+fn read_snapshot(dir: &Path, key: &str, migrate: bool) -> StoreResult<Option<CognitionSnapshot>> {
+    let path = dir.join(COGNITION_FILE);
+    let Some(original) = read_bytes(&path)? else { return Ok(None) };
+    let (version, snapshot) = decode(&path, key, &original)?;
+    if migrate && version != COGNITION_SCHEMA_VERSION {
+        let backup = dir.join(format!("cognition.v{version}-{}.json", short_id(&original, 16)));
         if !backup.try_exists().map_err(|e| CognitionStoreError::io("check backup", &backup, e))? {
             write_atomic(&backup, &original)?;
         }
         let copy = fs::read(&backup).map_err(|e| CognitionStoreError::io("verify backup", &backup, e))?;
         reject_if!(copy != original, CognitionStoreError::InvalidState { path: backup });
-        save(dir, key, &snapshot)?;
+        // A different process could have written a newer snapshot while
+        // the backup was being created. Never replace that revision.
+        reject_if!(read_bytes(&path)?.as_deref() != Some(original.as_slice()), CognitionStoreError::InvalidState { path });
+        replace_snapshot(dir, key, &snapshot)?;
     }
     Ok(Some(snapshot))
 }
@@ -116,8 +167,32 @@ pub fn load_legacy(project_dir: &Path) -> StoreResult<Option<LegacyArtifacts>> {
     Ok(Some(LegacyArtifacts { work_units, insights, work_units_present, insights_present }))
 }
 
-/// Persist one complete snapshot using a same-directory atomic replacement.
+/// Normal writes never perform a schema migration or overwrite a broken file.
+fn current_id(dir: &Path, key: &str) -> StoreResult<Option<String>> {
+    let path = dir.join(COGNITION_FILE);
+    let Some(bytes) = read_bytes(&path)? else { return Ok(None) };
+    let (version, snapshot) = decode(&path, key, &bytes)?;
+    reject_if!(version != COGNITION_SCHEMA_VERSION, CognitionStoreError::InvalidState { path });
+    Ok(Some(snapshot.snapshot_id))
+}
+
+/// Replace a complete snapshot when the caller exclusively owns the project.
+/// Concurrent writers must serialize commits and use [`save_if_current`]
+/// with the snapshot ID their updates were based on.
 pub fn save(project_dir: &Path, expected_project_key: &str, snapshot: &CognitionSnapshot) -> StoreResult<PathBuf> {
+    current_id(project_dir, expected_project_key)?;
+    replace_snapshot(project_dir, expected_project_key, snapshot)
+}
+
+/// Check the persisted ID while holding the project writer. Pass `None` for a
+/// first write. The ID check assumes callers share a writer lock. Only startup
+/// can replace an older schema.
+pub fn save_if_current(dir: &Path, key: &str, snapshot: &CognitionSnapshot, expected: Option<&str>) -> StoreResult<PathBuf> {
+    reject_if!(current_id(dir, key)?.as_deref() != expected, CognitionStoreError::InvalidState { path: dir.join(COGNITION_FILE) });
+    replace_snapshot(dir, key, snapshot)
+}
+
+fn replace_snapshot(project_dir: &Path, expected_project_key: &str, snapshot: &CognitionSnapshot) -> StoreResult<PathBuf> {
     fs::create_dir_all(project_dir).map_err(|error| CognitionStoreError::io("create directory for", project_dir, error))?;
     let target = project_dir.join(COGNITION_FILE);
     validate_snapshot(&target, expected_project_key, snapshot)?;
@@ -136,7 +211,7 @@ fn validate_snapshot(path: &Path, key: &str, s: &CognitionSnapshot) -> StoreResu
     let supported = COGNITION_SCHEMA_VERSION;
     reject_if!(s.schema_version != supported, UnsupportedSchema { path: path.into(), found: s.schema_version, supported });
     reject_if!(s.project_key != key, ProjectKeyMismatch { path: path.into(), expected: key.into(), found: s.project_key.clone() });
-    reject_if!(!s.project.valid(key), InvalidState { path: path.into() });
+    reject_if!(s.snapshot_id.trim().is_empty() || !s.project.valid(key), InvalidState { path: path.into() });
     Ok(())
 }
 
@@ -279,6 +354,145 @@ mod tests {
         old["schemaVersion"] = json!(1);
         old.as_object_mut().unwrap().remove("project");
         serde_json::to_vec_pretty(&old).unwrap()
+    }
+
+    fn old_v2() -> Value {
+        // v2 stored the execution scope in the key's digest. The display
+        // flag, alert metadata and independent reader timeline came later.
+        let mut failed = work_unit("wu_0000000000000001");
+        failed.project_id = "proj_project-a".into();
+        failed.tests.push(workunit::TestResult { name: "npm test".into(), status: TestStatus::Failed, evidence: "event-1".into() });
+        failed.executions.push(workunit::ExecutionRecord {
+            event_id: "event-1".into(),
+            command: "npm test".into(),
+            cwd: "C:/repo/web".into(),
+            exit_code: Some(1),
+            ..Default::default()
+        });
+        let mut latest = work_unit("wu_0000000000000066");
+        latest.project_id = failed.project_id.clone();
+        latest.end_at = 102;
+        let mut s = CognitionSnapshot::new("project-a", vec![latest], vec![]);
+        s.project.revision = 102;
+        s.project.covered_since = Some(2);
+        s.project.retire(&failed);
+        let mut old = serde_json::to_value(s).unwrap();
+        old["schemaVersion"] = json!(2);
+        old["project"].as_object_mut().unwrap().remove("timeline");
+        let group = &mut old["project"]["checks"]["groups"][0];
+        group.as_object_mut().unwrap().remove("topic");
+        group.as_object_mut().unwrap().remove("recurring");
+        group["original"][0].as_object_mut().unwrap().remove("scoped");
+        group["open"][0]["key"].as_object_mut().unwrap().remove("scoped");
+        old
+    }
+
+    #[test]
+    fn v2_retains_compacted_checks_cursor_and_real_revision() {
+        let dir = TestDir::new();
+        let path = dir.path().join(COGNITION_FILE);
+        let old = old_v2();
+        let bytes = serde_json::to_vec_pretty(&old).unwrap();
+        let backup = dir.path().join(format!("cognition.v2-{}.json", short_id(&bytes, 16)));
+        fs::write(&path, &bytes).unwrap();
+        let preview = load(dir.path(), "project-a").unwrap().unwrap();
+        assert_eq!(preview.schema_version, 3);
+        assert_eq!(preview.snapshot_id, old["snapshotId"]);
+        assert_eq!(preview.project.revision, 102);
+        assert_eq!(preview.project.covered_since, Some(2));
+        assert_eq!(serde_json::to_value(&preview.project.cursor).unwrap(), old["project"]["cursor"]);
+        assert_eq!(preview.project.timeline.updated, 102);
+        assert_eq!(preview.project.timeline.unit_versions["wu_0000000000000066"], 102);
+        assert_eq!(preview.unresolved().groups.len(), 1);
+        assert_eq!(preview.unresolved().groups[0].brief_id, old["project"]["checks"]["groups"][0]["briefId"]);
+        assert!(!preview.unresolved().groups[0].open[0].key.scoped);
+        assert!(!backup.exists());
+        assert!(save(dir.path(), "project-a", &preview).is_err());
+        assert!(save_if_current(dir.path(), "project-a", &preview, Some(&preview.snapshot_id)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::write(&backup, b"broken").unwrap();
+        assert!(restore(dir.path(), "project-a").is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::write(&backup, &bytes).unwrap();
+        assert_eq!(restore(dir.path(), "project-a").unwrap(), Some(preview.clone()));
+        assert_eq!(load(dir.path(), "project-a").unwrap(), Some(preview));
+        assert_eq!(fs::read(&backup).unwrap(), bytes);
+        let upgraded: Value = read_optional(&path).unwrap().unwrap();
+        assert_eq!(upgraded["schemaVersion"], 3);
+        assert!(upgraded["project"]["timeline"].is_object());
+    }
+
+    #[test]
+    fn v2_with_existing_timeline_keeps_explicit_decisions_acknowledgement_and_daily_samples() {
+        use crate::project_state::timeline::Checkpoint;
+        let dir = TestDir::new();
+        let mut s = snapshot("project-a", "test");
+        let point = Checkpoint { version: 1, at: 16, ..Default::default() };
+        s.project.timeline.acknowledged = Some(point.clone());
+        s.project.timeline.acknowledged_at = Some(18);
+        s.project.timeline.daily.push_back(point);
+        s.project.timeline.updated = 16;
+        s.project.timeline.decisions.push(
+            serde_json::from_value(json!({
+                "id":"decision-123456789012345678901234",
+                "entry":{"kind":"goal","text":"只在本机保留","reason":"","cost":""},
+                "at":15,"version":1,"segment":0
+            }))
+            .unwrap(),
+        );
+        let mut old = serde_json::to_value(&s).unwrap();
+        old["schemaVersion"] = json!(2);
+        let bytes = serde_json::to_vec(&old).unwrap();
+        let backup = dir.path().join(format!("cognition.v2-{}.json", short_id(&bytes, 16)));
+        fs::write(dir.path().join(COGNITION_FILE), &bytes).unwrap();
+        assert_eq!(restore(dir.path(), "project-a").unwrap(), Some(s.clone()));
+        assert_eq!(fs::read(&backup).unwrap(), bytes);
+        assert_eq!(restore(dir.path(), "project-a").unwrap(), Some(s));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn incomplete_v3_or_newer_files_cannot_be_restored_or_replaced_by_an_empty_snapshot() {
+        let dir = TestDir::new();
+        let path = dir.path().join(COGNITION_FILE);
+        let s = snapshot("project-a", "original");
+        let value = serde_json::to_value(&s).unwrap();
+        let mut cases = Vec::new();
+        for field in [
+            "/project",
+            "/snapshotId",
+            "/project/timeline",
+            "/project/cursor",
+            "/project/coveredSince",
+            "/project/checks",
+            "/project/timeline/decisions",
+            "/project/timeline/expiredAccepts",
+            "/project/timeline/acknowledged",
+            "/project/timeline/acknowledgedAt",
+            "/project/timeline/inventory",
+        ] {
+            let mut bad = value.clone();
+            let (parent, key) = field.rsplit_once('/').unwrap();
+            bad.pointer_mut(parent).unwrap().as_object_mut().unwrap().remove(key).unwrap();
+            cases.push(serde_json::to_vec(&bad).unwrap());
+        }
+        let mut future = value.clone();
+        future["schemaVersion"] = json!(4);
+        cases.push(serde_json::to_vec(&future).unwrap());
+        let mut mislabelled = value;
+        mislabelled["schemaVersion"] = json!(1);
+        cases.push(serde_json::to_vec(&mislabelled).unwrap());
+        cases.push(b"{broken".to_vec());
+        let empty = CognitionSnapshot::new("project-a", vec![], vec![]);
+        for bytes in cases {
+            fs::write(&path, &bytes).unwrap();
+            assert!(load(dir.path(), "project-a").is_err());
+            assert!(restore(dir.path(), "project-a").is_err());
+            assert!(save(dir.path(), "project-a", &empty).is_err());
+            assert!(save_if_current(dir.path(), "project-a", &empty, Some(&s.snapshot_id)).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]

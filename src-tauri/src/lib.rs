@@ -264,6 +264,7 @@ pub fn run() {
             settings { settings_get, settings_put }
             codex { codex_set_project }
             practice { practice_questions }
+            project_state { desktop::project_handoff, desktop::acknowledge_handoff, desktop::record_project_decision }
             workunit { review::review_worktree }
             briefing { briefing_projects, briefing_view, briefing_preview, briefing_apply, briefing_pair, briefing_query, briefing_qq }
             queue { queue_listen, queue_mark_read, queue_answer, queue_dismiss, queue_mute_theme }

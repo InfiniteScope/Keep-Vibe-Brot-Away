@@ -1,0 +1,239 @@
+//! Sample only a linked checkout. Keep names and content fingerprints local,
+//! never shell out to package scripts or follow a path supplied by a manifest.
+use super::capability::{Capability, Inventory};
+use crate::{codex, prelude::*, workunit::git};
+
+mod entries;
+mod qq;
+#[cfg(test)]
+pub(super) mod replay;
+mod targets;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod varied;
+
+const FILES: usize = 96;
+const BYTES: usize = 4 * 1024 * 1024;
+const PER_FILE: usize = 256 * 1024;
+const LIST_BYTES: usize = 1024 * 1024;
+const UNAVAILABLE: &str = "无法读取当前仓库的状态或候选文件清单。请检查 Git 和目录权限。";
+const CHANGED: &str = "扫描期间仓库发生变化，保留上一次的概览。请稍后刷新。";
+
+struct Source {
+    path: String,
+    text: String,
+}
+
+impl Source {
+    fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or_default()
+    }
+    fn line(&self, needle: &str) -> Option<usize> {
+        self.text.lines().position(|l| l.contains(needle)).map(|i| i + 1)
+    }
+    fn test(&self) -> bool {
+        let path = self.path.to_ascii_lowercase();
+        let name = self.name().to_ascii_lowercase();
+        path.split('/').any(|s| matches!(s, "test" | "tests" | "__tests__" | "spec" | "specs"))
+            || name.starts_with("test_")
+            || matches!(name.as_str(), "tests.rs" | "test.py" | "tests.py")
+            || name.ends_with("_test.py")
+            || name.ends_with("_test.go")
+            || name.contains(".test.")
+            || name.contains(".spec.")
+    }
+}
+
+// Only consider visible prose. Keep original line numbers even when skipping
+// front matter, fenced examples, quoted text and Markdown comments.
+fn prose_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut until = None;
+    text.lines().enumerate().filter_map(move |(index, raw)| {
+        let line = raw.trim_start_matches('\u{feff}').trim();
+        if let Some(end) = until {
+            if line.ends_with(end) {
+                until = None;
+            }
+            return None;
+        }
+        if index == 0 && matches!(line, "---" | "+++") {
+            until = Some(line);
+        } else if let Some(mark) = ["\x60\x60\x60", "~~~"].into_iter().find(|m| line.starts_with(m)) {
+            until = Some(mark);
+        } else if line.contains("<!--") {
+            until = (!line.contains("-->")).then_some("-->");
+        } else if !raw.starts_with("    ") && !raw.starts_with('\t') && !line.starts_with('>') && !line.is_empty() {
+            return Some((index + 1, line));
+        }
+        None
+    })
+}
+
+// Sort by purpose before imposing the count limit. Entry points, manifests,
+// documentation and test definitions should survive in a large source tree.
+fn priority(path: &str) -> Option<u8> {
+    if !review::visible(path) {
+        return None;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.split('/').any(|s| {
+        s.starts_with('.')
+            || matches!(
+                s,
+                "vendor"
+                    | "fixtures"
+                    | "__fixtures__"
+                    | "__mocks__"
+                    | "testdata"
+                    | "example"
+                    | "examples"
+                    | "samples"
+                    | "coverage"
+                    | "out"
+                    | "build"
+                    | "node_modules"
+                    | "dist"
+                    | "target"
+                    | "generated"
+                    | "venv"
+                    | "__pycache__"
+            )
+    }) || contains_any(&lower, &[".generated.", ".min.", ".bundle.", ".example."])
+    {
+        return None;
+    }
+    let name = lower.rsplit('/').next()?;
+    let source = matches!(
+        name.rsplit_once('.').map(|(_, ext)| ext),
+        Some("rs" | "ts" | "js" | "jsx" | "tsx" | "mjs" | "cjs" | "py" | "go" | "vue" | "kt" | "java" | "rb" | "cs" | "swift" | "svelte")
+    );
+    Some(match name {
+        "readme.md" | "readme.rst" | "readme" | "package.json" | "cargo.toml" | "pyproject.toml" | "go.mod" if name == lower => 0,
+        "main.rs" | "lib.rs" | "main.py" | "__main__.py" | "main.ts" | "main.js" | "main.go" | "index.js" | "index.ts" | "app.vue"
+        | "app.tsx" | "cli.js" | "cli.ts" | "cli.py" | "tauri.conf.json" => 1,
+        "package.json" | "cargo.toml" | "pyproject.toml" | "go.mod" => 2,
+        "onebot.rs" | "qq.rs" | "qqbot.vue" | "briefings.md" => 3,
+        _ if source && lower.contains("/qq/") => 4,
+        _ if lower.starts_with("docs/") && name.ends_with(".md") => 5,
+        _ if source && (lower.starts_with("tests/") || name == "tests.rs" || name.contains(".test.")) => 6,
+        _ if source => 7,
+        _ => return None,
+    })
+}
+
+fn candidates<'a>(names: impl Iterator<Item = &'a [u8]>) -> (Vec<&'a str>, usize) {
+    let mut omitted = 0;
+    let mut paths = BTreeSet::new();
+    for bytes in names.filter(|p| !p.is_empty()) {
+        let Ok(path) = std::str::from_utf8(bytes) else {
+            omitted += 1;
+            continue;
+        };
+        if let Some(rank) = priority(path) {
+            paths.insert((rank, path));
+        }
+    }
+    omitted += paths.len().saturating_sub(FILES);
+    (paths.into_iter().take(FILES).map(|(_, p)| p).collect(), omitted)
+}
+
+fn load(paths: Vec<&str>, omitted: usize, mut read: impl FnMut(&str, usize) -> Option<String>) -> (Inventory, Vec<Source>) {
+    let mut inventory = Inventory { omitted, ..Default::default() };
+    let mut remaining = BYTES;
+    let mut sources = vec![];
+    for path in paths {
+        if remaining > 0
+            && let Some(text) = read(path, remaining.min(PER_FILE))
+        {
+            remaining -= text.len();
+            inventory.files.insert(path.into(), review::fingerprint(&text));
+            sources.push(Source { path: path.into(), text });
+        } else {
+            inventory.omitted += 1;
+        }
+    }
+    entries::describe(&mut inventory, &sources);
+    inventory.include(qq::describe(&sources));
+    (inventory, sources)
+}
+
+fn sample(path: &str, list: &[u8]) -> Result<(Inventory, Vec<Source>), &'static str> {
+    codex::validate_project(path)?;
+    let root = project::open(path).map_err(|_| UNAVAILABLE)?;
+    let (paths, omitted) = candidates(list.split(|&b| b == 0));
+    Ok(load(paths, omitted, |p, limit| project::read(&root, p, limit).ok()))
+}
+
+async fn checkout(path: &str) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    codex::validate_project(path)?;
+    let root = git::bounded(path, &["rev-parse", "--show-toplevel"], &[], 8192, 3).await.ok_or(UNAVAILABLE)?;
+    let root = std::str::from_utf8(&root).map_err(|_| UNAVAILABLE)?.trim_end_matches(['\n', '\r']);
+    if !codex::same_root(root, path) {
+        return Err(UNAVAILABLE);
+    }
+    // Both operations are read-only, use no optional Git locks and only
+    // run after checking the worktree root. Compare both again after I/O.
+    tokio::try_join!(status(path), names(path))
+}
+
+async fn status(path: &str) -> Result<Vec<u8>, &'static str> {
+    git::bounded(
+        path,
+        &["status", "--porcelain=v2", "--branch", "-z", "--no-ahead-behind", "--untracked-files=normal", "--ignore-submodules=all"],
+        &[],
+        LIST_BYTES,
+        3,
+    )
+    .await
+    .ok_or(UNAVAILABLE)
+}
+
+fn identify(inventory: &mut Inventory, status: &[u8]) -> Result<(), &'static str> {
+    let mut entries = status.split(|&b| b == 0).filter(|row| !row.is_empty());
+    let head = entries.next().and_then(|s| s.strip_prefix(b"# branch.oid ")).ok_or(UNAVAILABLE)?;
+    let branch = entries.next().and_then(|s| s.strip_prefix(b"# branch.head ")).ok_or(UNAVAILABLE)?;
+    if head != b"(initial)" {
+        if !matches!(head.len(), 40 | 64) || !head.iter().all(u8::is_ascii_hexdigit) {
+            return Err(UNAVAILABLE);
+        }
+        inventory.head = Some(std::str::from_utf8(head).map_err(|_| UNAVAILABLE)?.into());
+    }
+    inventory.branch = (branch != b"(detached)").then(|| short_id(branch, 24));
+    inventory.dirty = entries.any(|s| !s.starts_with(b"# "));
+    Ok(())
+}
+
+async fn names(path: &str) -> Result<Vec<u8>, &'static str> {
+    git::bounded(path, &["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--"], &[], LIST_BYTES, 3).await.ok_or(UNAVAILABLE)
+}
+
+// A modified tracked file can change twice without changing Git status.
+fn verify_contents(path: &str, sources: &[Source]) -> Result<(), &'static str> {
+    codex::validate_project(path)?;
+    let root = project::open(path).map_err(|_| CHANGED)?;
+    for file in sources {
+        if project::read(&root, &file.path, PER_FILE).as_deref().ok() != Some(file.text.as_str()) {
+            return Err(CHANGED);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn scan(path: &str) -> Result<Inventory, &'static str> {
+    let (before, list) = checkout(path).await?;
+    let owned = path.to_owned();
+    let (mut inventory, listed) = spawn_blocking(move || -> Result<_, &'static str> {
+        let (inventory, sources) = sample(&owned, &list)?;
+        verify_contents(&owned, &sources)?;
+        Ok((inventory, list))
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)??;
+    let (after, names) = checkout(path).await?;
+    if before != after || listed != names {
+        return Err(CHANGED);
+    }
+    identify(&mut inventory, &before)?;
+    Ok(inventory)
+}

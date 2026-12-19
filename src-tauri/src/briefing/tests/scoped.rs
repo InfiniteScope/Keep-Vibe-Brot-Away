@@ -108,6 +108,65 @@ fn pending_xml(s: &CognitionSnapshot) -> String {
 }
 
 #[test]
+fn local_decisions_and_execution_details_never_enter_channel_views() {
+    use crate::project_state::{
+        capability::Inventory,
+        decisions::{Decision, Entry, Kind},
+    };
+    let mut failure = turn(1, &[(WEB, "npm test --token abc", 1)]);
+    failure.executions[0].output_excerpt = "execution-canary".into();
+    failure.goal = "intent-canary".into();
+    let mut snapshot = snap(vec![failure]);
+    snapshot.project.timeline.decisions.push(Decision {
+        id: "decision-0123456789abcdef01234567".into(),
+        entry: Entry {
+            kind: Kind::Decision,
+            text: "decision-canary".into(),
+            reason: "reason-canary".into(),
+            cost: "cost-canary".into(),
+            capability_id: None,
+            subject: None,
+            supersedes: None,
+        },
+        at: WHEN,
+        version: snapshot.project.revision,
+        segment: 0,
+        basis: None,
+    });
+    snapshot.project.timeline.inventory =
+        Some(Inventory { name: "inventory-canary".into(), purpose: "purpose-canary".into(), ..Default::default() });
+    let dir = tempfile::tempdir().unwrap();
+    let service = Briefings::default();
+    for compact in [false, true] {
+        if compact {
+            snapshot.project.retire(&snapshot.work_units.remove(0));
+        }
+        let project = project_for(&service, &dir, &snapshot);
+        let book = project.view().unwrap();
+        assert!(book.rss.is_none() && book.pages.is_none() && book.qq.is_none() && book.vault.is_none());
+        let at = Time::from_timestamp(WHEN + 4000, 0).unwrap();
+        let identity = qq::Identity::desktop();
+        let mut session = qq::Session::confirm(KEY, identity.clone()).unwrap();
+        let selected = project.plan(&book, at).xml("读者");
+        let full = rss::xml("读者", &rss::recent(&book.items, false));
+        let notes = book.visible().map(|i| vault::markdown("读者", i, None)).join("\n");
+        let directory = session.reply(&identity, &book, "最近简报", at).unwrap();
+        let detail = session.reply(&identity, &book, "详情1", at).unwrap();
+        assert!(selected.contains("npm 测试失败") && full.contains("失败") && notes.contains("失败") && detail.contains("失败"));
+        let mut outsider = identity.clone();
+        outsider.sender = "other-reader".into();
+        assert!(session.reply(&outsider, &book, "详情1", at).is_none());
+        assert!(session.reply(&identity, &Book::new("abcdef0123456789"), "详情1", at).is_none());
+        let stored = serde_json::to_string(&*book).unwrap();
+        for channel in [selected, full, notes, directory, detail, stored] {
+            for forbidden in ["-canary", WEB, "example.ts", "npm test", "--token", "same-session", "tool-1-0"] {
+                assert!(!channel.contains(forbidden), "leaked {forbidden} after compaction={compact}");
+            }
+        }
+    }
+}
+
+#[test]
 fn compacted_quiet_recoveries_are_bounded_and_cannot_reopen_a_failure() {
     let mut s = snap(vec![]);
     for i in 0..150 {

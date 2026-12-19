@@ -80,7 +80,7 @@ fn installed_git() -> Option<PathBuf> {
     roots.chain(dirs).filter(|p| p.is_absolute()).map(|p| p.join("cmd/git.exe")).find(|p| p.is_file())
 }
 
-pub(super) fn git_command(project_path: &str, args: &[&str]) -> Command {
+pub(crate) fn git_command(project_path: &str, args: &[&str]) -> Command {
     #[cfg(windows)]
     let mut command = quiet(installed_git().unwrap_or_else(|| "git".into()));
     #[cfg(not(windows))]
@@ -98,7 +98,7 @@ pub(super) fn git_command(project_path: &str, args: &[&str]) -> Command {
     command
 }
 
-pub(super) async fn bounded(root: &str, args: &[&str], input: &[u8], limit: usize, seconds: u64) -> Option<Vec<u8>> {
+pub(crate) async fn bounded(root: &str, args: &[&str], input: &[u8], limit: usize, seconds: u64) -> Option<Vec<u8>> {
     capture(git_command(root, args), input, limit, seconds).await.ok()?
 }
 

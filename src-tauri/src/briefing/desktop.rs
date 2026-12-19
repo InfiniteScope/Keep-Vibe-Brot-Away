@@ -9,12 +9,29 @@ queries! { settings_only(window: &tauri::WebviewWindow) -> Result<()> = (window.
 #[tauri::command]
 pub(crate) fn briefing_projects(window: tauri::WebviewWindow, state: App<'_>) -> Result<Value> {
     settings_only(&window)?;
-    let core = state.core.lock();
+    let mut core = state.core.lock();
     fn name(e: &NormalizedEvent) -> &str {
         crate::events::base_name(e.project_path.trim_end_matches(['/', '\\']))
     }
-    let projects = core.projects.iter().map(|(k, p)| (k, p.events.back().map(name).unwrap_or("本地项目"))).collect::<BTreeMap<_, _>>();
-    Ok(json!({"active":core.active_project,"projects":projects}))
+    let linked = core.settings.codex_project.clone();
+    let key = linked.as_deref().map(project_key);
+    if let Some(id) = &key {
+        core.projects.entry(id.clone()).or_default();
+    }
+    let mut projects = core
+        .projects
+        .iter()
+        .map(|(k, p)| {
+            (
+                k.clone(),
+                p.events.back().map(name).or_else(|| p.project.timeline.inventory.as_ref().map(|i| i.name.as_str())).unwrap_or("本地项目"),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    if let Some((id, path)) = key.as_ref().zip(linked.as_ref()) {
+        projects.insert(id.clone(), crate::events::base_name(path.trim_end_matches(['/', '\\'])));
+    }
+    Ok(json!({"active":core.active_project.as_ref().or(key.as_ref()),"projects":projects,"linked":key}))
 }
 
 impl Project {

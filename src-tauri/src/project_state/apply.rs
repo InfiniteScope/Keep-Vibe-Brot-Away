@@ -26,7 +26,15 @@ impl Through {
 impl ProjectState {
     pub fn from_window(key: &str, units: &[WorkUnit]) -> Self {
         let mut state = Self::new(key, units.len() as u64);
-        state.covered_since = units.iter().filter(|u| checks::eligible(u, key)).map(|u| u.end_at).min();
+        // A pre-timeline snapshot may already have validated observations.
+        // Rebuild from that evidence only, without inspecting today's files.
+        let mut window = units.iter().enumerate().filter(|(_, u)| checks::eligible(u, key)).collect::<Vec<_>>();
+        window.sort_by_key(|(_, u)| position(u));
+        state.covered_since = window.first().map(|(_, u)| u.end_at);
+        state.timeline.updated = window.last().map_or(0, |(_, u)| u.end_at);
+        for (index, unit) in window {
+            state.timeline.observe(unit, index as u64 + 1);
+        }
         state
     }
 
@@ -35,6 +43,7 @@ impl ProjectState {
             return;
         }
         self.checks.absorb(&self.key, u);
+        self.timeline.unit_versions.remove(&u.id);
         if let Some(c) = &mut self.cursor
             && (c.at, c.start) == position(u)
         {
@@ -57,12 +66,13 @@ impl ProjectLive {
         }
         self.project.key = key.to_owned();
         self.project.covered_since = Some(self.project.covered_since.map_or(unit.end_at, |t| t.min(unit.end_at)));
+        self.project.revision = self.project.revision.saturating_add(1);
+        self.project.timeline.observe(unit, self.project.revision);
         let index = self.work_units.partition_point(|u| position(u) <= position(unit));
         self.work_units.insert(index, unit.clone());
         while self.work_units.len() > workunit::WORKUNIT_KEEP {
             self.project.retire(&self.work_units.pop_front().unwrap());
         }
-        self.project.revision = self.project.revision.saturating_add(1);
         for i in findings {
             when!(!self.insights.iter().any(|old| old.id == i.id) => push_recent(&mut self.insights, i.clone(), crate::insight::INSIGHT_KEEP));
         }
@@ -70,10 +80,16 @@ impl ProjectLive {
     }
 
     pub(crate) fn snapshot(&self, key: &str) -> store::CognitionSnapshot {
-        let mut snapshot = store::CognitionSnapshot::new(key, self.work_units.clone().into(), self.insights.clone().into());
-        if !self.project.key.is_empty() {
-            snapshot.project = self.project.clone();
+        let units = self.work_units.clone().into();
+        let insights = self.insights.clone().into();
+        if self.project.key.is_empty() {
+            return store::CognitionSnapshot::new(key, units, insights);
         }
+        // The project already tracks this window. Replaying every proof at
+        // every read would also reintroduce risks from previous segments.
+        let mut snapshot = store::CognitionSnapshot::new(key, Vec::new(), insights);
+        snapshot.work_units = units;
+        snapshot.project = self.project.clone();
         snapshot
     }
 }
