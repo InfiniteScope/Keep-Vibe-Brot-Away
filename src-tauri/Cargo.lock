@@ -2499,6 +2499,7 @@ dependencies = [
  "hex",
  "hkdf",
  "itertools",
+ "kvba-codex-local",
  "log",
  "parking_lot",
  "proc-macro2",
@@ -2527,6 +2528,17 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "winreg 0.52.0",
+]
+
+[[package]]
+name = "kvba-codex-local"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chrono",
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

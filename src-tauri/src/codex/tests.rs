@@ -63,6 +63,46 @@ impl Fixture {
 }
 
 #[test]
+fn adapter_wire_and_typed_events_have_identical_desktop_semantics() {
+    assert_eq!(kvba_codex_local::SCHEMA, crate::events::SCHEMA);
+    assert_eq!(EMITTER, "codex-local");
+    let mut f = Fixture::new();
+    append(&f.file, &(header(&f.repo) + &start(&f.repo, FIRST, 1000) + &finish(FIRST, 3000)));
+    let wire = f.watcher.source.poll(&f.home, NOW + 3000);
+    assert!(wire.complete);
+    assert_eq!(wire.events.len(), 2);
+    assert_eq!(wire.events[0].id, "0cea388382c2ff6115aa484c3ae1db2a");
+    assert_eq!(wire.events[1].id, "8bed59990aaf26f2f2350cef5764c98b");
+    let mut events = VecDeque::new();
+    for item in wire.events {
+        let bytes = serde_json::to_vec(&item).unwrap();
+        let decoded = serde_json::from_slice::<NormalizedEvent>(&bytes).unwrap().sanitize().unwrap();
+        let direct = NormalizedEvent::from(item).sanitize().unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), serde_json::to_value(&direct).unwrap());
+        assert!(direct.execution.is_none() && direct.excerpt.intent.is_empty());
+        assert_eq!(direct.session_id, "60b8d54178c4c6232afb4b61");
+        events.push_back(direct);
+    }
+    let turn = workunit::aggregate_at_boundary(&events, &events[1].id).unwrap();
+    assert_eq!(turn.work_unit.events.len(), 2);
+    assert!(turn.work_unit.tests.is_empty());
+    assert_eq!(turn.work_unit.project_id, format!("proj_{}", project_key(&f.repo)));
+}
+
+#[test]
+fn loss_of_repository_grant_prevents_polling_and_retiring_openers() {
+    let mut f = Fixture::new();
+    append(&f.file, &(header(&f.repo) + &start(&f.repo, FIRST, 1)));
+    let root = Path::new(&f.repo);
+    fs::rename(root.join(".git"), root.join("disconnected")).unwrap();
+    let batch = f.watcher.poll(&f.home, NOW + 3);
+    assert!(!batch.complete && batch.events.is_empty());
+    assert_eq!(batch.activity.phase, Phase::Unavailable);
+    fs::rename(root.join("disconnected"), root.join(".git")).unwrap();
+    assert_eq!(kinds(&f.poll(4).1), ["turn.started"]);
+}
+
+#[test]
 fn private_activity_bridges_a_busy_turn_but_respects_a_full_quiet_interval() {
     for (idle, expected) in [(899, 0), (900, 1400)] {
         let mut f = Fixture::new();
@@ -91,7 +131,6 @@ fn first_poll_keeps_turns_finished_since_opt_in_and_skips_the_disconnected_gap()
     );
     let link = Connection { generation: 2, since_ms: NOW };
     f.watcher = Observer::resume(Some(f.watcher), f.repo.clone(), link, NOW + 1800);
-    assert_eq!(f.watcher.since, NOW);
     let (_, events) = f.poll(1800);
     assert_eq!(kinds(&events), ["turn.started", "turn.ended"]);
     let mut restart = Observer::resume(None, f.repo.clone(), Connection::default(), NOW + 2100);
@@ -124,20 +163,6 @@ fn joins_open_turn_without_replaying_history_or_conversation() {
     f.watcher = Observer::new(f.repo.clone(), NOW + 7);
     assert_eq!(f.poll(7).0, Phase::Waiting);
     assert!(f.poll(8).1.is_empty());
-}
-
-#[test]
-fn oversized_partial_line_cannot_inject_a_tail_boundary() {
-    let mut f = Fixture::new();
-    append(&f.file, &(header(&f.repo) + &start(&f.repo, FIRST, 0)));
-    assert_eq!(kinds(&f.poll(2).1), ["turn.started"]);
-    append(&f.file, &"x".repeat(560 * 1024));
-    assert!(f.poll(3).1.is_empty());
-    // This looks like a record but is still part of the oversized line.
-    append(&f.file, &finish(FIRST, 4));
-    assert_eq!(f.poll(5).0, Phase::Active);
-    append(&f.file, &finish(FIRST, 6));
-    assert_eq!(kinds(&f.poll(7).1), ["turn.ended"]);
 }
 
 #[test]
@@ -186,138 +211,6 @@ fn partial_records_quiet_resume_and_aborted_turns() {
     events.extend(completed);
     let unit = crate::workunit::aggregate_at_boundary(&events.into(), &id).unwrap();
     assert_eq!(unit.source_events.len(), 2);
-}
-
-#[test]
-fn concurrent_turns_fast_boundaries_and_truncation() {
-    let mut f = Fixture::new();
-    append(&f.file, &(header(&f.repo) + &start(&f.repo, FIRST, 1) + &finish(FIRST, 10) + &start(&f.repo, SECOND, 12) + &finish(SECOND, 20)));
-    let concurrent = f.file.with_file_name("rollout-ongoing.jsonl");
-    let another = header(&f.repo).replace(SESSION, "32132132-2222-4333-8444-555555555555");
-    append(&concurrent, &(another + &start(&f.repo, FIRST, 3)));
-    let (phase, events) = f.poll(25);
-    assert_eq!(phase, Phase::Active);
-    assert_eq!(events.len(), 5);
-    let fps: std::collections::HashSet<_> = events.iter().map(crate::events::content_fingerprint).collect();
-    assert_eq!(fps.len(), 5);
-    fs::write(&concurrent, b"").unwrap();
-    let (phase, events) = f.poll(26);
-    assert_eq!(phase, Phase::Ended);
-    assert!(events.is_empty());
-}
-
-#[test]
-fn reopening_a_compacted_turn_uses_the_real_start_not_the_repeated_context() {
-    let mut f = Fixture::new();
-    let started = -1_800_000;
-    append(&f.file, &(header(&f.repo) + &start(&f.repo, FIRST, started)));
-    append(&f.file, &"x".repeat(3 * 1024 * 1024));
-    let context = record(-10_000, "turn_context", json!({"turn_id":FIRST,"cwd":f.repo}));
-    append(&f.file, &format!("\n{context}"));
-    let batch = f.watcher.poll(&f.home, NOW);
-    assert_eq!(kinds(&batch.events), ["turn.started"]);
-    let session = &batch.activity.sessions[0];
-    assert_eq!(session.started_at, (NOW + started) / 1000);
-    assert_eq!(batch.events[0].ts, session.started_at);
-    assert_eq!(session.last_activity_at, (NOW - 10_000) / 1000);
-    append(&f.file, &finish(FIRST, 3000));
-    let batch = f.watcher.poll(&f.home, NOW + 3010);
-    assert_eq!(kinds(&batch.events), ["turn.ended"]);
-    assert_eq!(batch.activity.sessions[0].started_at, (NOW + started) / 1000);
-}
-
-#[test]
-fn long_turn_can_be_joined_after_large_outputs_and_completed_once() {
-    let mut f = Fixture::new();
-    let big = "x".repeat(9 * 1024 * 1024);
-    append(&f.file, &(header(&f.repo) + &start(&f.repo, FIRST, -400_000)));
-    append(&f.file, &big);
-    append(&f.file, &("\n".to_owned() + &record(1, "token_usage_record", json!({}))));
-    let (phase, events) = f.poll(2);
-    assert_eq!(phase, Phase::Active);
-    assert_eq!(kinds(&events), ["turn.started"]);
-    append(&f.file, &big);
-    append(&f.file, &("\n".to_owned() + &finish(FIRST, 3)));
-    assert_eq!(kinds(&f.poll(4).1), ["turn.ended"]);
-    f.watcher = Observer::new(f.repo.clone(), NOW + 5);
-    assert_eq!(f.poll(6).0, Phase::Waiting);
-    append(&f.file, &(start(&f.repo, SECOND, 10) + &finish(SECOND, 12)));
-    assert_eq!(kinds(&f.poll(13).1), ["turn.started", "turn.ended"]);
-    f.watcher = Observer::new(f.repo.clone(), NOW + 14);
-    assert!(f.poll(15).1.is_empty());
-}
-
-#[test]
-fn foreign_main_is_visible_only_on_request_and_never_produces_events() {
-    let mut f = Fixture::new();
-    let other = "a-private-project-name";
-    let foreign = f.file.with_file_name("rollout-other.jsonl");
-    let other_id = "bbbbbbbb-2222-4333-8444-555555555555";
-    let data = (header(other) + &start(other, SECOND, 2)).replace(SESSION, other_id);
-    append(&f.file, &(header(&f.repo) + &start(&f.repo, FIRST, 0)));
-    append(&foreign, &data);
-    append(&f.file.with_file_name("rollout-zcopy.jsonl"), &data);
-    let child = record(1, "session_meta", json!({"id":FIRST,"cwd":f.repo,"source":{"subagent":{"other":"background"}}}));
-    append(&f.file.with_file_name("rollout-sub.jsonl"), &(child + &start(&f.repo, SECOND, 3)));
-    let batch = f.watcher.poll(&f.home, NOW + 5);
-    assert_eq!(batch.activity.sessions.len(), 1);
-    f.watcher = Observer { show_all: true, ..Observer::new(f.repo.clone(), NOW) };
-    let batch = f.watcher.poll(&f.home, NOW + 6);
-    assert_eq!(batch.activity.sessions.len(), 2);
-    assert!(batch.activity.sessions[0].linked);
-    assert!(!batch.activity.sessions[1].linked);
-    assert_eq!(kinds(&batch.events), ["turn.started"]);
-    let visible = serde_json::to_string(&batch.activity).unwrap();
-    assert!(!visible.contains(other) && !visible.contains(other_id) && !visible.contains("key"));
-    append(&f.file, &finish(FIRST, 8));
-    let batch = f.watcher.poll(&f.home, NOW + 10);
-    assert_eq!(batch.activity.phase, Phase::Ended);
-    assert_eq!(batch.activity.sessions[1].phase, Phase::Active);
-    assert_eq!(kinds(&batch.events), ["turn.ended"]);
-    append(&foreign, &finish(SECOND, 500));
-    let batch = f.watcher.poll(&f.home, NOW + 600);
-    assert_eq!(batch.activity.sessions[1].phase, Phase::Ended);
-    assert!(batch.events.is_empty());
-    let batch = f.watcher.poll(&f.home, NOW + 610_000);
-    assert!(batch.activity.sessions.is_empty());
-    assert_eq!(batch.activity.recent.len(), 2);
-    assert!(!batch.activity.recent[0].linked);
-    f.watcher = Observer { show_all: true, ..Observer::new(f.repo.clone(), NOW + 610_001) };
-    let batch = f.watcher.poll(&f.home, NOW + 610_002);
-    assert_eq!(batch.activity.phase, Phase::Waiting);
-    assert_eq!(batch.activity.recent.len(), 2);
-    assert!(batch.events.is_empty());
-    let batch = f.watcher.poll(&f.home, NOW + 86_402_000);
-    assert!(batch.activity.recent.is_empty() && batch.activity.sessions.is_empty());
-    assert!(batch.events.is_empty());
-}
-
-#[test]
-fn named_status_only_exposes_a_basename_and_drops_it_on_opt_out() {
-    let mut f = Fixture::new();
-    let path = r"\\?\C:\private-parent\目录 A\";
-    let another = f.file.with_file_name("rollout-second.jsonl");
-    let child = (header("/secret-root/ui") + &start("/secret-root/ui/", SECOND, 1)).replace(SESSION, "bbbbbbbb-2222-4333-8444-555555555555");
-    append(&f.file, &(header(path) + &start(path, FIRST, 1)));
-    append(&another, &child);
-    f.watcher.set_visibility(true, true);
-    let batch = f.watcher.poll(&f.home, NOW + 10);
-    let json = serde_json::to_string(&batch.activity).unwrap();
-    assert!(json.contains("目录 A") && json.contains(r#""projectName":"ui""#));
-    for forbidden in ["private-parent", "secret-root", "cwd", TEXT, SESSION, FIRST, SECOND] {
-        assert!(!json.contains(forbidden));
-    }
-    assert!(batch.events.is_empty());
-    append(&f.file, &finish(FIRST, 20));
-    let batch = f.watcher.poll(&f.home, NOW + 21);
-    assert!(batch.events.is_empty());
-    assert_eq!(batch.activity.sessions[0].project_name.as_deref(), Some("目录 A"));
-    f.watcher.set_visibility(true, false);
-    let batch = f.watcher.poll(&f.home, NOW + 22);
-    assert!(batch.activity.sessions.iter().all(|s| s.project_name.is_none()));
-    assert!(batch.events.is_empty());
-    f.watcher.set_visibility(false, true);
-    assert!(f.watcher.poll(&f.home, NOW + 23).activity.sessions.is_empty());
 }
 
 #[tokio::test]
@@ -373,17 +266,6 @@ fn visibility_toggle_preserves_local_turn_and_forgets_other_rows() {
     assert_eq!(kinds(&batch.events), ["turn.ended"]);
     assert_eq!(batch.activity.sessions.len(), 1);
     assert!(batch.activity.sessions[0].linked && batch.activity.recent.is_empty());
-}
-
-#[test]
-fn unavailable_directory_recovers_and_archived_sessions_stop_reporting() {
-    let mut f = Fixture::new();
-    let missing = f.home.join("missing");
-    assert_eq!(f.watcher.poll(&missing, NOW).activity.phase, Phase::Unavailable);
-    append(&f.file, &(header(&f.repo) + &start(&f.repo, FIRST, 10)));
-    assert_eq!(f.poll(15).0, Phase::Active);
-    std::fs::rename(&f.file, f.file.with_file_name("archived.jsonl")).unwrap();
-    assert_eq!(f.poll(16).0, Phase::Waiting);
 }
 
 #[test]
@@ -466,7 +348,7 @@ fn check_windows_card(readonly: Option<String>) {
         core.settings.codex_project = Some(f.repo.clone());
         core.settings.codex_all_sessions = true;
     }
-    f.watcher.show_all = true;
+    f.watcher.set_visibility(true, false);
     let key = crate::state::project_key(&f.repo);
 
     let other = "outside-status-only";
@@ -668,8 +550,8 @@ fn live_project_metadata() {
     eprintln!("Git collection succeeded, files={}", changes.files.len());
     let now = chrono::Utc::now().timestamp_millis();
     let mut observer = Observer::new(project, now);
-    observer.show_all = std::env::var("KVBA_VERIFY_ALL_STATUS").as_deref() == Ok("1");
-    observer.set_visibility(observer.show_all, std::env::var("KVBA_VERIFY_SHOW_NAMES").as_deref() == Ok("1"));
+    let show_all = std::env::var("KVBA_VERIFY_ALL_STATUS").as_deref() == Ok("1");
+    observer.set_visibility(show_all, std::env::var("KVBA_VERIFY_SHOW_NAMES").as_deref() == Ok("1"));
     let home = sessions_path().unwrap();
     let batch = observer.poll(&home, now);
     let display_names = batch

@@ -30,6 +30,11 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
+      - name: 校验内置 Codex 适配器的版本和源码
+        run: |
+          node tools/vendor-codex-local.mjs --check
+          node --test tests/vendor-codex-local.cjs
+
       - name: 安装依赖
         run: npm ci
 
@@ -76,7 +81,11 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked
 
-      - name: Codex 本地接入与 Tauri 发卡通知
+      - name: Codex 本地接入、同秒回合与项目接手
         if: runner.os == 'Windows'
         working-directory: src-tauri
-        run: cargo test --locked --lib codex::tests::windows_repository_to_card -- --ignored --exact
+        shell: bash
+        run: |
+          cargo test --locked --lib codex::tests::windows_repository_to_card -- --ignored --exact
+          cargo test --locked --lib workflow::tests::windows_two_turns_in_same_second -- --ignored --exact
+          cargo test --locked --lib project_state::tests::windows::windows_handoff_round_trip -- --ignored --exact
