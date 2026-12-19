@@ -109,7 +109,7 @@ impl BriefItem {
             || self.verification == Verification::Failed
             || self.verification == Verification::Unknown && self.category != Topic::Documentation);
         pub reading(&self) -> Reading = self.compose(false);
-        // RSS keeps the check status separate and the file count out of the headline.
+        // RSS and QQ keep the check status separate and file counts out of the headline.
         pub feed_reading(&self) -> Reading = self.compose(true);
         pub check_sentence(&self) -> &'static str = match self.verification {
             Verification::Failed => "引用的检查中有失败记录。",
@@ -161,10 +161,16 @@ impl BriefItem {
     }
 
     pub fn description(&self) -> String {
-        let r = self.reading();
-        let correction = self.correction_of.as_ref().map(|id| format!("更正原条目 {id}。")).unwrap_or_default();
-        let verification = if self.checks == 0 { "检查结果未知。" } else { "" };
-        format!("{correction}{}{verification}{} 下一步，{} 依据为{}。", r.summary, r.impact, r.next_action, r.evidence_summary)
+        let r = self.feed_reading();
+        let correction = self.correction_of.as_ref().map(|id| format!("更正原条目 {id}。\n")).unwrap_or_default();
+        format!(
+            "{correction}变更　{}\n影响　{}\n检查　{}\n\n下一步　{}\n依据　{}。",
+            r.summary,
+            r.impact,
+            self.check_sentence(),
+            r.next_action,
+            r.evidence_summary
+        )
     }
 
     fn priority(&self) -> (bool, bool, Reverse<u8>, Reverse<Time>, &str) {

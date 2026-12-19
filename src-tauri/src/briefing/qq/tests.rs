@@ -73,6 +73,18 @@ fn prevent_cross_project_reuse_and_restore_or_revoke_locally() {
 }
 
 #[test]
+fn mobile_detail_spacing_and_full_width_digits_are_unambiguous() {
+    for command in ["详情1", "详情 1", "详情　１", "详情  １", "详情\u{a0}1", "详情\u{202f}1"] {
+        assert_eq!(detail_index(command), Some(0));
+    }
+    assert_eq!(detail_index("详情１０"), Some(9));
+    for command in ["详情", "详情０", "详情-1", "详情+1", "详情1 2", "详情\n1", "详情1;test", "详情999999999999999999999999999"]
+    {
+        assert_eq!(detail_index(command), None);
+    }
+}
+
+#[test]
 fn recent_reports_remain_separate_from_today() {
     let (service, dir) = (Briefings::default(), tempfile::tempdir().unwrap());
     let p = project_for(&service, &dir, &snap((1..=12).map(|n| unit(n, "login.rs")).collect()));
@@ -83,9 +95,22 @@ fn recent_reports_remain_separate_from_today() {
     assert!(session.reply(&id, &book, "今日简报", now).unwrap().contains("今天有 0 条"));
     let output = session.reply(&id, &book, "最近简报", now).unwrap();
     assert!(output.contains("最近 10 条") && output.contains("下一页") && !output.contains("4. "));
+    let detail = session.reply(&id, &book, "详情 1", now).unwrap();
+    assert!(detail.starts_with(&format!("简报详情 #1 · {}\n", book.preferences.alias)));
+    for label in ["更新于 ", "变更　", "影响　", "检查　", "下一步　", "依据　"] {
+        assert_eq!(detail.matches(&format!("\n{label}")).count(), 1);
+    }
+    let prefs = Preferences { timezone: "Asia/Shanghai".into(), ..book.preferences.clone() };
+    let mut first = book.items[0].clone();
+    first.updated_at = Time::from_timestamp(0, 0).unwrap();
+    assert!(render_detail(&first, &prefs, 1).contains("更新于 1970-01-01 08:00"));
+    for command in ["详情1", "详情　１", "详情  1"] {
+        assert_eq!(session.reply(&id, &book, command, now).unwrap(), detail);
+    }
     assert!(session.reply(&id, &book, "详情 4", now).unwrap().contains("已显示"));
     assert!(session.reply(&id, &book, "下一页", now).unwrap().contains("4. "));
     assert!(session.reply(&id, &book, "详情 4", now).unwrap().contains("登录与身份验证"));
+    assert!(session.reply(&id, &book, "详情4", now).unwrap().starts_with("简报详情 #4 · "));
     assert!(session.reply(&id, &book, "详情 1", now + chrono::Duration::minutes(10)).unwrap().contains("过期"));
 }
 
@@ -203,7 +228,7 @@ async fn loopback_pairing_replies_interleaved_events_and_revocation() {
     group["message"] = json!("帮助");
     let mut expired = friend(5, "今日简报");
     expired["time"] = json!(Utc::now().timestamp() - 400);
-    for message in [group, other, expired, friend(6, "执行终端"), friend(7, "最近简报"), friend(7, "最近简报"), friend(8, "详情 1")]
+    for message in [group, other, expired, friend(6, "执行终端"), friend(7, "最近简报"), friend(7, "最近简报"), friend(8, "详情１")]
     {
         transmit(&mut ws, message).await;
     }
@@ -233,6 +258,44 @@ async fn loopback_pairing_replies_interleaved_events_and_revocation() {
     p.apply(Action::DisableQq).unwrap();
     transmit(&mut ws, friend(10, "帮助")).await;
     assert_eq!(timeout(LIMIT, task).await.unwrap().unwrap().unwrap_err(), CANCELLED);
+}
+
+#[tokio::test]
+async fn reconnect_retains_only_an_acknowledged_catalogue_and_ignores_replays() {
+    let (service, dir) = (Briefings::default(), tempfile::tempdir().unwrap());
+    let p = project_for(&service, &dir, &snap((1..=4).map(|n| unit(n, "login.rs")).collect()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let channel = Channel::seal(KEY, listener.local_addr().unwrap().port(), BOT, OWNER, TOKEN.into()).unwrap();
+    let preview = p.preview(Proposal::Qq { channel: channel.clone() }).unwrap();
+    service.apply_channel(&p, Action::Confirm { token: preview["token"].as_str().unwrap().into() }).unwrap();
+    let mut worker = Worker::new(&p, channel, Default::default()).unwrap();
+    for reconnect in [false, true] {
+        let serve = async {
+            let mut ws = server(&listener, BOT).await;
+            let exchanges = if reconnect {
+                // A replay of the rejected request must not trigger a second send.
+                transmit(&mut ws, friend(2, "下一页")).await;
+                [(3, "详情 4", "请使用已显示的编号", true), (4, "详情 1", "登录与身份验证", true)]
+            } else {
+                [(1, "最近简报", "最近 4 条", true), (2, "下一页", "4. ", false)]
+            };
+            for (id, command, expected, ok) in exchanges {
+                transmit(&mut ws, friend(id, command)).await;
+                let reply = receive(&mut ws).await;
+                assert_eq!(reply["action"], "send_private_msg");
+                assert!(reply["params"]["message"][0]["data"]["text"].as_str().unwrap().contains(expected));
+                let receipt = if ok {
+                    json!({"status":"ok","retcode":0,"echo":reply["echo"],"data":{"message_id":-id}})
+                } else {
+                    json!({"status":"failed","retcode":100,"echo":reply["echo"]})
+                };
+                transmit(&mut ws, receipt).await;
+            }
+            ws.close(None).await.unwrap();
+        };
+        let (result, ()) = timeout(LIMIT, async { tokio::join!(worker.connect(), serve) }).await.unwrap();
+        assert!(result.unwrap_err().contains("中断"));
+    }
 }
 
 #[tokio::test]
