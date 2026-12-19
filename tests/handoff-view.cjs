@@ -250,6 +250,28 @@ test("关联、接受和合并均需说明理由，分别绑定来源", async t 
   assert.equal((await last(page)).args.entry.capabilityId,"qq");
 });
 
+test("断开时仅展示历史通过记录，旧草稿不能再关联到能力", async t => {
+  const page = await open(t);
+  await page.getByText("通过记录（", {exact:false}).click();
+  await click(page, "关联能力");
+  const form = page.getByRole("dialog");
+  await form.getByLabel("适用能力").selectOption("qq");
+  await form.getByLabel("理由").fill("已经检查好友范围");
+  await page.evaluate(() => {
+    window.mock.conflict = true;
+    window.mock.report.linked = false;
+  });
+  await click(form, "确认关联检查");
+  await click(form, "刷新当前版本");
+  await form.getByText("请先连接此项目，再关联检查。").waitFor();
+  assert.ok(await button(form, "确认关联检查").isDisabled());
+  await page.keyboard.press("Escape");
+  await form.waitFor({state:"hidden"});
+  await page.getByText("Rust 测试", {exact:true}).waitFor();
+  assert.equal(await button(page, "关联能力").count(), 0);
+  assert.equal((await last(page)).name, "project_handoff");
+});
+
 test("更换项目后，延迟读写响应不能带回旧项目", async t => {
   const page = await open(t, 460, "light", () => { window.mock.pause = "project_handoff"; });
   await page.waitForFunction(() => window.mock.resume);

@@ -31,6 +31,7 @@ const invalid = computed(() => {
     return "原记录已经更新，请关闭草稿并查看最新内容。";
   }
   if (form.kind === "accept" && (!issue.value || issue.value.accepted)) return "这项风险已处理。";
+  if (form.kind === "link" && !props.data.linked) return "请先连接此项目，再关联检查。";
   if (form.kind === "link" && (!result.value || result.value.stale)) return "原检查已过期，请重新核对。";
   if (form.capabilityId && !retained.value) return "原能力已不在清单中，请核对适用范围。";
   if (form.kind === "merge" && form.subject && !capabilities.some(c => c.id === form.subject)) return "原线索已不在清单中。";

@@ -232,7 +232,7 @@ impl store::CognitionSnapshot {
         let history = self.unresolved();
         let summaries = t.summaries_for(&caps);
         let pending = self.issues_for(&history, &caps, &summaries);
-        let passed = self.passes_for(&history);
+        let passed = self.passes_for(&history, linked);
         let point = self.point_for(now, summaries, &pending);
         let proofs = passed.iter().filter(|p| !p.stale).map(|p| &p.id).collect::<BTreeSet<_>>();
         let comparison = self.comparison(period, now);

@@ -53,6 +53,10 @@ pub(super) async fn access(state: &Arc<AppState>, label: &str, key: String, peri
         let core = state.core.lock();
         let path = linked(&core, &key);
         reject_if!(path.is_none() && !core.projects.contains_key(&key), "未找到项目。");
+        reject_if!(
+            path.is_none() && matches!(&request, Request::Record(_, e) if e.kind == decisions::Kind::Link),
+            "请先连接此项目，再关联检查。"
+        );
         (path, core.connection)
     };
     let _writer = storage::writer(state, &key).await;

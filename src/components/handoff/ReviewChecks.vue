@@ -45,12 +45,12 @@ const matches = computed(() => {
         <article :key="item.id" class="reading-entry">
           <div class="reading-row">
             <h4>{{ item.label }}</h4>
-            <span v-if="item.stale" class="caution">需重新核对</span>
+            <span v-if="!data.linked || item.stale" class="caution">需重新核对</span>
           </div>
           <p>{{ item.detail }}</p>
           <div class="reading-row">
             <time v-if="item.at" class="reading-meta">{{ when(item.at) }}</time>
-            <button v-if="data.capabilities.length && !item.stale" class="reading-link" :disabled="disabled" @click="emit('link', item.id)">关联能力</button>
+            <button v-if="data.linked && data.capabilities.length && !item.stale" class="reading-link" :disabled="disabled" @click="emit('link', item.id)">关联能力</button>
           </div>
         </article>
       </MoreRows>

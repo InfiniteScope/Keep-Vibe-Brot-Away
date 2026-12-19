@@ -109,6 +109,14 @@ fn windows_handoff_round_trip() {
         assert_eq!(view["version"], 2);
         assert_eq!(view["acknowledgedVersion"], 1);
         assert_eq!(view["changes"], next["changes"]);
+        restarted.core.lock().settings.codex_project = None;
+        let mut link = entry(Kind::Link, "");
+        link.subject = Some("previously-visible".into());
+        let before = fs::read(&disk).unwrap();
+        let rejected = access(&restarted, "settings", key.clone(), period, Request::Record(2, link)).await.unwrap_err();
+        assert!(rejected.contains("连接"), "a stale editor cannot associate a check after disconnect: {rejected}");
+        assert_eq!(fs::read(&disk).unwrap(), before);
+        restarted.core.lock().settings.codex_project = Some(path.to_owned());
         let mut constraint = entry(Kind::Constraint, "不要发送原始记录");
         constraint.capability_id = None;
         fs::write(&disk, b"broken").unwrap();

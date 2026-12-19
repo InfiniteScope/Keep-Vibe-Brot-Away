@@ -52,10 +52,10 @@ impl Pass {
 
 impl store::CognitionSnapshot {
     pub(super) fn passes(&self) -> Vec<Pass> {
-        self.passes_for(&self.unresolved())
+        self.passes_for(&self.unresolved(), true)
     }
 
-    pub(super) fn passes_for(&self, history: &checks::CheckHistory) -> Vec<Pass> {
+    pub(super) fn passes_for(&self, history: &checks::CheckHistory, linked: bool) -> Vec<Pass> {
         let t = &self.project.timeline;
         history
             .passed
@@ -63,7 +63,8 @@ impl store::CognitionSnapshot {
             .rev()
             .map(|p| {
                 let launch = self.work_units.iter().find(|u| u.id == p.unit);
-                let stale = p.changed
+                let stale = !linked
+                    || p.changed
                     || t.incomplete
                     || !p.key.scoped
                     || p.head.is_none()
@@ -164,9 +165,9 @@ impl store::CognitionSnapshot {
                 .or_else(|| caps.get("qq-private"))
                 .filter(|c| c.facets.contains_key("group-delivery"))
                 .filter(|_| d.entry.capability_id.as_deref() == Some("qq-private") || contains_any(&d.entry.text, &["好友", "私聊", "QQ"]));
-            let title = group.map_or("约束所依据的项目状态已变化", |_| "新增投递入口需要核对私聊范围");
+            let title = group.map_or("约束所依据的项目状态已变化", |_| "有群聊发送调用，需核对私聊范围");
             let hint =
-                group.map_or("请核实当前能力是否仍符合这条约束。", |_| "发现其他发送入口。需核对是否向其他人投递了简报，暂不能判定违反约束。");
+                group.map_or("请核实当前能力是否仍符合这条约束。", |_| "请核对该调用能否读取并发送项目简报。仅凭调用暂不能判定违反约束。");
             let evidence = group.or(cap).map(|c| c.evidence.clone()).unwrap_or_default();
             issues.push(Issue {
                 id: format!("scope-{}", d.id),

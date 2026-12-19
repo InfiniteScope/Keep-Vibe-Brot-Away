@@ -519,6 +519,39 @@ fn month_and_checkpoint_are_independent_and_rewritten_history_cannot_claim_a_del
 }
 
 #[test]
+fn existing_group_sender_is_not_reported_as_new_after_an_unrelated_edit() {
+    let mut s = snapshot();
+    apply(&mut s, candidate(true), NOW + 1);
+    s.decide(entry(Kind::Constraint, "仅限好友私聊"), NOW + 2).unwrap();
+    assert!(s.issues().is_empty());
+    let mut edited = candidate(true);
+    edited.files.insert("src/qq.rs".into(), review::fingerprint("group // clarified the comment"));
+    apply(&mut s, edited, NOW + 3);
+    let issue = s.issues().pop().unwrap();
+    assert!(!issue.title.contains("新增"));
+    assert!(issue.title.contains("核对私聊"));
+    assert!(issue.next.contains("暂不能判定"));
+}
+
+#[test]
+fn disconnected_passes_and_their_links_remain_visible_as_history_only() {
+    let mut s = snapshot();
+    s.work_units.push(unit(1, 0));
+    let mut link = entry(Kind::Link, "");
+    link.subject = Some(s.passes()[0].id.clone());
+    s.decide(link, NOW + 2).unwrap();
+    let linked = s.handoff(Period::Checkpoint, true, true, NOW + 3);
+    assert_eq!(linked["passed"][0]["stale"], false);
+    assert_eq!(linked["decisions"][0]["stale"], false);
+    let history = s.handoff(Period::Checkpoint, false, true, NOW + 4);
+    assert_eq!(history["passed"][0]["id"], linked["passed"][0]["id"]);
+    assert_eq!(history["passed"][0]["stale"], true);
+    assert_eq!(history["decisions"][0]["stale"], true);
+    assert_eq!(history["decisions"][0]["active"], true);
+    assert_eq!(linked, s.handoff(Period::Checkpoint, true, true, NOW + 5));
+}
+
+#[test]
 fn confirmed_constraints_keep_their_reasons_and_reopen_when_the_basis_changes() {
     let mut s = snapshot();
     s.decide(entry(Kind::Constraint, "仅限好友私聊"), NOW + 1).unwrap();
