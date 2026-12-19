@@ -87,52 +87,14 @@ createApp(App).mount("#app");"##,
 }
 
 #[tokio::test]
-async fn qq_sources_are_independent_and_a_new_destination_is_only_a_review_signal() {
+async fn document_alone_and_commented_actions_do_not_confirm_an_implementation() {
     let f = Fixture::new().await;
-    f.write("docs/briefings.md", include_str!("../../../../docs/briefings.md"));
-    f.write("src/qq.rs", include_str!("../../briefing/qq.rs"));
-    f.write("src/qq/tests/boundaries.rs", include_str!("../../briefing/qq/tests/boundaries.rs"));
-    f.write("src/QqBot.vue", include_str!("../../../../src/components/QqBot.vue"));
-    f.write("src/qq/onebot.rs", include_str!("../../briefing/qq/onebot.rs"));
-    f.write(
-        "src/send_group_msg.rs",
-        r#"
-// client.call("send_group_msg", params);
-const EXAMPLE:&str="send_group_msg";
-#[cfg(test)] mod tests { fn group() { client.call("send_group_msg", params); } }"#,
-    );
-    let original = f.inspect().await;
-    let cap = &original.capabilities["qq-private"];
-    for k in ["test", "document", "implementation"] {
-        assert!(cap.evidence.iter().any(|e| e.kind == k), "{k}")
-    }
-    for k in ["countdown", "fullwidth", "resend", "recipient", "rebind-test", "private-doc"] {
-        assert!(cap.facets.contains_key(k), "{k} {:?}", cap.facets);
-    }
-    assert!(!cap.facets.contains_key("group-delivery"));
-    assert!(cap.evidence.iter().all(|e| original.files.contains_key(&e.path)));
-    f.write("src/send_group_msg.rs", r#"async fn other() { self.call("send_group_msg", params).await; }"#);
-    let changed = f.inspect().await;
-    let updated = &changed.capabilities["qq-private"];
-    assert!(updated.facets.contains_key("group-delivery"));
-    assert!(updated.next.contains("核对"));
-    f.write("src/qq/onebot.rs", "// no implementation");
-    let removed = f.inspect().await;
-    assert!(!removed.capabilities["qq-private"].facets.contains_key("recipient"));
-}
-
-#[tokio::test]
-async fn documentation_alone_is_not_implementation_or_verified_behavior() {
-    let f = Fixture::new().await;
-    f.write("docs/qq.md", "## QQ 私聊\n好友可在私聊中读取简报。");
-    f.write("src/qq/onebot.rs", r#"// client.call("send_private_msg", data);"#);
-    f.write("src/noise.rs", r#"const EXAMPLE:&str="send_group_msg";"#);
+    f.write("README.md", "# Notebook\n\n## 功能\n- **导出索引**：生成离线目录。");
+    f.write("src/Index.vue", "<!-- <button>导出索引</button> -->");
     let inventory = f.inspect().await;
-    let cap = &inventory.capabilities["qq-private"];
-    assert!(cap.evidence.iter().all(|e| e.kind == "document"));
+    let cap = inventory.capabilities.values().find(|cap| cap.name == "导出索引").unwrap();
+    assert!(cap.evidence.iter().all(|c| c.kind == "document"));
     assert!(cap.boundary.contains("尚未定位"));
-    assert!(!cap.input.contains("编号"));
-    assert!(!cap.output.contains("详情"));
     assert!(cap.facets.is_empty());
 }
 
@@ -273,12 +235,12 @@ async fn rust_workspace_distinguishes_argument_processing_from_executable_files_
 }
 
 #[tokio::test]
-async fn negative_qq_examples_shell_commands_and_credential_headers_do_not_seed_capabilities() {
+async fn negative_examples_shell_commands_and_credential_headers_do_not_seed_capabilities() {
     let f = Fixture::new().await;
-    f.write("README.md", "# Archive\n\nnpm run export --auth privatevalue\n\n只做离线归档。\n\n目前不支持 QQ 私聊。好友不能查询简报。\n");
-    f.write("docs/example.md", "示例\n```md\n## QQ 私聊\n好友可在私聊中读取简报。\n```\n");
+    f.write("README.md", "# Archive\n\nnpm run export --auth privatevalue\n\n只做离线归档。\n\n- **导出记录**：目前不支持导出记录。\n");
+    f.write("docs/example.md", "示例\n```md\n- **发布档案**：可以分享本地档案。\n```\n");
     let i = f.inspect().await;
-    assert!(!i.capabilities.contains_key("qq-private"));
+    assert!(!i.capabilities.keys().any(|id| id.starts_with("flow-")));
     assert!(!serde_json::to_string(&i).unwrap().contains("privatevalue"));
     assert_eq!(i.purpose, "只做离线归档。");
     f.write("README.md", "# Archive\n\nAuthorization: Basic QWxhZGRpbjpvcGVu\n");

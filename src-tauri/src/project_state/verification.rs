@@ -161,14 +161,9 @@ impl store::CognitionSnapshot {
         }
         for d in t.active().filter(|d| d.entry.kind == Kind::Constraint && t.premise_changed(d, summaries)) {
             let cap = d.entry.capability_id.as_ref().and_then(|id| caps.get(id));
-            let group = cap
-                .or_else(|| caps.get("qq-private"))
-                .filter(|c| c.facets.contains_key("group-delivery"))
-                .filter(|_| d.entry.capability_id.as_deref() == Some("qq-private") || contains_any(&d.entry.text, &["好友", "私聊", "QQ"]));
-            let title = group.map_or("约束所依据的项目状态已变化", |_| "有群聊发送调用，需核对私聊范围");
-            let hint =
-                group.map_or("请核实当前能力是否仍符合这条约束。", |_| "请核对该调用能否读取并发送项目简报。仅凭调用暂不能判定违反约束。");
-            let evidence = group.or(cap).map(|c| c.evidence.clone()).unwrap_or_default();
+            let title = "约束所依据的项目状态已变化";
+            let hint = "请对照当前输入、输出和适用范围复核原约束。仅凭依据变化暂不能判定违反约束。";
+            let evidence = cap.map(|c| c.evidence.clone()).unwrap_or_default();
             issues.push(Issue {
                 id: format!("scope-{}", d.id),
                 title: title.into(),

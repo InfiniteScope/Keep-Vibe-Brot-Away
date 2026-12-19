@@ -2,7 +2,7 @@
 //! description and explicit I/O or constraints may come from documentation.
 use super::*;
 
-fn prose(raw: &str, max: usize) -> Option<String> {
+pub(super) fn prose(raw: &str, max: usize) -> Option<String> {
     let s = raw.trim().trim_start_matches('\u{feff}').replace("**", "");
     let lower = s.to_ascii_lowercase();
     if s.is_empty()
@@ -49,7 +49,7 @@ fn prose(raw: &str, max: usize) -> Option<String> {
 
 // A later sentence can contain links or inline code. Use only a complete,
 // independently safe introduction, never try to clean a command into prose.
-fn description(s: &str) -> Option<String> {
+pub(super) fn description(s: &str) -> Option<String> {
     prose(s, 180).or_else(|| {
         let (i, sep) = ["。", ". ", "！", "! "].iter().filter_map(|sep| s.find(sep).map(|i| (i, sep))).min()?;
         let first = &s[..i + sep.len()];

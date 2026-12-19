@@ -2,6 +2,47 @@
 //! projection without invoking a package manager or running project scripts.
 use super::*;
 
+#[test]
+fn user_actions_have_local_evidence_and_stable_identifiers() {
+    let report = |intro: &str| {
+        let doc = format!("# Garden\n{intro}\n## 功能\n1. **导出账单。** 点击「导出报表」，生成当月文件。\n2. **导入明细。** 仅支持本地文件。");
+        inspect(&[
+            ("README.md", &doc),
+            ("src/Billing.vue", "<template>\n<button @click=\"save\">导出报表</button>\n</template>"),
+            ("tests/bill.test.ts", "test('导出账单',()=>{});"),
+            ("examples/main.vue", "<button>导入明细</button>"),
+        ])
+    };
+    let one = report("接收本地记录。");
+    let export = one.capabilities.values().find(|c| c.name == "导出账单").unwrap();
+    assert!(export.id.starts_with("flow-"));
+    assert!(export.evidence.iter().any(|e| e.kind == "implementation" && e.line == Some(2)));
+    assert!(export.evidence.iter().any(|e| e.kind == "test" && e.line == Some(1)));
+    assert!(export.evidence.iter().any(|e| e.kind == "document" && e.line == Some(4)));
+    let import = one.capabilities.values().find(|c| c.name == "导入明细").unwrap();
+    assert!(import.evidence.iter().all(|e| e.kind == "document"));
+    assert!(import.boundary.contains("仅支持本地文件"));
+    assert!(report("新增一行。\n接收本地记录。").capabilities.contains_key(&export.id));
+}
+
+#[test]
+fn english_workflows_distinguish_routes_cli_and_unimplemented_plans() {
+    let report = inspect(&[
+        (
+            "README.md",
+            "# Archive\n\n## Features\n- **Export records**: Write a file.\n- **List collections**: Inspect saved records.\n- **Erase account**: Not yet supported.\n- **Read credentials**: Bearer private123",
+        ),
+        ("server.py", "@app.get('/export-records')\ndef export_records(): pass"),
+        ("cli.py", "commands.add_parser('list-collections')"),
+    ]);
+    for (name, path) in [("Export records", "server.py"), ("List collections", "cli.py")] {
+        let c = report.capabilities.values().find(|c| c.name == name).unwrap();
+        assert!(c.evidence.iter().any(|e| e.kind == "implementation" && e.path == path));
+    }
+    assert_eq!(report.capabilities.keys().filter(|id| id.starts_with("flow-")).count(), 2);
+    assert!(!serde_json::to_string(&report).unwrap().contains("private123"));
+}
+
 fn inspect(data: &[(&str, &str)]) -> Inventory {
     let (paths, omitted) = candidates(data.iter().map(|(path, _)| path.as_bytes()));
     let (report, _) =

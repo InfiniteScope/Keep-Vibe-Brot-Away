@@ -44,7 +44,7 @@ async fn replay_handoff_baselines() {
     let commits = std::str::from_utf8(&data).unwrap().lines().rev().collect_vec();
     assert_eq!(commits.len(), 21);
     let mut prior = BTreeSet::new();
-    let mut before_qq = true;
+    let mut with_flows = 0;
     let mut transitions = 0;
     for sha in commits {
         let inventory = at(sha).await;
@@ -52,33 +52,20 @@ async fn replay_handoff_baselines() {
         assert!(!inventory.purpose.is_empty(), "{id} no README or manifest description");
         let caps = inventory.capabilities;
         let keys = caps.keys().cloned().collect::<BTreeSet<_>>();
-        let private = caps.get("qq-private");
-        let flags = private.map(|cap| cap.facets.keys().join(",")).unwrap_or_default();
-        println!(
-            "{id} sampled={} omitted={} purpose={} capabilities={} qq=[{flags}]",
-            inventory.files.len(),
-            inventory.omitted,
-            !inventory.purpose.is_empty(),
-            keys.iter().join(",")
-        );
+        let flows = caps.values().filter(|c| c.id.starts_with("flow-")).collect_vec();
+        println!("{id} sampled={} omitted={} flows={}", inventory.files.len(), inventory.omitted, flows.len());
         assert!(caps.values().all(|c| !c.evidence.is_empty() && c.evidence.iter().all(|e| inventory.files.contains_key(&e.path))));
-        if id == "a7be2dd" {
-            before_qq = false;
-        }
-        assert_eq!(private.is_none(), before_qq, "{id}");
-        if let Some(c) = private {
-            assert!(c.facets.contains_key("recipient"), "{id}");
-            assert!(!c.facets.contains_key("group-delivery"), "{id}");
-            for key in ["resend", "resend-test", "rebind-test"] {
-                assert_eq!(c.facets.contains_key(key), id == "b4dca29", "{id} {key}");
-            }
-            assert_eq!(c.facets.contains_key("countdown"), id != "a7be2dd", "{id}");
-            assert_eq!(c.facets.contains_key("fullwidth"), matches!(id, "4336a0b" | "b4dca29"), "{id}");
+        assert!(flows.len() <= 12);
+        with_flows += usize::from(!flows.is_empty());
+        for c in flows {
+            assert!(c.evidence.iter().any(|e| e.kind == "document" && e.line.is_some()));
+            assert!(c.evidence.iter().all(|e| e.line.is_some() && matches!(e.kind.as_str(), "document" | "implementation" | "test")));
         }
         if !prior.is_empty() && keys != prior {
             transitions += 1;
         }
         prior = keys;
     }
+    assert!(with_flows > 0, "no user actions found in the history");
     println!("20 transitions across 21 snapshots. Capability sets changed in {transitions} transitions.");
 }

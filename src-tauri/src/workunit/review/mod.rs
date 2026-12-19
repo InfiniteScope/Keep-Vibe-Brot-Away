@@ -19,12 +19,6 @@ mod commits;
 mod evidence;
 pub(crate) use evidence::{Batch, fingerprint, visible};
 
-pub(crate) fn private_recipient(path: &str, text: &str) -> bool {
-    let pair = Pair { path: path.to_owned(), old: String::new(), new: text.to_owned() };
-    let mut items = vec![];
-    tokens::inspect(&pair, &mut items);
-    items.iter().any(|item| item.kind == Kind::PrivateRecipient)
-}
 mod files;
 mod focus;
 mod observations;

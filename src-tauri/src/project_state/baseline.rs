@@ -4,7 +4,7 @@ use super::capability::{Capability, Inventory};
 use crate::{codex, prelude::*, workunit::git};
 
 mod entries;
-mod qq;
+mod flows;
 #[cfg(test)]
 pub(super) mod replay;
 mod targets;
@@ -113,8 +113,8 @@ fn priority(path: &str) -> Option<u8> {
         "main.rs" | "lib.rs" | "main.py" | "__main__.py" | "main.ts" | "main.js" | "main.go" | "index.js" | "index.ts" | "app.vue"
         | "app.tsx" | "cli.js" | "cli.ts" | "cli.py" | "tauri.conf.json" => 1,
         "package.json" | "cargo.toml" | "pyproject.toml" | "go.mod" => 2,
-        "onebot.rs" | "qq.rs" | "qqbot.vue" | "briefings.md" => 3,
-        _ if source && lower.contains("/qq/") => 4,
+        _ if source && (lower.ends_with(".vue") || lower.ends_with(".tsx") || lower.ends_with(".jsx") || lower.ends_with(".svelte")) => 3,
+        _ if source && matches!(name, "routes.py" | "routes.js" | "routes.ts" | "server.py" | "server.js" | "server.ts") => 4,
         _ if lower.starts_with("docs/") && name.ends_with(".md") => 5,
         _ if source && (lower.starts_with("tests/") || name == "tests.rs" || name.contains(".test.")) => 6,
         _ if source => 7,
@@ -154,7 +154,7 @@ fn load(paths: Vec<&str>, omitted: usize, mut read: impl FnMut(&str, usize) -> O
         }
     }
     entries::describe(&mut inventory, &sources);
-    inventory.include(qq::describe(&sources));
+    flows::describe(&mut inventory, &sources);
     (inventory, sources)
 }
 

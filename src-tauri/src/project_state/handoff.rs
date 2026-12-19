@@ -272,11 +272,11 @@ impl store::CognitionSnapshot {
             (
                 !review.contains(&c.id),
                 match c.id.as_str() {
-                    "qq-private" => 0,
-                    "overview" => 1,
-                    "desktop" | "web" | "cli" => 2,
-                    _ => 3,
+                    id if id.starts_with("flow-") => 0,
+                    "overview" | "build" | "test" | "desktop" | "web" | "cli" => 2,
+                    _ => 1,
                 },
+                Reverse(c.evidence.iter().map(|e| &e.kind).collect::<BTreeSet<_>>().len()),
             )
         };
         let capabilities = caps
@@ -291,17 +291,6 @@ impl store::CognitionSnapshot {
         let mut log = ReviewLog::recent(self);
         if !linked || t.incomplete {
             log.scenarios.clear();
-        } else if let Some(cap) = caps.get("qq-private") {
-            log.scenarios.insert(
-                0,
-                review::Focus::new(
-                    0,
-                    "改绑好友后，旧请求和目录编号还能用吗？",
-                    &cap.boundary,
-                    "请求可能还在排队。旧好友收到回复或新好友沿用旧编号，都需要排查授权范围。",
-                    &cap.next,
-                ),
-            );
         }
         let action = if !saved {
             "先检查项目记录的存储权限和完整性，再刷新本页。".into()
@@ -315,6 +304,8 @@ impl store::CognitionSnapshot {
             format!("重新核对「{}」的依据。{}", c.name, c.next)
         } else if !pending.is_empty() {
             "当前风险都已记录接受理由。继续前可查看这些理由和适用范围，检查结果仍按实际执行显示。".into()
+        } else if let Some(cap) = caps.values().filter(|c| c.id.starts_with("flow-")).sorted_by_key(order).next() {
+            format!("先核对「{}」。{}", cap.name, cap.next)
         } else if let Some(first) = log.scenarios.first() {
             first.check.clone()
         } else if let Some(c) = caps.values().sorted_by_key(order).find(|c| !c.next.is_empty()) {
