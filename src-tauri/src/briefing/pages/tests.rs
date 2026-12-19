@@ -126,7 +126,11 @@ async fn android_editions() {
     use super::super::{Briefings, tests::add_check};
     use crate::workunit::TestStatus::{Failed, Passed};
     let ch = Channel::new(KEY, DEMO.into()).unwrap();
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/reader-fixture");
+    // Isolated cross-repository runs should not rotate an existing test pairing.
+    let dir = std::env::var_os("KVBA_READER_FIXTURE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/reader-fixture"));
+    assert!(dir.is_absolute(), "KVBA_READER_FIXTURE must be an absolute test directory");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("example.code"), ch.pairing_text(KEY).unwrap()).unwrap();
     let origin = Utc::now().timestamp() - 8000;
