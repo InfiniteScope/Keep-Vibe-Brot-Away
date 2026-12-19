@@ -32,7 +32,7 @@ Windows 默认端点文件为：
 
 ## 外部适配器的安装位置
 
-使用 [Claude Code](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#claude-code)、[opencode](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#opencode) 或[旧版 Codex 通知](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#codex)时，点击对应的安装指南。Codex 内置检测和 [Qoder 钩子](#qoder)随桌面仓库提供。
+使用 [Claude Code](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#claude-code)、[opencode](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#opencode) 或[旧版 Codex 通知](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#codex)时，点击对应的安装指南。Codex 内置检测随桌面仓库提供。[Qoder 钩子](#qoder)随适配器仓库提供。
 
 | 已有配置 | 拆分后的处理 |
 | --- | --- |
@@ -40,7 +40,7 @@ Windows 默认端点文件为：
 | 已导出的独立钩子或已安装的 opencode 插件 | 可继续使用。更新时从适配器仓库重新导出或复制 |
 | opencode 插件 | 请从适配器仓库复制独立插件。桌面仓库不会自动安装 |
 | 旧 Codex `notify` | 脚本位于 `kvba-adapters/adapters/codex-notify/`。已使用桌面检测时不必重复配置 |
-| Qoder | 继续使用本仓库的 `adapters/qoder-hook/`，无需迁移 |
+| Qoder | 更新已有钩子的脚本绝对路径，重启 IDE |
 
 ### Claude Code
 
@@ -79,35 +79,7 @@ Windows 桌面启动环境可能缺少终端的 PATH。KVBA 优先检查 Git for
 
 ## Qoder
 
-把 [hooks.sample.json](../adapters/qoder-hook/hooks.sample.json) 的 `hooks` 合入 Qoder 设置文件，并把命令里的占位路径换成 `kvba-qoder-hook.mjs` 的绝对路径。标准构建读取 `~/.qoder/settings.json`；本机 Qoder CN 构建的设置文件是 `%USERPROFILE%\.qoder-cn\settings.json`（以实际构建加载的为准）。改完必须重启 IDE，Qoder 暂不支持 hooks 热加载。
-
-也可以运行安装脚本，它会自动选择当前构建的设置文件、先备份、只追加缺失的事件：
-
-```powershell
-node adapters\qoder-hook\install-settings.mjs --dry-run   # 先看将改什么
-node adapters\qoder-hook\install-settings.mjs
-```
-
-脚本不会打印设置内容（文件里有凭据），重复执行不会重复追加。
-
-样例订阅 `UserPromptSubmit`、`PostToolUse`、`PostToolUseFailure`、`Stop`、`SubagentStop` 与 `SessionEnd`。工具名会归一化为门控使用的小写名（`Bash` ≡ `run_in_terminal`）。
-
-手工验证可使用下面的虚构事件，无需启动 KVBA。请在单独的 PowerShell 窗口运行，验证后关闭窗口，以免调试变量影响后续会话。
-
-```powershell
-$env:KVBA_HOOK_DEBUG = "1"
-$env:KVBA_HOOK_DRY_RUN = "1"
-'{"hook_event_name":"PostToolUse","session_id":"manual","cwd":"C:\\project","tool_name":"Bash","tool_input":{"command":"cargo test"},"tool_response":"ok","transcript_path":""}' |
-  node adapters\qoder-hook\kvba-qoder-hook.mjs
-```
-
-`KVBA_HOOK_DEBUG=1` 只向标准错误输出固定的事件类型和处理状态。`KVBA_HOOK_DRY_RUN=1` 会跳过上报，向标准输出写一行完整的归一化事件，其中可能包含项目路径、命令、提示词和工具输出。请只用虚构数据试跑，避免把真实事件粘贴到日志或工单。正常运行时适配器读取 `endpoint.json`，向本机 KVBA 上报。
-
-**Qoder 如何认定一次执行的结果**
-
-IDE 的 `PostToolUse.tool_response` 是文本。钩子只在本机读取 `transcript_path` 指向的会话记录，最多取末尾 512 KiB。提供 `tool_use_id` 时，调用和结果必须能一一对应，还要核对会话、工具、命令和已知执行目录。旧钩子缺少调用编号时，仅使用完整可读记录中能唯一定位的调用。结果中断、信号终止、证据矛盾或无法唯一匹配时，退出码留空，状态为 `Unknown`。
-
-钩子会向本机 KVBA 提交执行编号、命令、已知目录、退出码、输出定位和有限摘录。执行目录缺失时保持空值。即使能确认这次执行失败，也不能用另一个目录的成功来解除提醒。项目根目录仅用于确定项目归属。重复回调依据稳定的调用标识去重，回合结束优先使用轮次或事件编号。完全缺少可靠标识时，不能保证识别出重复的结束通知。
+在本地 kvba-adapters 仓库打开 `docs/qoder.md`，按说明安装 `adapters/qoder-hook/`。旧用户先备份设置，把已有命令中的脚本路径换成新仓库的绝对路径，再重启 IDE。避免同时注册两份钩子。桌面端继续接收原有事件。
 
 ## 共用故障排查
 
