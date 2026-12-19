@@ -164,6 +164,43 @@ for (const [width, scheme] of [[460, "light"], [320, "dark"]]) {
   });
 }
 
+test("首次接手区分提交和净变化，切换项目时清除展开的历史", async t => {
+  const page = await open(t, 320, "dark", () => {
+    const report = window.mock.report;
+    const cap = report.capabilities[0];
+    report.purpose = "把观测资料整理成潮位日报。";
+    report.acknowledgedVersion = null;
+    report.acknowledgedAt = null;
+    report.capabilities = [
+      {...cap, id: "overview", name: "项目用途", purpose: report.purpose},
+      {...cap, id: "build", name: "构建项目"},
+      {...cap, id: "flow-import", name: "导入观测表", purpose: "批量读取观测记录。"},
+    ];
+    report.changes = [];
+    report.comparison = {label: "尚未确认过版本", since: null, complete: false};
+    report.history = {
+      note: "最近的本机提交", count: 1,
+      groups: [{title: "潮位数据", detail: "补齐缺失日期", commits: [
+        {id: "ab34cd56".repeat(5), at: 1797206400, subject: "支持整月导出", paths: ["src/" + "ocean".repeat(50) + ".py"]},
+      ]}],
+    };
+  });
+  await page.getByText("导入观测表", {exact:true}).first().waitFor();
+  assert.equal(await page.getByText("把观测资料整理成潮位日报。", {exact:true}).count(), 1);
+  assert.ok(!await page.getByText("构建项目", {exact:true}).isVisible());
+  await page.getByText("潮位数据", {exact:true}).click();
+  await page.getByText("支持整月导出", {exact:true}).waitFor();
+  await page.getByText("ab34cd56", {exact:true}).waitFor();
+  await page.getByText(/src\/ocean/).first().waitFor();
+  await fits(page);
+  await page.getByText(/技术入口与项目说明/).click();
+  await page.getByText("构建项目", {exact:true}).waitFor();
+  await page.evaluate(() => window.choose("two"));
+  await page.getByText("独立仓库", {exact:true}).waitFor();
+  assert.doesNotMatch(await page.locator(".handoff").textContent(), /潮位数据|整月导出|ab34cd56|导入观测表/);
+  assert.ok(await page.evaluate(() => window.mock.calls.every(c => c.name === "project_handoff")));
+});
+
 test("写入冲突保留草稿，刷新后显式重试，替代关系可追溯", async t => {
   const page = await open(t, 320, "dark");
   await click(page,"记录决策");

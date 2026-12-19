@@ -84,7 +84,21 @@ export interface Decision extends DecisionInput {
   stale: boolean;
 }
 
+export interface WorkHistory {
+  count: number;
+  note: string;
+  groups: {
+    title: string;
+    detail: string;
+    commits: { id: string; at: number; subject: string; paths: string[] }[];
+  }[];
+}
+
+const supporting = new Set(["overview", "build", "test", "desktop", "web", "cli"]);
+export const isWorkflow = (cap: Capability) => !supporting.has(cap.id);
+
 export interface Handoff {
+  history?: WorkHistory | null;
   projectKey: string;
   version: number;
   saved: boolean;

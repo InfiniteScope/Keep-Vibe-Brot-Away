@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, shallowRef, watch } from "vue";
-import { handoff, when, type Decision, type DecisionInput, type Handoff, type Period } from "../lib/handoff";
+import { handoff, isWorkflow, when, type Decision, type DecisionInput, type Handoff, type Period } from "../lib/handoff";
 import Capabilities from "./handoff/Capabilities.vue";
 import Citations from "./handoff/Citations.vue";
 import DecisionEditor from "./handoff/DecisionEditor.vue";
 import DecisionLog from "./handoff/DecisionLog.vue";
 import MoreRows from "./handoff/MoreRows.vue";
 import ReviewChecks from "./handoff/ReviewChecks.vue";
+import SemanticBrief from "./handoff/SemanticBrief.vue";
 
 const props = defineProps<{ projectKey: string }>();
 const data = shallowRef<Handoff>();
@@ -14,7 +15,8 @@ const period = ref<Period>("checkpoint");
 const labels = { added: "新增", removed: "移除", changed: "变化", resolved: "已解决", review: "待核对" };
 const draft = shallowRef<DecisionInput>();
 const error = ref(""), feedback = ref("");
-const changes = ref<HTMLElement>(), checks = ref<HTMLElement>();
+const changes = ref<HTMLElement>(), checks = ref<HTMLElement>(), abilities = ref<HTMLElement>();
+const workflows = computed(() => data.value?.capabilities.filter(isWorkflow) ?? []);
 type Request = "read" | "acknowledge" | "record";
 const busy = ref<Request>();
 const disabled = computed(() => !!busy.value || !data.value?.saved);
@@ -108,7 +110,31 @@ function jump(target?: HTMLElement) {
               <span v-if="!data.linked">仅本机记录</span>
             </div>
             <p v-if="data.purpose" class="purpose">{{ data.purpose }}</p>
+            <button v-if="workflows.length" class="reading-link workflow-index" @click="jump(abilities)">
+              {{ workflows.slice(0, 3).map(cap => cap.name).join(" · ") }}{{ workflows.length > 3 ? " 等" : "" }} ›
+            </button>
           </header>
+          <section v-if="data.history?.groups.length" class="recent-work" aria-label="最近工作">
+            <div class="reading-row">
+              <h3>最近工作</h3>
+              <span class="reading-meta">{{ data.history.count }} 次提交 · 验证结果另列</span>
+            </div>
+            <MoreRows :items="data.history.groups" :limit="2" label="工作主题" v-slot="{ item: group }">
+              <details :key="group.title + group.commits[0]?.id" class="work-topic">
+                <summary><strong>{{ group.title }}</strong><span v-if="group.detail && group.detail !== group.title">{{ group.detail }}</span></summary>
+                <article v-for="commit in group.commits" :key="commit.id">
+                  <div class="reading-options reading-meta">
+                    <code :title="commit.id">{{ commit.id.slice(0, 8) }}</code>
+                    <time v-if="commit.at">{{ when(commit.at) }}</time>
+                  </div>
+                  <p>{{ commit.subject }}</p>
+                  <code v-for="file in commit.paths" :key="file" dir="ltr">{{ file }}</code>
+                </article>
+              </details>
+            </MoreRows>
+            <p class="reading-meta">提交可能被后续修改或撤回，当前差异请看「净变化」。</p>
+          </section>
+          <p v-if="data.history?.note" class="reading-meta">{{ data.history.note }}</p>
           <section class="next-step">
             <h3>下一步</h3>
             <p>{{ data.next || "核对能力范围，再确认本次阅读位置。" }}</p>
@@ -123,7 +149,10 @@ function jump(target?: HTMLElement) {
             <ul><li v-for="(note, i) in data.coverage" :key="i">{{ note }}</li></ul>
           </details>
 
-          <Capabilities :data="data" :disabled="disabled" @merge="edit('merge', null, $event)" />
+          <SemanticBrief :key="data.projectKey + ':' + data.version" :data="data" />
+          <div ref="abilities" tabindex="-1">
+            <Capabilities :data="data" :disabled="disabled" @merge="edit('merge', null, $event)" />
+          </div>
           <section ref="changes" tabindex="-1" class="reading-section">
             <div class="reading-row">
               <h3>净变化</h3>

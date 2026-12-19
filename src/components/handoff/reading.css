@@ -31,6 +31,12 @@
 .handoff summary { width: fit-content; padding-block: 4px; }
 .handoff .reading-link:enabled:hover, .handoff summary:hover { text-decoration: underline; text-underline-offset: 3px; }
 .handoff .purpose { margin-top: 7px; }
+.handoff .workflow-index { display: block; text-align: left; overflow-wrap: anywhere; }
+.handoff .recent-work { margin: 8px 0 2px; border-top: 1px solid var(--divider); padding-top: 8px; }
+.handoff .recent-work h3 { font-size: 14px; }
+.handoff .work-topic summary span { margin-inline-start: 7px; color: var(--ink); font-weight: 400; }
+.handoff .work-topic article { padding-inline-start: 10px; margin-bottom: 8px; border-inline-start: 2px solid var(--divider); }
+.handoff .work-topic article > code { display: block; font-size: 12px; color: var(--muted); unicode-bidi: isolate; }
 .handoff .next-step {
   margin: 14px 0 4px; position: relative; padding: 11px 14px 10px 35px; border-radius: var(--r-s);
   background: color-mix(in srgb, var(--primary-container) 34%, var(--surface));
