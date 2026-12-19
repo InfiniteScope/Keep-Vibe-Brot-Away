@@ -17,7 +17,7 @@ catalog!(#[serde(rename_all = "lowercase")] pub(super) enum Verification, labels
     Unknown => ("unknown", "未知"), Passed => ("passed", "通过"), Failed => ("failed", "失败"),
 });
 
-guides!(pub(super) enum Topic {
+guides!(pub(crate) enum Topic {
     Risk => "事件中有待核对的风险信号", "事件标记只能提示检查方向，尚不能确认缺陷。", "定位相关事件，核对外部调用、异常处理或遗留标记。";
     Configuration => "依赖、构建或运行配置", "已有环境能运行，不代表新环境也能安装或构建。", "核对清单和锁文件，再用干净环境检查安装与构建。";
     Authentication => "登录与身份验证", "登录流程可能受影响。", "核对登录成功、失败和会话过期用例。";
@@ -80,9 +80,9 @@ fn brief_id(unit: &WorkUnit, category: Topic) -> String {
 }
 
 /// Preserve the existing feed GUID when the original file evidence ages out.
-pub(crate) fn check_brief_id(u: &WorkUnit) -> String {
+pub(crate) fn check_brief(u: &WorkUnit) -> (String, Topic) {
     let category = gather(u, std::iter::empty()).into_iter().find(|(_, g)| !g.checks.is_empty()).map_or(Topic::Checks, |(t, _)| t);
-    brief_id(u, category)
+    (brief_id(u, category), category)
 }
 
 // Keep the narrow projection on disk as well. On startup we reconstruct it

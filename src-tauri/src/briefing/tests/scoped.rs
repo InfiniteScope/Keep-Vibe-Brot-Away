@@ -55,6 +55,278 @@ const WEB: &str = "C:/repo/private_web";
 const DESKTOP: &str = "C:/repo/desktop";
 
 #[test]
+fn same_second_fallback_and_bounded_ids_do_not_hide_distinct_executions() {
+    use crate::events::content_fingerprint;
+    let make = |cwd: &str, code: i32, session: &str, id: &str| {
+        NormalizedEvent {
+            schema: SCHEMA.into(),
+            project_path: "C:/repo".into(),
+            emitter: "qoder-hook".into(),
+            event_type: "tool.completed".into(),
+            tool_name: "bash".into(),
+            ts: WHEN,
+            session_id: session.into(),
+            execution: Some(ExecutionEvidence {
+                id: id.into(),
+                command: "npm test".into(),
+                cwd: cwd.into(),
+                result_source: "adapter".into(),
+                exit_code: Some(code),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .sanitize()
+        .unwrap()
+    };
+    let first = make(WEB, 1, "run", "");
+    let second = make(DESKTOP, 0, "run", "");
+    assert_eq!(content_fingerprint(&first), content_fingerprint(&make(WEB, 1, "run", "")));
+    for distinct in [&second, &make(WEB, 0, "run", ""), &make(DESKTOP, 1, "run", "")] {
+        assert_ne!(first.id, distinct.id);
+        assert_ne!(content_fingerprint(&first), content_fingerprint(distinct));
+    }
+    let end = NormalizedEvent { id: "end".into(), event_type: "turn.ended".into(), execution: None, ..first.clone() };
+    let sequence = VecDeque::from([first, second, end]);
+    let unit = workunit::aggregate_at_boundary(&sequence, "end").unwrap().work_unit;
+    assert_eq!(unit.checks().count(), 2);
+    let (a, b) = ("用".repeat(100) + "a", "用".repeat(100) + "b");
+    let left = make(WEB, 1, &a, &a);
+    assert!(left.session_id.chars().count() <= 96 && left.execution.as_ref().unwrap().id.chars().count() <= 96);
+    assert_ne!(left.session_id, make(WEB, 0, &b, &a).session_id);
+    assert_ne!(left.execution.as_ref().unwrap().id, make(WEB, 0, &a, &b).execution.unwrap().id);
+    assert_eq!(left.clone().sanitize().unwrap().id, left.id);
+}
+
+fn pending_xml(s: &CognitionSnapshot) -> String {
+    let mut book = Book::new(KEY);
+    book.items = model::rebuild(s, &[], None);
+    book.mobile = super::super::mobile::build(s, &book.items);
+    let mut selected = Project::default().plan(&book, Time::from_timestamp(WHEN + 31 * 86400, 0).unwrap());
+    selected.ready.retain(|e| e.urgent());
+    selected.xml("示例")
+}
+
+#[test]
+fn compacted_quiet_recoveries_are_bounded_and_cannot_reopen_a_failure() {
+    let mut s = snap(vec![]);
+    for i in 0..150 {
+        for status in [1, 0] {
+            let mut u = turn(2 * i + 2 - i64::from(status), &[(WEB, "npm test", status)]);
+            u.session_id = format!("job-{i}");
+            s.project.retire(&u);
+        }
+    }
+    assert!(s.project.valid(KEY));
+    assert!(s.project.checks.digests.len() <= 128);
+    assert_eq!(s.project.checks.passed.len(), 128);
+    assert!(s.unresolved().groups.is_empty());
+    assert!(!pending_xml(&s).contains("<item>"));
+}
+
+#[test]
+fn tied_timestamps_do_not_reorder_mobile_editions_on_compaction() {
+    let units = (1..=9)
+        .map(|i| {
+            let mut u = turn(i, &[(WEB, "npm test", 1)]);
+            u.session_id = format!("job-{i}");
+            u.start_at = WHEN;
+            u.end_at = WHEN + 1;
+            u
+        })
+        .collect();
+    let mut s = snap(units);
+    let xml = pending_xml(&s);
+    while !s.work_units.is_empty() {
+        s.project.retire(&s.work_units.remove(0));
+        assert_eq!(short_id(pending_xml(&s), 32), short_id(&xml, 32));
+    }
+}
+
+#[test]
+fn other_sessions_cannot_cut_short_a_quiet_recovery_when_both_turns_retire() {
+    let mut live = ProjectLive::default();
+    let mut original = None;
+    let service = Briefings::default();
+    let dir = tempfile::tempdir().unwrap();
+    let project = service.project(KEY, dir.path().to_owned()).unwrap();
+    for n in 1..=102 {
+        let runs: &[(&str, &str, i32)] = match n {
+            1 => &[(WEB, "npm test", 1)],
+            2 => &[(WEB, "npm test", 0)],
+            _ => &[],
+        };
+        let mut u = turn(n, runs);
+        u.start_at = WHEN + n;
+        u.end_at = u.start_at;
+        if n > 2 {
+            u.session_id = "other".into();
+        }
+        assert!(live.record(&u, &[]));
+        if ![2, 101, 102].contains(&n) {
+            continue;
+        }
+        let s = live.snapshot(KEY);
+        assert!(s.unresolved().groups.is_empty());
+        let mut book = Book::new(KEY);
+        book.items = model::rebuild(&s, &[], None);
+        book.mobile = super::super::mobile::build(&s, &book.items);
+        let due = Time::from_timestamp(WHEN + 2 + workunit::QUIET, 0).unwrap();
+        let early = project.plan(&book, Time::from_timestamp(WHEN + 103, 0).unwrap());
+        let ready = project.plan(&book, due);
+        assert_eq!(early.next, Some(due), "turn {n}");
+        let before = early.xml("示例");
+        let after = ready.xml("示例");
+        assert!(before.contains("待确认") && after.contains("已复查"));
+        let both = (short_id(before, 32), short_id(after, 32));
+        assert_eq!(&both, original.get_or_insert_with(|| both.clone()), "turn {n}");
+        if n == 102 {
+            service.activity(KEY, &turn(2, &[]).activity_key(), WHEN + 103, WHEN + 103);
+            let extended = project.plan(&book, due);
+            let later = Time::from_timestamp(WHEN + 103 + workunit::QUIET, 0).unwrap();
+            assert_eq!(extended.next, Some(later));
+            assert_eq!(short_id(extended.xml("示例"), 32), both.0);
+            assert_eq!(short_id(project.plan(&book, later).xml("示例"), 32), both.1);
+        }
+    }
+}
+
+#[test]
+fn archived_v2_keys_match_only_the_same_execution_scope_after_upgrade() {
+    const ROOT: &str = "/project/private_web";
+    let failure = turn(1, &[(ROOT, "npm test", 1)]);
+    let current = *failure.scoped_checks().first_key_value().unwrap().0;
+    let mut s = snap(vec![]);
+    s.project.retire(&failure);
+    let mut history = serde_json::to_value(&s.project.checks).unwrap();
+    // The 773583b ledger stored only the canonical id and command class.
+    // Its id already bound the scope tag, directory and exact command.
+    let key = json!({"id":[211,76,10,114,211,248,182,243,168,254,82,55,59,89,188,123],"class":"npm"});
+    history["groups"][0]["open"][0]["key"] = key.clone();
+    history["groups"][0]["original"][0] = key;
+    s.project.checks = serde_json::from_value(history).unwrap();
+    let old = s.project.checks.groups[0].open[0].key;
+    assert!(!old.scoped && current.scoped);
+    assert_eq!(old, current);
+    assert_eq!(old.comparison_id("shared"), current.comparison_id("shared"));
+    assert_eq!(BTreeSet::from([old, current]).len(), 1);
+    assert_eq!(std::collections::HashSet::from([old, current]).len(), 1);
+    let mut no_directory = turn(2, &[(ROOT, "npm test", 0)]);
+    no_directory.executions.clear();
+    s.work_units.extend([no_directory, turn(3, &[("", "npm test", 0)]), turn(4, &[(DESKTOP, "npm test", 0)])]);
+    assert_eq!(s.unresolved().groups.len(), 1);
+    assert!(pending_xml(&s).contains("待确认"));
+    s.work_units.push(turn(5, &[(ROOT, "npm test", 0)]));
+    assert!(s.unresolved().groups.is_empty());
+    assert!(s.unresolved().passed.iter().any(|p| p.key == old && p.key.scoped));
+    assert!(!pending_xml(&s).contains("待确认"));
+}
+
+#[test]
+fn upgrading_v1_recovers_per_execution_scopes_and_only_matching_runs_close_the_failure() {
+    let a = turn(1, &[(WEB, "cargo test", 1), (DESKTOP, "cargo test", 0)]);
+    let mut unknown = turn(2, &[(WEB, "cargo test", 0)]);
+    unknown.tests[0].status = TestStatus::Unknown;
+    unknown.executions[0].exit_code = None;
+    let compile = turn(3, &[(WEB, "cargo test --no-run", 0)]);
+    let mut legacy = serde_json::to_value(snap(vec![a, unknown, compile])).unwrap();
+    legacy["schemaVersion"] = json!(1);
+    legacy.as_object_mut().unwrap().remove("project");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(cognition_store::COGNITION_FILE), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let mut s = cognition_store::restore(dir.path(), KEY).unwrap().unwrap();
+    assert!(s.project.migrated && s.unresolved().groups.len() == 1);
+    assert!(pending_xml(&s).contains("Rust 测试失败"));
+    s.work_units.push(turn(4, &[(WEB, "cargo test", 0)]));
+    assert!(s.unresolved().groups.is_empty());
+    assert!(!pending_xml(&s).contains("待确认"));
+}
+
+#[test]
+fn compaction_matches_full_replay_across_partial_retries_and_quiet_boundaries() {
+    // 243 timelines with a no-check turn able to extend a recovery. The gap
+    // at 1950 closes the previous digest before the next possible recurrence.
+    for case in 0..243u32 {
+        let mut units = vec![];
+        for (i, at) in [0, 100, 300, 1050, 1950].into_iter().enumerate() {
+            let mut attempts = vec![];
+            let value = (case / 3u32.pow(i as u32)) % 3;
+            if value < 2 {
+                attempts.push((WEB, "npm test", value as i32));
+            }
+            if i == 0 || i == 2 {
+                attempts.push((DESKTOP, "npm test", 1));
+            }
+            if i == 1 || i == 4 {
+                attempts.push((DESKTOP, "npm test", 0));
+            }
+            let mut u = turn(i as i64 + 1, &attempts);
+            u.end_at = WHEN + at;
+            u.start_at = u.end_at;
+            units.push(u);
+        }
+        let mut s = snap(units);
+        let alerts = pending_xml(&s);
+        let current = s.unresolved();
+        for split in 1..=5 {
+            let old = s.work_units.remove(0);
+            s.project.retire(&old);
+            assert!(s.project.valid(KEY), "case {case}, cut {split}");
+            assert_eq!(s.unresolved(), current, "case {case}, cut {split}");
+            assert_eq!(pending_xml(&s), alerts, "case {case}, cut {split}");
+        }
+    }
+}
+
+#[test]
+fn legacy_commit_time_fallback_cannot_replace_an_observed_or_ambiguous_start() {
+    use crate::workunit::review::{Kind, Start};
+    let mut u = super::mobile::changed(42, WHEN + 60, Kind::Publish);
+    let head = "a".repeat(40);
+    u.agent = crate::codex::EMITTER.into();
+    u.change_set.base_ref = Some(head.clone());
+    u.change_set.files.clear();
+    let mut page = std::mem::take(&mut u.change_set.review.as_mut().unwrap().page);
+    page.committed = Some(serde_json::from_value(json!({"head":head,"at":u.end_at,"count":1})).unwrap());
+    let recovered = BTreeMap::from([(u.id.clone(), page)]);
+    assert_eq!(qq::questions(&snap(vec![u.clone()]), &recovered).len(), 1);
+    for state in [Start::Shared, Start::Moved, Start::Observed { head, dirty: false }] {
+        u.change_set.review.as_mut().unwrap().start = Some(state.clone());
+        assert!(qq::questions(&snap(vec![u.clone()]), &recovered).is_empty(), "fallback used for {state:?}");
+    }
+}
+
+#[test]
+fn a_retry_during_a_busy_round_cannot_renumber_the_original_open_alert_when_it_ages_out() {
+    let mut live = ProjectLive::default();
+    let mut original = None;
+    for n in 1..=104 {
+        let attempts: &[(&str, &str, i32)] = match n {
+            1 | 3 => &[(WEB, "npm test", 1)],
+            2 => &[(WEB, "npm test", 0)],
+            _ => &[],
+        };
+        let mut u = turn(n, attempts);
+        if n <= 3 {
+            u.end_at = WHEN + n * 10;
+            u.start_at = u.end_at - 1;
+        }
+        assert!(live.record(&u, &[]));
+        if ![1, 3, 100, 101, 102, 103, 104].contains(&n) {
+            continue;
+        }
+        let s = live.snapshot(KEY);
+        assert!(s.project.valid(KEY));
+        let s: CognitionSnapshot = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        let items = model::rebuild(&s, &[], None);
+        let editions = super::super::mobile::build(&s, &items);
+        let active = editions.iter().filter(|e| e.urgent()).collect_vec();
+        assert_eq!(active.len(), 1, "turn {n}");
+        assert_eq!(original.get_or_insert_with(|| active[0].id.clone()), &active[0].id, "turn {n}");
+    }
+}
+
+#[test]
 fn unresolved_checks_outlive_the_window_and_recheck_without_a_new_alert() {
     let dir = tempfile::tempdir().unwrap();
     let mut live = ProjectLive::default();

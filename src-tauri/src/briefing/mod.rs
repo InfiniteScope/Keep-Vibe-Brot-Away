@@ -11,13 +11,13 @@ mod rss;
 mod vault;
 
 pub(crate) use desktop::*;
-pub(crate) use model::check_brief_id;
+pub(crate) use model::{Topic, check_brief};
 pub(crate) use recovery::{last_committed, recover};
 
 use crate::cognition_store::{self, CognitionSnapshot};
 use crate::prelude::*;
 use chrono_tz::Tz;
-use model::{BriefItem, Reading, Time, Topic, Verification, hex};
+use model::{BriefItem, Reading, Time, Verification, hex};
 
 const STORE: &str = "briefings.json";
 const INVALID: &str = "简报记录不可读或版本不匹配。已暂停投递，请检查本地快照。";

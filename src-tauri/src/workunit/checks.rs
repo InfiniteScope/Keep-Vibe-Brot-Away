@@ -74,13 +74,50 @@ pub(super) fn mentions_test(text: &str) -> bool {
     TESTS.iter().any(|(marker, _)| text.contains(marker))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Serialize, Deserialize)]
 pub(crate) struct CheckKey {
     id: [u8; 16],
     class: Option<Class>,
+    // v2 already included the scope tag and directory in the canonical id.
+    // This newer flag only describes the provenance of a displayed result.
+    #[serde(default)]
+    pub(crate) scoped: bool,
+}
+
+impl PartialEq for CheckKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl PartialOrd for CheckKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CheckKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.identity().cmp(&other.identity())
+    }
+}
+
+impl std::hash::Hash for CheckKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity().hash(state);
+    }
 }
 
 impl CheckKey {
+    fn identity(&self) -> ([u8; 16], Option<Class>) {
+        (self.id, self.class)
+    }
+
+    /// Match keys across snapshots without including display metadata.
+    pub(crate) fn comparison_id(&self, session: &str) -> String {
+        short_id(serde_json::to_vec(&(session, self.identity())).unwrap(), 32)
+    }
+
     pub fn describe(self) -> Option<(&'static str, Check)> {
         self.class.map(Class::describe)
     }
@@ -102,7 +139,7 @@ impl CheckKey {
         }
         let mut id = [0; 16];
         hash.finalize_xof().fill(&mut id);
-        Self { id, class: identify(command) }
+        Self { id, class: identify(command), scoped: scope == "cwd" }
     }
 }
 

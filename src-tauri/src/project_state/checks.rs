@@ -8,6 +8,8 @@ records! { derive(Debug, PartialEq, Eq)
     pub(crate) struct OpenFailure {
         pub unit: String, pub at: i64, pub brief_id: String, pub session: String,
         pub original: Vec<CheckKey>, pub open: Vec<Attempt>,
+        #[serde(default)] pub topic: Option<crate::briefing::Topic>,
+        #[serde(default)] pub recurring: bool,
     }
 
     #[derive(Copy)] pub(crate) struct Attempt {
@@ -16,10 +18,20 @@ records! { derive(Debug, PartialEq, Eq)
 
     #[derive(Default)] pub(crate) struct CheckHistory {
         pub groups: Vec<OpenFailure>, pub passed: Vec<Passed>,
+        // Only sessions with a still-unpublished recovery or a reused phone
+        // GUID need an override. The ledger above always shows the real outcome.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub digests: BTreeMap<String, Digest>,
+    }
+
+    pub(crate) struct Digest {
+        pub through: i64, pub unit: String, pub groups: Vec<OpenFailure>, pub fixed: BTreeSet<CheckKey>,
     }
 
     pub(crate) struct Passed {
         pub session: String, pub unit: String, pub at: i64, pub key: CheckKey,
+        #[serde(default)] pub rechecked: bool,
+        #[serde(default)] pub head:Option<String>, #[serde(default)] pub changed:bool,
     }
 }
 
@@ -36,6 +48,67 @@ pub(crate) fn eligible(unit: &WorkUnit, key: &str) -> bool {
         && marker(&unit.id, "wu_", 16)
         && !unit.session_id.is_empty()
         && (0..=253402214399).contains(&unit.end_at)
+}
+
+pub(crate) fn same_round(previous: i64, u: &WorkUnit) -> bool {
+    let start = u.active_since.unwrap_or(u.start_at);
+    let start = if (1..=u.end_at).contains(&start) { start } else { u.end_at };
+    start < previous.saturating_add(QUIET)
+}
+
+impl OpenFailure {
+    fn new(session: &str, u: &WorkUnit, original: Vec<CheckKey>, cleared: &BTreeSet<CheckKey>) -> Self {
+        let (brief_id, topic) = crate::briefing::check_brief(u);
+        let recurring = original.len() == 1 && cleared.contains(&original[0]);
+        let open = original.iter().map(|&key| Attempt { key, latest: u.end_at }).collect();
+        Self { unit: u.id.clone(), at: u.end_at, brief_id, topic: Some(topic), recurring, session: session.to_owned(), original, open }
+    }
+
+    fn valid(&self) -> bool {
+        marker(&self.unit, "wu_", 16)
+            && marker(&self.brief_id, "brief-", 24)
+            && marker(&self.session, "", 32)
+            && (0..=253402214399).contains(&self.at)
+            && !self.open.is_empty()
+            && self.original.len() <= workunit::MAX_WORKUNIT_EVENTS
+            && self.open.iter().all(|a| self.original.contains(&a.key) && (self.at..=253402214399).contains(&a.latest))
+    }
+}
+
+impl Digest {
+    fn remove(&mut self, done: impl Fn(&CheckKey) -> bool) {
+        for g in &mut self.groups {
+            g.open.retain(|a| !done(&a.key));
+        }
+        self.groups.retain(|g| !g.open.is_empty());
+    }
+
+    pub fn settle(&mut self) {
+        let fixed = std::mem::take(&mut self.fixed);
+        self.remove(|key| fixed.contains(key));
+    }
+
+    fn valid(&self, session: &str, active: &[OpenFailure], passed: &[Passed]) -> bool {
+        let mut held = BTreeSet::new();
+        let valid = self
+            .groups
+            .iter()
+            .all(|g| g.session == session && g.valid() && g.open.iter().all(|a| a.latest <= self.through && held.insert(a.key)));
+        let live = active.iter().filter(|g| g.session == session).flat_map(|g| g.open.iter().map(|a| a.key)).collect::<BTreeSet<_>>();
+        valid
+            && !held.is_empty()
+            && marker(&self.unit, "wu_", 16)
+            && (0..=253402214399).contains(&self.through)
+            && self.fixed.iter().all(|key| held.remove(key) && passed.iter().any(|p| p.session == session && p.key == *key))
+            && held == live
+    }
+}
+
+// The same transition applies whether a retry is still in the evidence
+// window or already compacted. Re-failing before the digest keeps its GUID.
+pub(crate) fn alert_keys(failed: &[CheckKey], passed: Vec<CheckKey>, fixed: &mut BTreeSet<CheckKey>) -> Vec<CheckKey> {
+    fixed.extend(passed);
+    failed.iter().copied().filter(|k| !fixed.remove(k)).collect()
 }
 
 // Both the compacted history and a fresh briefing use this reducer. The last
@@ -72,45 +145,104 @@ impl CheckHistory {
             || !self.passed.iter().all(|p| {
                 marker(&p.session, "", 32)
                     && marker(&p.unit, "wu_", 16)
+                    && p.head.as_ref().is_none_or(|h| marker(h, "", 40) || marker(h, "", 64))
                     && (0..=253402214399).contains(&p.at)
                     && seen.insert((&p.session, p.key))
             })
         {
             return false;
         }
-        self.groups.iter().all(|g| {
-            marker(&g.unit, "wu_", 16)
-                && marker(&g.brief_id, "brief-", 24)
-                && marker(&g.session, "", 32)
-                && (0..=253402214399).contains(&g.at)
-                && !g.open.is_empty()
-                && g.original.len() <= workunit::MAX_WORKUNIT_EVENTS
-                && g.open
-                    .iter()
-                    .all(|a| g.original.contains(&a.key) && (g.at..=253402214399).contains(&a.latest) && seen.insert((&g.session, a.key)))
-        })
+        self.groups.iter().all(|g| g.valid() && g.open.iter().all(|a| seen.insert((&g.session, a.key))))
+            && self.digests.iter().all(|(s, d)| d.valid(s, &self.groups, &self.passed))
     }
 
     pub fn absorb(&mut self, key: &str, u: &WorkUnit) {
-        if u.tests.is_empty() || u.mode != WorkUnitMode::Control || !eligible(u, key) {
+        self.fold(key, u, true);
+    }
+
+    fn fold(&mut self, key: &str, u: &WorkUnit, archive: bool) {
+        if !eligible(u, key) {
+            return;
+        }
+        let changes = &u.change_set;
+        let head = changes.base_ref.as_ref().filter(|h| matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        for p in &mut self.passed {
+            p.changed |= !changes.formatting_only && (!changes.files.is_empty() || head.is_some() && p.head.as_ref() != head);
+        }
+        if u.mode != WorkUnitMode::Control || (u.tests.is_empty() && self.digests.is_empty()) {
             return;
         }
         let session = session_id(u);
+        if u.tests.is_empty() && !self.digests.contains_key(&session) {
+            return;
+        }
         let mut set = CheckSet::default();
         for group in self.groups.iter().filter(|g| g.session == session) {
             set.0.extend(group.open.iter().map(|a| (a.key, a.latest)));
         }
-        let (failed, _) = set.update(u);
+        let (failed, passed) = set.update(u);
+        let cleared = self
+            .passed
+            .iter()
+            .filter(|p| p.session == session && p.rechecked)
+            .map(|p| p.key)
+            .chain(passed.iter().copied())
+            .collect::<BTreeSet<_>>();
+        if archive && (!passed.is_empty() || self.digests.contains_key(&session)) {
+            let digest = self.digests.entry(session.clone()).or_insert_with(|| Digest {
+                through: u.end_at,
+                unit: u.id.clone(),
+                groups: self.groups.iter().filter(|g| g.session == session).cloned().collect(),
+                fixed: BTreeSet::new(),
+            });
+            if !same_round(digest.through, u) {
+                digest.settle()
+            }
+            digest.through = u.end_at;
+            digest.unit.clone_from(&u.id);
+            let new = alert_keys(&failed, passed, &mut digest.fixed);
+            if !new.is_empty() {
+                digest.groups.push(OpenFailure::new(&session, u, new, &cleared));
+            }
+            for attempt in digest.groups.iter_mut().flat_map(|g| &mut g.open) {
+                if let Some(at) = set.0.get(&attempt.key) {
+                    attempt.latest = *at
+                }
+            }
+        }
         for (key, test) in u.scoped_checks() {
             if !matches!(test.status, TestStatus::Passed | TestStatus::Failed) {
                 continue;
             }
             self.passed.retain(|p| p.key != key || p.session != session);
             if test.status == TestStatus::Passed && !set.0.contains_key(&key) {
-                self.passed.push(Passed { session: session.clone(), unit: u.id.clone(), at: u.end_at, key });
+                self.passed.push(Passed {
+                    session: session.clone(),
+                    unit: u.id.clone(),
+                    at: u.end_at,
+                    key,
+                    rechecked: cleared.contains(&key),
+                    head: head.cloned(),
+                    // A later clean inventory cannot certify the uncommitted
+                    // contents (or missing snapshot) this execution observed.
+                    changed: !changes.files.is_empty()
+                        || head.is_none()
+                        || changes.collection_error.is_some()
+                        || changes.scope != ChangeScope::WorktreeAtTurnEnd,
+                });
             }
         }
-        self.passed.drain(..self.passed.len().saturating_sub(128));
+        // A closed key cannot outlive the bounded successful-check summary.
+        for old in self.passed.drain(..self.passed.len().saturating_sub(128)) {
+            if let Some(d) = self.digests.get_mut(&old.session)
+                && d.fixed.remove(&old.key)
+            {
+                d.remove(|key| *key == old.key);
+                if d.groups.is_empty() {
+                    self.digests.remove(&old.session);
+                }
+            }
+        }
         for g in self.groups.iter_mut().filter(|g| g.session == session) {
             g.open.retain_mut(|a| match set.0.get(&a.key) {
                 Some(at) => {
@@ -122,15 +254,14 @@ impl CheckHistory {
         }
         self.groups.retain(|g| !g.open.is_empty());
         if !failed.is_empty() {
-            let open = failed.iter().map(|&key| Attempt { key, latest: u.end_at }).collect();
-            self.groups.push(OpenFailure {
-                unit: u.id.clone(),
-                at: u.end_at,
-                brief_id: crate::briefing::check_brief_id(u),
-                session,
-                original: failed,
-                open,
-            });
+            self.groups.push(OpenFailure::new(&session, u, failed, &cleared));
+        }
+        if self
+            .digests
+            .get(&session)
+            .is_some_and(|d| d.fixed.is_empty() && d.groups.iter().eq(self.groups.iter().filter(|g| g.session == session)))
+        {
+            self.digests.remove(&session);
         }
     }
 }
@@ -161,8 +292,9 @@ impl store::CognitionSnapshot {
 
     pub(crate) fn unresolved(&self) -> CheckHistory {
         let mut result = self.project.checks.clone();
-        for unit in self.work_units.iter().filter(|u| !u.tests.is_empty()).sorted_by_key(|u| (u.end_at, u.start_at)) {
-            result.absorb(&self.project_key, unit);
+        result.digests.clear();
+        for unit in self.work_units.iter().sorted_by_key(|u| (u.end_at, u.start_at)) {
+            result.fold(&self.project_key, unit, false);
         }
         result
     }

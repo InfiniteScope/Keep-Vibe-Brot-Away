@@ -1,7 +1,7 @@
 //! Phone editions use checked facts, not the list of touched files. This view
 //! is rebuilt from cognition on startup. Never serialize user text into it.
 use super::*;
-use crate::project_state::checks::{CheckSet, OpenFailure, session_id};
+use crate::project_state::checks::{CheckSet, OpenFailure, alert_keys, same_round, session_id};
 use model::{observations, units};
 use review::Kind;
 use workunit::CheckKey;
@@ -20,7 +20,7 @@ fn edition_id(project: &str, unit: &str, key: &str) -> String {
     format!("brief-{}", short_id(format!("{project}|{unit}|{key}"), 24))
 }
 fn entry(u: &WorkUnit, key: &str, when: i64, reading: Reading) -> Edition {
-    let (id, unit, session) = (edition_id(&u.project_id, &u.id, key), u.id.clone(), u.activity_key());
+    let (id, unit, session) = (edition_id(&u.project_id, &u.id, key), u.id.clone(), session_id(u));
     let due = Time::from_timestamp(when, 0).unwrap();
     let category = match (key, u.mode) {
         ("report", WorkUnitMode::Learning) => "学习",
@@ -112,12 +112,13 @@ fn failure(category: Topic, checks: &[CheckKey], recurring: bool) -> Reading {
 // Checks may be retried hours later. Carry only open failures across digests
 // within the same project and session. A quiet interval is not a resolution.
 type ByUnit<'a> = HashMap<&'a String, Vec<&'a BriefItem>>;
+type Facts = BTreeMap<(bool, Kind, String), (String, &'static str)>;
 records! { runtime
     // A command that passed can fail again before its former neighbours are
     // fixed. Each alert owns only the remaining commands of its own occurrence.
     struct Group { index: usize, original: Vec<CheckKey>, open: Vec<CheckKey> }
     struct Session<'a> {
-    pending: CheckSet, cleared: BTreeSet<CheckKey>, groups: Vec<Group>,
+    pending: CheckSet, cleared: BTreeSet<CheckKey>, groups: Vec<Group>, carried: BTreeSet<CheckKey>,
     missing: BTreeMap<(&'a str, review::Script), (usize, Option<&'a str>)>,
 } }
 
@@ -131,15 +132,16 @@ impl<'a> Session<'a> {
             id,
             unit: g.unit.clone(),
             due,
-            session: String::new(),
+            session: g.session.clone(),
             resolved: vec![],
             category: "待确认",
-            reading: failure(Topic::Checks, &open, false),
+            reading: failure(g.topic.unwrap_or(Topic::Checks), &open, g.recurring),
         };
         if open.len() != g.original.len() {
             alert = alert.rechecked(&g.original, &open);
         }
-        alert.reading.evidence_summary = "已保留原失败摘要，原回合已移出近期记录。".into();
+        // The desktop explains evidence retention. Changing this edition's
+        // wording on compaction alone would trigger another Pages publication.
         self.groups.push(Group { index: output.len(), original: g.original.clone(), open });
         output.push(alert);
     }
@@ -147,8 +149,7 @@ impl<'a> Session<'a> {
     // before the digest keeps the existing alert open, without a second interruption.
     fn new_failures(&mut self, unit: &WorkUnit, fixed: &mut BTreeSet<CheckKey>) -> Vec<CheckKey> {
         let (failed, passed) = self.pending.update(unit);
-        fixed.extend(passed);
-        failed.into_iter().filter(|k| !fixed.remove(k)).collect()
+        alert_keys(&failed, passed, fixed)
     }
 
     fn round(&mut self, round: &[&'a WorkUnit], items: &ByUnit, snapshot: &CognitionSnapshot, output: &mut Vec<Edition>) {
@@ -158,7 +159,7 @@ impl<'a> Session<'a> {
         let mut note = |kind, title, detail, step| {
             facts.insert((kind != Kind::Test, kind, title), (detail, step));
         };
-        let (mut fixed, mut resolved) = (BTreeSet::new(), vec![]);
+        let (mut fixed, mut resolved) = (std::mem::take(&mut self.carried), vec![]);
         for &u in round {
             let notify = u.mode != WorkUnitMode::Learning;
             if notify {
@@ -166,7 +167,7 @@ impl<'a> Session<'a> {
                 for item in items.get(&u.id).into_iter().flatten() {
                     if !failures.is_empty() && item.verification == Verification::Failed {
                         let reading = failure(item.category, &failures, failures.len() == 1 && self.cleared.contains(&failures[0]));
-                        output.push(entry(u, &item.brief_id, item.updated_at.timestamp(), reading));
+                        output.push(entry(u, &item.brief_id, u.end_at, reading));
                         let (index, open) = (output.len() - 1, std::mem::take(&mut failures));
                         self.groups.push(Group { index, original: open.clone(), open });
                     }
@@ -217,6 +218,14 @@ impl<'a> Session<'a> {
             }
             note(Kind::Script, title, detail, check);
         }
+        let last = round.last().unwrap();
+        self.finish(facts, fixed, resolved, output, |reading| entry(last, "report", last.end_at + QUIET, reading));
+    }
+
+    fn finish(
+        &mut self, mut facts: Facts, fixed: BTreeSet<CheckKey>, resolved: Vec<Edition>, output: &mut Vec<Edition>,
+        report: impl FnOnce(Reading) -> Edition,
+    ) {
         if !fixed.is_empty() {
             self.cleared.extend(&fixed);
             let title = format!("{}已通过", subject(fixed.iter().copied()));
@@ -226,11 +235,10 @@ impl<'a> Session<'a> {
                 let (message, step) = remaining(self.pending.0.keys().copied());
                 (format!("{message}。"), step)
             };
-            note(Kind::Test, title, detail, action);
+            facts.insert((false, Kind::Test, title), (detail, action));
         }
         return_if!(facts.is_empty());
         let next = facts.values().map(|(_, action)| *action).unique().take(2).join("\n");
-        let last = round.last().unwrap();
         // Show both outcomes for a pair. Longer rounds lead with one result.
         let named = if facts.len() > 2 { 1 } else { facts.len() };
         let first = facts.keys().take(named).map(|(.., t)| t).join("，");
@@ -246,7 +254,7 @@ impl<'a> Session<'a> {
             (_, _, false) => "已对照本轮变更和原命令的退出状态。复查结果只覆盖所列检查。",
             _ => "已对照本轮工作区的变更记录。",
         };
-        let mut report = entry(last, "report", last.end_at + QUIET, Reading::selected(title, &lead, &next, basis));
+        let mut report = report(Reading::selected(title, &lead, &next, basis));
         report.resolved = resolved;
         self.groups.retain_mut(|g| {
             let before = g.open.len();
@@ -279,22 +287,57 @@ pub(super) fn build(snapshot: &CognitionSnapshot, items: &[BriefItem]) -> Vec<Ed
     let index = items.iter().filter(|i| i.correction_of.is_none()).filter_map(|i| Some((i.source_refs.first()?, i))).into_group_map();
     let mut sessions = units(snapshot).map(|(u, _)| u).into_group_map_by(|u| (session_id(u), u.mode == WorkUnitMode::Learning));
     let mut prior = HashMap::<_, Session>::new();
-    for g in &snapshot.project.checks.groups {
+    let history = &snapshot.project.checks;
+    for p in history.passed.iter().filter(|p| p.rechecked) {
+        prior.entry((p.session.clone(), false)).or_default().cleared.insert(p.key);
+    }
+    for g in history.groups.iter().filter(|g| !history.digests.contains_key(&g.session)) {
         let id = (g.session.clone(), false);
         sessions.entry(id.clone()).or_default();
         prior.entry(id).or_default().resume(&snapshot.project_key, g, &mut output);
     }
-    let same_round = |prev: &&WorkUnit, u: &&WorkUnit| {
-        let start = u.active_since.unwrap_or(u.start_at);
-        let start = if (1..=u.end_at).contains(&start) { start } else { u.end_at };
-        start < prev.end_at + QUIET
-    };
+    for session in history.digests.keys() {
+        sessions.entry((session.clone(), false)).or_default();
+    }
     for (id, mut units) in sessions.into_iter().sorted_by(|a, b| a.0.cmp(&b.0)) {
         units.sort_by_key(|u| (u.end_at, u.start_at));
         let mut session = prior.remove(&id).unwrap_or_default();
-        units.chunk_by(same_round).for_each(|round| session.round(round, &index, snapshot, &mut output));
+        if !id.1
+            && let Some(mut digest) = history.digests.get(&id.0).cloned()
+        {
+            let continues = units.first().is_some_and(|u| same_round(digest.through, u));
+            let due = digest.through + QUIET;
+            if !continues && snapshot.project.cursor.as_ref().is_some_and(|c| c.at >= due) {
+                digest.settle();
+            }
+            for g in &digest.groups {
+                session.resume(&snapshot.project_key, g, &mut output)
+            }
+            for key in &digest.fixed {
+                session.pending.0.remove(key);
+            }
+            if continues {
+                session.carried = digest.fixed;
+            } else if !digest.fixed.is_empty() {
+                // Other sessions may evict every turn before this retry's
+                // deadline. Keep its original revision until the compacted
+                // prefix itself has advanced beyond the quiet period.
+                session.finish(Facts::new(), digest.fixed, vec![], &mut output, |reading| Edition {
+                    id: edition_id(&format!("proj_{}", snapshot.project_key), &digest.unit, "report"),
+                    unit: digest.unit,
+                    due: Time::from_timestamp(due, 0).unwrap(),
+                    category: "进展汇总",
+                    session: id.0.clone(),
+                    resolved: vec![],
+                    reading,
+                });
+            }
+        }
+        units.chunk_by(|prev, u| same_round(prev.end_at, u)).for_each(|round| session.round(round, &index, snapshot, &mut output));
     }
-    output.sort_by_key(|e| Reverse((e.due, e.urgent())));
+    // Archived rows are restored before the live sessions. With tied
+    // timestamps, their insertion order must not change the feed digest.
+    output.sort_by(|a, b| (Reverse((a.due, a.urgent())), &a.id).cmp(&(Reverse((b.due, b.urgent())), &b.id)));
     // A workspace can have several packages which dropped the same entry.
     output.into_iter().unique_by(|e| e.id.clone()).collect()
 }
@@ -349,7 +392,7 @@ impl Briefings {
         let Some(p) = self.projects.read().get(key).cloned() else { return };
         let mut active = p.holds.lock();
         active.retain(|_, (_, last)| last.saturating_add(QUIET) > from);
-        let (start, last) = active.entry(session.to_owned()).or_insert((from, at));
+        let (start, last) = active.entry(short_id(session, 32)).or_insert((from, at));
         if *start < at.saturating_add(QUIET) {
             *start = (*start).min(from);
             *last = (*last).max(at);

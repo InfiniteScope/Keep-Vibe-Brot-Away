@@ -90,14 +90,19 @@ impl NormalizedEvent {
         // Truncate only when necessary, always on UTF-8 boundaries.
         let NormalizedEvent { excerpt, tool_name, emitter, session_id, .. } = &mut self;
         let limits = [(&mut excerpt.diff_head, MAX_DIFF_CHARS), (&mut excerpt.intent, MAX_INTENT_CHARS)];
-        for (value, limit) in limits.into_iter().chain([(tool_name, 64), (emitter, 48), (session_id, 96)]) {
+        for (value, limit) in limits.into_iter().chain([(tool_name, 64), (emitter, 48)]) {
             value.truncate(value.char_indices().nth(limit).map_or(value.len(), |(i, _)| i));
         }
+        compact_identifier(session_id);
         self.excerpt.files.truncate(MAX_FILES);
 
         if let Some(mut exec) = self.execution.take() {
             // Never promote an untrusted execution via an older, conflicting excerpt.
             self.excerpt.exit_code = None;
+            let synthetic = (exec.id.trim().is_empty() && self.id.trim().is_empty()).then(|| {
+                let directory = crate::state::normalize_project_path(&exec.cwd);
+                short_id(serde_json::to_vec(&(directory, exec.command.trim())).unwrap(), 32)
+            });
             exec.command = truncate_chars(exec.command.trim(), MAX_COMMAND_CHARS);
             exec.cwd = exec.cwd.trim().chars().take(MAX_CWD_CHARS).collect();
             exec.output_ref = exec.output_ref.chars().take(MAX_OUTPUT_REF_CHARS).collect();
@@ -118,10 +123,14 @@ impl NormalizedEvent {
                 exec.exit_code = None;
             }
             if exec.id.trim().is_empty() {
-                exec.id = format!("exec-{}", if self.id.is_empty() { hash_event(&self) } else { self.id.clone() });
-            } else {
-                exec.id = exec.id.chars().take(96).collect();
+                exec.id = if let Some(scope) = synthetic {
+                    let key = (hash_event(&self), scope, exec.started_at, exec.ended_at, &exec.result_source, exec.exit_code);
+                    format!("exec-{}", short_id(serde_json::to_vec(&key).unwrap(), 32))
+                } else {
+                    format!("exec-{}", self.id)
+                };
             }
+            compact_identifier(&mut exec.id);
             // 没有命令文本不算一次命令执行
             if !exec.command.is_empty() {
                 self.execution = Some(exec);
@@ -131,6 +140,13 @@ impl NormalizedEvent {
         // id:缺失时用 blake3 确定性生成
         when!(self.id.trim().is_empty() => self.id = hash_event(&self));
         Ok(self)
+    }
+}
+
+/// Bound opaque IDs without collapsing two sessions with a long shared prefix.
+fn compact_identifier(value: &mut String) {
+    if value.chars().nth(96).is_some() {
+        *value = format!("{}#{}", truncate_chars(value, 63), short_id(value.as_bytes(), 32));
     }
 }
 
