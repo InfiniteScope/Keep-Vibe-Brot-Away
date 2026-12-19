@@ -187,6 +187,7 @@ impl BriefItem {
     }
 }
 
+#[cfg(test)]
 pub(super) fn today(items: &[BriefItem], now: Time, zone: Option<Tz>) -> Vec<&BriefItem> {
     let date = day(now, zone);
     items.iter().filter(|i| day(i.updated_at, zone) == date).collect()

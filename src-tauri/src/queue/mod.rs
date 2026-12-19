@@ -221,7 +221,19 @@ fn finish(state: &Arc<AppState>, id: &str, action: Resolution) -> Result<Card, &
     Ok(card)
 }
 
-state_command!(queue_listen -> Vec<Card>, |state| state.core.lock().pending().cloned().collect());
+impl Card {
+    pub(crate) fn presented(mut self) -> Self {
+        if let Some(page) = &mut self.review {
+            page.present();
+            if let Some(Some(focus)) = page.focus.first() {
+                self.text.clone_from(&focus.question);
+            }
+        }
+        self
+    }
+}
+
+state_command!(queue_listen -> Vec<Card>, |state| state.core.lock().pending().cloned().map(Card::presented).collect());
 
 type Handled = Result<(), &'static str>;
 state_command!(queue_mark_read -> Handled, |s, card_id: String| finish(&s, &card_id, Resolution::Read).map(drop));

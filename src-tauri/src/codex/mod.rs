@@ -35,7 +35,7 @@ pub(crate) fn last_check(core: &Core) -> Option<&'static str> {
     let empty = changes.files.is_empty();
     Some(match &changes.review {
         _ if (empty || changes.review.is_some()) && changes.collection_error.is_some() => "gitError",
-        _ if empty => "clean",
+        _ if empty && !changes.review.as_ref().is_some_and(|r| r.page.committed.is_some()) => "clean",
         Some(r) if r.page.items.is_empty() && r.page.compared_to.is_some() => "unchanged",
         Some(r) if r.page.items.is_empty() => "noFinding",
         _ if core.queue.iter().chain(&core.history).any(|c| c.ref_event_id == event.id) => "delivered",
@@ -98,6 +98,7 @@ pub(crate) fn codex_set_project(
     core.settings = settings;
     core.codex = Activity::default();
     drop(core);
+    crate::briefing::recover(&state);
     emit(&state.app, "activity:changed", &());
     Ok(())
 }

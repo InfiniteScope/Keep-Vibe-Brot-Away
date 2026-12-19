@@ -22,6 +22,8 @@ export interface Insight {
 type Source = { path: string; detail: string };
 export interface ChangeReview {
   fileCount: number; comparedTo: number | null; initial?: boolean; examples?: Source[];
+  committed?: { head: string; count: number; at: number };
+  focus?: ({ question: string; fact: string; risk: string; check: string } | null)[];
   items: { kind: string; title: string; impact: string; check: string; sources: (Source & { line: number | null })[] }[];
 }
 

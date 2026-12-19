@@ -6,10 +6,12 @@ mod model;
 mod pages;
 mod qq;
 mod qr;
+mod recovery;
 mod rss;
 mod vault;
 
 pub(crate) use desktop::*;
+pub(crate) use recovery::{last_committed, recover};
 
 use crate::cognition_store::{self, CognitionSnapshot};
 use crate::prelude::*;
@@ -54,6 +56,7 @@ records! { derive(PartialEq, Eq)
     #[derive(Default)] #[serde(deny_unknown_fields)] struct Book {
         version: u32, key: String, preferences: Preferences, items: Vec<BriefItem>,
         #[serde(skip)] mobile: Vec<mobile::Edition>, rss: Option<rss::Feed>,
+        #[serde(skip)] questions: Vec<qq::Question>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pages: Option<pages::Channel>,
         #[serde(default, skip_serializing_if = "Option::is_none")] qq: Option<qq::Channel>,
         vault: Option<Binding>,
@@ -119,6 +122,7 @@ impl Book {
 records! { runtime struct Project {
     key: String, directory: PathBuf,
     current: RwLock<Option<Arc<Book>>>, writer: Mutex<()>, export_worker: Mutex<()>,
+    recovered: RwLock<BTreeMap<String, review::Page>>,
     export_error: Mutex<Option<&'static str>>, preview: Mutex<Option<desktop::Preview>>,
     // In-memory receipt per active credential. No URL, address or client identity.
     simulation: Mutex<Option<qq::Session>>, fetched: Mutex<BTreeMap<String, model::Time>>,
@@ -168,6 +172,7 @@ impl Project {
         if let Some(s) = snapshot {
             book.items = model::rebuild(&s, &prior, book.preferences.zone());
             book.mobile = mobile::build(&s, &book.items);
+            book.questions = qq::questions(&s, &self.recovered.read());
         }
         let marks_changed = book.publish();
         return_if!(new || marks_changed || book.items != prior, self.save(book));

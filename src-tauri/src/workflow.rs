@@ -63,6 +63,14 @@ async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, local
         }));
     }
     unit.change_set = changes;
+    if local
+        && prior.as_ref().is_none_or(|p| p.change_set.base_ref != unit.change_set.base_ref)
+        && let Some(window) = review::CommitWindow::for_unit(&unit)
+        && let Some(page) = review::committed(&path, &window).await
+        && let Some(review) = &mut unit.change_set.review
+    {
+        review.page = page;
+    }
     let insights = crate::insight::analyze(&unit, &source_events);
     let snapshot = {
         let mut core = state.core.lock();

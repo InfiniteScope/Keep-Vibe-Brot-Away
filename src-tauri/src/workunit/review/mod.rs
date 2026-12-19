@@ -13,11 +13,16 @@ macro_rules! finding {
 
 mod actions;
 mod behavior;
+mod commits;
 mod files;
+mod focus;
 mod observations;
+mod protocol;
 mod rust_tests;
 mod scripts;
 mod tokens;
+pub(crate) use commits::{CommitWindow, committed};
+pub(crate) use focus::Focus;
 pub(crate) use scripts::Script;
 pub(crate) use {actions::verified_step, rust_tests::verified_case};
 
@@ -26,6 +31,12 @@ use crate::prelude::*;
 use tokens::{Token::*, Tokens};
 
 guides!(pub enum Kind {
+    RecipientRecheck => "私聊发送前原有的好友检查发生变化", "撤销权限后可能仍有请求在等待发送。", "核对解绑和排队请求交错时的收件人。";
+    SkippedTests => "测试入口改为直接返回成功", "测试步骤可能变绿，但原来的用例没有执行。", "核对流水线实际运行的测试数。";
+    PrivateRecipient => "私聊回复增加了收件人校验", "同一个机器人可能收到多位好友的查询。", "对比已绑定和未绑定好友的回复。";
+    ReplyOrder => "翻页进度改为等回复成功后再保存", "回执失败可能导致目录和页面不一致。", "模拟发送失败，核对目录编号。";
+    AccountSwitch => "重连会核对机器人账号", "同一端口重新上线的可能是另一个账号。", "模拟账号变化，核对连接是否停止。";
+    TypeGate => "构建脚本移除了打包前的类型检查", "类型错误可能随打包产物一起交付。", "用有类型错误的样例检查构建是否仍能阻断交付。";
     Display => "会话列表可显示文件夹名", "多项目并行时，可以按目录找到对应任务。", "在设置里切换文件夹名显示，核对其他项目和当前项目的名称。";
     Action => "练习未作答也能看解析", "遇到不会的题，无需先猜一个选项就能查看答案和解析。", "打开一道新题，直接查看解法，核对答案、解析和依据。";
     ReadingFilter => "学习记录可单独看", "开启「学习」后，已授权的渠道也可能读到这些记录。", "打开阅读设置，先预览学习记录会发到哪些渠道。";
@@ -54,6 +65,9 @@ pub struct Item { pub kind: Kind, pub title: String, pub impact: String, pub che
 
     #[derive(Default)] pub struct Page {
         pub compared_to: Option<i64>, #[serde(default)] pub initial: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub committed: Option<commits::Range>,
+        // Derived when a copy is requested by the UI. Never trust saved presentation text.
+        #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")] pub(crate) focus: Vec<Option<Focus>>,
         pub items: Vec<Item>, pub file_count: usize,
         /// Only an explicit preview with no supported observation shows file stats.
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub examples: Vec<Source>,
@@ -73,7 +87,7 @@ pub struct Item { pub kind: Kind, pub title: String, pub impact: String, pub che
 fn compare(changes: &ChangeSet, previous: Option<&WorkUnit>, mut items: Vec<Item>) -> Review {
     let base = previous.filter(|u| u.change_set.base_ref == changes.base_ref);
     let (prior, mut seen) = (base.and_then(|u| Some((u.end_at, &u.change_set.complete_review()?.seen))), BTreeSet::new());
-    items.sort_by_key(|i| i.kind);
+    items.sort_by_cached_key(|i| (i.priority(), i.kind));
     items.retain(|item| {
         let refs: Vec<_> = item.sources.iter().map(|s| (&s.path, &s.detail)).collect();
         let id = short_id(serde_json::to_vec(&(item.kind, &item.title, refs)).unwrap_or_default(), 24);
@@ -84,8 +98,8 @@ fn compare(changes: &ChangeSet, previous: Option<&WorkUnit>, mut items: Vec<Item
     let mut kinds = BTreeSet::new();
     let (mut first, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| kinds.insert(i.kind));
     first.extend(rest);
-    when!(first.len() > 6 => first.sort_by_key(|i| i.removals().next().is_none()));
     first.truncate(6);
+    first.sort_by_cached_key(Item::priority);
     let (compared_to, initial, file_count) = (prior.map(|(t, _)| t), changes.base_ref.is_none(), changes.files.len());
     let page = Page { compared_to, initial, file_count, items: first, ..Default::default() };
     Review { page, seen, ..Default::default() }
@@ -123,10 +137,19 @@ pub(crate) async fn review_worktree(window: tauri::WebviewWindow, state: App<'_>
     let selected = || state.core.lock().settings.codex_project.clone();
     let project = selected().ok_or("请先连接一个仓库。")?;
     let changes = super::git::collect_linked(&project).await;
-    let review = inspect(&project, &changes, None, true).await.ok_or("无法完整读取当前仓库的变更。请检查 Git 和目录权限。")?;
+    let mut page = inspect(&project, &changes, None, true).await.ok_or("无法完整读取当前仓库的变更。请检查 Git 和目录权限。")?.page;
+    if changes.files.is_empty()
+        && changes.collection_error.is_none()
+        && let Some(found) = crate::briefing::last_committed(&state, &project)
+    {
+        page = found;
+    }
     reject_if!(selected().as_ref() != Some(&project), "已切换仓库，请重新查看。");
-    Ok(review.page)
+    page.present();
+    Ok(page)
 }
 
+#[cfg(test)]
+mod checks;
 #[cfg(test)]
 mod tests;

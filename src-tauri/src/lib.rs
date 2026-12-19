@@ -41,8 +41,13 @@ type Guide = (&'static str, &'static str, &'static str);
 macro_rules! guides {
     ($lookup:ident, enum $kind:ident { $($key:ident => $title:literal, $impact:literal, $next:literal;)+ }) => {
         guides!(enum $kind { $($key => $title, $impact, $next;)+ });
+        impl $kind {
+            fn from_title(title: &str) -> Option<Self> {
+                match title { $($title => Some(Self::$key),)+ _ => None }
+            }
+        }
         pub(crate) fn $lookup(title: &str) -> Option<crate::Guide> {
-            match title { $($title => Some($kind::$key.guide()),)+ _ => None }
+            $kind::from_title(title).map($kind::guide)
         }
     };
     ($vis:vis enum $kind:ident { $($key:ident => $title:literal, $impact:literal, $next:literal;)+ }) => {
@@ -238,6 +243,7 @@ pub fn run() {
             // 为"重启前已有事件、但 facts 还没生成"的活动项目补一次 facts:
             // 只在事件流入时 kick 会让 Agent 闲置期的项目永远拿不到记忆,
             // 主题恒为 framework-unknown → 知识卡每次同一句话 → 被正文去重全部挡死
+            crate::briefing::recover(&state_arc);
             crate::memory::kick_facts_for_active(&state_arc);
             crate::codex::start(state_arc.clone());
 

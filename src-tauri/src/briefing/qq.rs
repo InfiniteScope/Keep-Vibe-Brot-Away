@@ -1,4 +1,5 @@
 //! Local preview and the loopback OneBot client use separate, project-bound catalogues.
+mod attention;
 mod gateway;
 mod onebot;
 mod pairing;
@@ -6,13 +7,13 @@ mod pairing;
 mod tests;
 
 use super::*;
+pub(super) use attention::{Question, questions};
 pub(super) use gateway::Bot;
 pub(crate) use pairing::PairAction;
 pub(super) use pairing::{Channel, Pending};
 
 const REFRESH: &str = "目录已过期，请重新发送「今日简报」「最近简报」或「待确认」。";
-const HELP: &str =
-    "今日简报 · 查看今天的变化\n最近简报 · 查看最近 10 条\n待确认 · 筛出今天待核对的条目\n下一页 · 继续浏览\n详情 1 · 查看第 1 条的依据和建议";
+const HELP: &str = "今日简报 · 查看今天的变化\n最近简报 · 查看最近 10 条\n待确认 · 筛出今天待核对的条目\n下一页 · 继续浏览\n重发本页 · 保留原编号再看一次\n详情 1 · 查看第 1 条的依据和判断方法";
 const PAGE: usize = 3;
 
 // Phone keyboards may omit the space or use full-width numbers. Keep the
@@ -30,15 +31,20 @@ fn detail_index(command: &str) -> Option<usize> {
     number.checked_sub(1)
 }
 
-fn render_detail(item: &BriefItem, preferences: &Preferences, number: usize) -> String {
-    let updated = preferences
+fn local_time(time: Time, preferences: &Preferences) -> String {
+    preferences
         .zone()
-        .map_or_else(|| item.updated_at.with_timezone(&chrono::Local).fixed_offset(), |tz| item.updated_at.with_timezone(&tz).fixed_offset());
+        .map_or_else(|| time.with_timezone(&chrono::Local).fixed_offset(), |tz| time.with_timezone(&tz).fixed_offset())
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+fn render_detail(item: &BriefItem, preferences: &Preferences, number: usize) -> String {
     format!(
         "简报详情 #{number} · {}\n{}\n更新于 {}\n\n{}",
         preferences.alias,
         item.feed_reading().title,
-        updated.format("%Y-%m-%d %H:%M"),
+        local_time(item.updated_at, preferences),
         item.description(),
     )
 }
@@ -68,23 +74,19 @@ impl Session {
         return_if!(command == "详情", Some("请带上目录编号，例如「详情1」。".into()));
         let (pending_only, index) = (command == "待确认", detail_index(command));
         let recent = command == "最近简报";
-        if command == "今日简报" || pending_only || recent {
-            let list = if recent {
-                book.visible().sorted_by_key(|i| Reverse(i.updated_at)).take(10).map(BriefItem::mark).collect()
-            } else {
-                let latest = model::today(&book.items, now, book.preferences.zone());
-                latest.into_iter().filter(|i| book.enabled(i) && (!pending_only || i.pending())).map(BriefItem::mark).collect()
-            };
+        let fresh = command == "今日简报" || pending_only || recent;
+        return_if!(!fresh && !matches!(command, "下一页" | "重发本页") && index.is_none(), None);
+        let rows = attention::rows(book);
+        if fresh {
+            let list = attention::catalogue(&rows, book.preferences.zone(), now, recent, pending_only);
             self.directory = Some(Catalogue { created: now, list, offset: 0, pending_only, recent });
-        } else {
-            return_if!(command != "下一页" && index.is_none(), None);
         }
         let current = |c: &&mut Catalogue| now >= c.created && now - c.created < chrono::Duration::minutes(10);
         let Some(catalogue) = self.directory.as_mut().filter(current) else { return Some(REFRESH.into()) };
-        let resolve = |mark: &Mark| book.visible().find(|item| mark.matches(item));
+        let resolve = |mark: &Mark| rows.iter().copied().find(|row| row.matches(mark));
         if let Some(index) = index {
             return_if!(index >= catalogue.offset + PAGE || index >= catalogue.list.len(), Some("请使用已显示的编号。".into()));
-            let detail = |item: &BriefItem| render_detail(item, &book.preferences, index + 1);
+            let detail = |row: attention::Row| row.detail(&book.preferences, index + 1);
             return Some(resolve(&catalogue.list[index]).map_or_else(|| REFRESH.into(), detail));
         }
         if command == "下一页" {
@@ -96,16 +98,16 @@ impl Session {
         let counts = if catalogue.pending_only { format!("{total} 条待确认") } else { format!("{total} 条，{pending} 条待确认") };
         let period = if catalogue.recent { "最近" } else { "今天有" };
         let mut text = format!("{} · {period} {counts}。", book.preferences.alias);
-        if total == 0 && !catalogue.recent && book.visible().next().is_some() {
+        if total == 0 && !catalogue.recent && !rows.is_empty() {
             text.push_str("\n回复「最近简报」查看最近 10 条。");
         }
         for (index, item) in entries.iter().enumerate().skip(catalogue.offset).take(PAGE) {
-            let date = if catalogue.recent { format!("{} ", model::day(item.updated_at, book.preferences.zone())) } else { String::new() };
-            text.push_str(&format!("\n{}. {date}{}，检查结果{}。", index + 1, item.feed_reading().title, item.verification.labels().1));
+            let date = if catalogue.recent { format!("{} ", model::day(item.time(), book.preferences.zone())) } else { String::new() };
+            text.push_str(&format!("\n{}. {date}{}", index + 1, item.title()));
         }
         return_if!(total == 0, Some(text));
         text.push_str(&format!("\n回复「详情 {}」查看依据和建议。", catalogue.offset + 1));
-        when!(catalogue.offset + PAGE < total => text.push_str("回复「下一页」继续。"));
+        when!(catalogue.offset + PAGE < total => text.push_str("回复「下一页」继续，漏收可发「重发本页」。"));
         Some(text)
     }
 }

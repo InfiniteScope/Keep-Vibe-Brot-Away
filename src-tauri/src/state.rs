@@ -351,7 +351,7 @@ pub fn save_core_locked(dir: &Path, core: &Core) {
 }
 
 // 历史卡片列表(设置面板「历史」Tab)
-state_command!(history_list -> Vec<Card>, |state| state.core.lock().history.clone());
+state_command!(history_list -> Vec<Card>, |state| state.core.lock().history.iter().cloned().map(Card::presented).collect());
 
 // Only the running process can report an endpoint. The previous one may be on disk.
 state_command!(endpoint_info -> EndpointInfo, |state| state.endpoint.get().cloned().unwrap_or_default());

@@ -378,6 +378,33 @@ for (const scheme of ["light", "dark"]) {
     assert.equal(await panel.locator(".toc").count(), 0);
     assert.equal(await panel.locator(".pager").count(), 0);
     await click("返回队列");
+    await panel.evaluate(() => {
+      const item = window.mock.review.items[0];
+      window.mock.review = {
+        fileCount: 8, comparedTo: null, committed: { at: 1797681611, count: 3, head: "b".repeat(40) },
+        items: [item, { ...item, title: "旧卡仍可读" }],
+        focus: [{
+          question: "手机漏收第 2 页，再翻页会跳过哪几条？",
+          fact: "机器人收到发送成功的回执就更新页码。手机未必已显示这一页。",
+          risk: "再发「下一页」可能从第 7 条开始，漏掉第 4～6 条。",
+          check: "用 7 条记录模拟漏收。发「重发本页」应看到第 4～6 条，且「详情4」与第 4 条一致。",
+        }, null],
+      };
+    });
+    await click("看变化");
+    await panel.getByRole("heading", { name: /手机漏收/ }).waitFor();
+    for (const section of ["已知", "风险", "怎么判"]) await panel.getByRole("heading", { name: section }).waitFor();
+    assert.equal(await panel.getByText("测试结果未知").count(), 0);
+    assert.ok(await panel.locator(".reading").evaluate(e => e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight));
+    await capture(panel, scheme, "question");
+    await panel.getByRole("button", {name:/查看依据/}).click();
+    await panel.getByText(/行号对应提交 bbbbbbbb/).waitFor();
+    await panel.getByText(/src\/App.vue · 第 10 行/).waitFor();
+    await click("变化目录");
+    await panel.locator(".toc-item").getByText(/手机漏收/).waitFor();
+    await panel.getByText("旧卡仍可读").click();
+    await panel.getByText("单项影响正文。").waitFor();
+    await click("返回队列");
     assert.equal(await panel.evaluate(() => window.mock.writes.length), 1);
     assert.deepEqual(errors, []);
   });

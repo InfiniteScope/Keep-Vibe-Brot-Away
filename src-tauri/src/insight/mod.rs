@@ -80,6 +80,9 @@ impl WorkUnit {
     fn local_review(&self) -> Option<Insight> {
         let first = self.change_set.review.as_ref()?.page.items.first()?;
         let refs = first.sources.iter().map(|s| Evidence::new(EvidenceKind::File, &s.path, &s.detail));
+        if let Some(focus) = first.focus() {
+            return assess!(self, Explain, 0.9, refs.collect(); &focus.question, &focus.risk, &focus.check);
+        }
         assess!(self, Explain, 0.9, refs.collect(); &first.title, &first.impact, &first.check)
     }
 

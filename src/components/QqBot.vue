@@ -194,7 +194,7 @@ onUnmounted(() => {
       <summary>在本机试读</summary>
       <p>点击指令查看回复，不会发往 QQ。</p>
       <div class="actions">
-        <button v-for="text in ['今日简报','最近简报','待确认','下一页','帮助']" :key="text" :disabled="reading" @click="query(text)">{{ text }}</button>
+        <button v-for="text in ['今日简报','最近简报','待确认','下一页','重发本页','帮助']" :key="text" :disabled="reading" @click="query(text)">{{ text }}</button>
       </div>
       <pre v-if="sample" role="status">{{ sample }}</pre>
       <form v-if="sample" @submit.prevent="query('详情 ' + detail)" class="actions">

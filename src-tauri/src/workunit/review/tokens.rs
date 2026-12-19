@@ -31,8 +31,9 @@ fn collect(arena: &Bump, stream: TokenStream, depth: u8) -> Option<Tokens<'_>> {
 pub(super) fn inspect(f: &super::files::Pair, out: &mut Vec<super::Item>) {
     let arena = Bump::new();
     let parse = |s: &str| collect(&arena, s.parse().ok()?, 64);
-    return_if!(!f.new.contains("_SECS") && !f.new.contains("test"));
+    return_if!(!f.new.contains("_SECS") && !f.new.contains("test") && !f.new.contains("send_private_msg") && !f.new.contains("OneBot"));
     let (Some(old), Some(new)) = (parse(&f.old), parse(&f.new)) else { return };
     super::behavior::timing(f, out, old, new);
     super::rust_tests::summarize(f, out, old, new);
+    super::protocol::inspect(f, out, old, new);
 }

@@ -96,9 +96,7 @@ pub(super) async fn load(project: &str, changes: &ChangeSet, checks: &mut BTreeM
     Some(files)
 }
 
-/// Read two committed trees for the opt-in replay, without a checkout or any
-/// access to the user's working tree contents.
-#[cfg(test)]
+/// Read two committed trees without checking out either version.
 pub(super) async fn history(project: &str, changes: &ChangeSet) -> Option<Vec<Pair>> {
     let mut files = eligible(changes).into_iter().map(|path| Pair { path, old: String::new(), new: String::new() }).collect::<Vec<_>>();
     return_if!(files.is_empty(), Some(files));

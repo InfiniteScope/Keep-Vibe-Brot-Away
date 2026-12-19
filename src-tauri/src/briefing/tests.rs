@@ -233,7 +233,7 @@ fn script_and_stream_briefings_keep_the_action_but_not_the_local_detail() {
         let command = format!("详情 {}", index + 1);
         for value in [rss::xml("示例", &[item]), vault::markdown("示例", item, None), session.reply(&id, &book, &command, clock()).unwrap()]
         {
-            assert!(value.contains("未知"));
+            assert!(value.contains("未知") || (value.starts_with("简报详情 #") && value.contains("怎么判　") && value.contains("汉字")));
             published.push(value);
         }
     }

@@ -9,7 +9,14 @@ const emit = defineEmits<{ read: []; back: [] }>();
 const details = ref(false), toc = ref(false);
 const { index, count, item, step, select } = usePages(() => props.page.items, () => { details.value = toc.value = false; });
 const showToc = computed(() => count.value > 1 && toc.value);
+const focus = computed(() => props.page.focus?.[index.value]);
+const title = (i: number) => props.page.focus?.[i]?.question || props.page.items[i]?.title;
 const basis = computed(() => {
+  const commit = props.page.committed;
+  if (commit) {
+    const dt = new Date(commit.at * 1000);
+    return `${dt.getMonth() + 1} 月 ${dt.getDate()} 日 · ${commit.count} 次提交`;
+  }
   if (!props.page.comparedTo) return props.page.initial ? "尚无提交" : "相对最近提交";
   const dt = new Date(props.page.comparedTo * 1000);
   return `对比 ${dt.getMonth() + 1} 月 ${dt.getDate()} 日 ${clock.format(dt)} 的记录`;
@@ -31,19 +38,24 @@ watch(count, n => {
       <nav class="toc scrolling" aria-label="变化目录">
         <ul class="toc-list stack">
           <li v-for="(entry, i) in page.items" :key="i + ':' + entry.title">
-            <button type="button" class="toc-item flow gap" :class="{ active: i === index }" :title="entry.title"
+            <button type="button" class="toc-item flow gap" :class="{ active: i === index }" :title="title(i)"
               :aria-current="i === index ? 'true' : undefined" @click="select(i)">
               <span class="toc-num">{{ i + 1 }}</span>
-              <span class="toc-title grow">{{ entry.title }}</span>
+              <span class="toc-title grow">{{ title(i) }}</span>
             </button>
           </li>
         </ul>
       </nav>
     </template>
     <template v-else-if="item">
-      <article class="reading scrolling" :key="index" aria-live="polite">
-        <h2>{{ item.title }}</h2>
-        <template v-if="!details">
+      <article class="reading scrolling" :class="{ focused: focus && !details }" :key="index" aria-live="polite">
+        <h2>{{ title(index) }}</h2>
+        <template v-if="!details && focus">
+          <div><h3>已知</h3><p>{{ focus.fact }}</p></div>
+          <div><h3>风险</h3><p>{{ focus.risk }}</p></div>
+          <div><h3>怎么判</h3><p>{{ focus.check }}</p></div>
+        </template>
+        <template v-else-if="!details">
           <h3>对你的影响</h3><p>{{ item.impact }}</p>
           <h3>怎么验证<span class="unknown">测试结果未知</span></h3><p>{{ item.check }}</p>
         </template>
@@ -53,7 +65,8 @@ watch(count, n => {
             <code>{{ source.path }}{{ source.line ? " · 第 " + source.line + " 行" : "" }}</code>
             <span>{{ source.detail }}</span>
           </div>
-          <p class="scope">本地工作区共 {{ page.fileCount }} 个变更文件，可能包含其他人或更早的改动。未读取测试结果。</p>
+          <p v-if="page.committed" class="scope">回合期间的 {{ page.committed.count }} 次提交，共 {{ page.fileCount }} 个变更文件。行号对应提交 {{ page.committed.head.slice(0, 8) }}。仅凭时间无法判断修改归属。</p>
+          <p v-else class="scope">本地工作区共 {{ page.fileCount }} 个变更文件，可能包含其他人或更早的改动。未读取测试结果。</p>
         </template>
       </article>
       <div class="subbar spread gap">
@@ -100,6 +113,9 @@ watch(count, n => {
 h2 { font-size: 18px; font-weight: 650; line-height: 1.4; text-wrap: balance; }
 h3 { margin: 10px 0 2px; color: var(--secondary); font-weight: 600; }
 p { font-size: var(--fs-md); line-height: 1.55; }
+.focused > div { margin-top: 10px; line-height: 1.55; }
+.focused h3, .focused p { display: inline; }
+.focused h3 { font-size: var(--fs-md); margin-right: 7px; }
 .scope, .source span { font-size: var(--fs-sm); color: color-mix(in srgb, var(--ink) 74%, var(--surface)); }
 .unknown { margin-left: 10px; font-weight: 400; color: color-mix(in srgb, var(--ink) 70%, var(--surface)); }
 .source { gap: 2px; margin-bottom: 9px; }

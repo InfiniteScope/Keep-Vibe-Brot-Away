@@ -15,6 +15,10 @@ use tokio_tungstenite::{
     },
 };
 
+mod boundaries;
+mod questions;
+mod replay;
+
 const BOT: u64 = 10001000;
 const OWNER: u64 = 20002000;
 const TOKEN: &str = "example-onebot-test-token";
