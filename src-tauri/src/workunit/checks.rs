@@ -36,18 +36,44 @@ tests! {
     Gradle => "gradle test" | "./gradlew test" | "gradlew.bat test" | r".\gradlew.bat test",
 }
 
+// Inspect whole, simply quoted arguments without splitting a quoted filter
+// into flags. The original command (including quotes) remains the check key.
+fn arguments(cmd: &str) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    cmd.split(move |c: char| {
+        if matches!(c, '\'' | '"') && quote.is_none_or(|q| q == c) {
+            quote = if quote.is_some() { None } else { Some(c) };
+        }
+        quote.is_none() && c.is_ascii_whitespace()
+    })
+    .filter(|s| !s.is_empty())
+    .map(|word| match word.as_bytes() {
+        [q @ (b'\'' | b'"'), .., end] if q == end => &word[1..word.len() - 1],
+        _ => word,
+    })
+}
+
+pub(super) fn inspection_only(cmd: &str) -> bool {
+    arguments(cmd).any(|arg| {
+        let flag = arg.split_once('=').map_or(arg, |(key, _)| key);
+        matches!(flag, "--help" | "-h" | "--version" | "--dry-run")
+            || matches!(flag, "--list" | "--list-tests" | "--listTests" | "--collect-only" | "--collectonly" | "--co")
+            || (cmd.starts_with("go test") && matches!(flag, "-list" | "-test.list" | "--test.list"))
+    })
+}
+
 fn identify(name: &str) -> Option<Class> {
     use Class::*;
     let cmd = name.strip_prefix("$ ").unwrap_or(name).trim();
-    let mut words = cmd.split_ascii_whitespace();
     let starts = |s: &str| cmd.strip_prefix(s).is_some_and(|t| t.is_empty() || t.starts_with([' ', '\t']));
     if let Some(&(_, label)) = TESTS.iter().find(|(s, _)| starts(s)) {
         return Some(match label {
-            Rust if words.by_ref().take_while(|a| *a != "--").contains(&"--no-run") => RustCompile,
-            Go if words.contains(&"-c") => GoCompile,
+            Rust if arguments(cmd).take_while(|a| *a != "--").contains(&"--no-run") => RustCompile,
+            Go if arguments(cmd).take_while(|a| !matches!(*a, "--" | "-args" | "--args")).contains(&"-c") => GoCompile,
             _ => label,
         });
     }
+    let mut words = cmd.split_ascii_whitespace();
     let (tool, arg) = (words.next()?, words.next()?);
     Some(match (tool, arg) {
         ("cargo", "check") => CargoCheck,

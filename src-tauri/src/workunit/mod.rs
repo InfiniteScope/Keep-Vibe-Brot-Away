@@ -237,8 +237,7 @@ fn extract_tests(events: &[NormalizedEvent]) -> Vec<TestResult> {
 // Only attribute a process result to a single recognized check. A mention in
 // a diff, shell pipeline, "echo cargo test" or error wording is not a result.
 fn standalone(cmd: &str) -> Option<Check> {
-    let inspect = |a| matches!(a, "--help" | "--version" | "--dry-run" | "--list" | "--list-tests" | "--collect-only" | "--co" | "-h");
-    return_if!(cmd.contains(['\n', '\r', '|', '&', ';', '`', '$', '>', '<', '#']) || cmd.split_ascii_whitespace().any(inspect), None);
+    return_if!(cmd.contains(['\n', '\r', '|', '&', ';', '`', '$', '>', '<', '#']) || checks::inspection_only(cmd), None);
     check(cmd).map(|(_, kind)| kind)
 }
 
@@ -334,6 +333,57 @@ mod tests {
         assert_eq!(long.len(), 2);
         assert!(long.iter().all(|t| t.name.chars().count() == 160));
         assert!(long.iter().any(|t| t.status == TestStatus::Failed));
+    }
+
+    #[test]
+    fn quoted_flags_and_listing_do_not_supply_test_results() {
+        for cmd in [
+            "go test -list .",
+            "go test ./... -list=.",
+            "go test '-list' Foo",
+            r#"go test "-list=TestFoo""#,
+            r#"cargo test -- "--list""#,
+            "pytest '--collect-only'",
+            "python -m pytest --collectonly",
+            "npm test -- --listTests",
+            "node --test '-h'",
+        ] {
+            for code in [0, 1] {
+                let mut legacy = event("legacy", "tool.completed", "a", 9, cmd);
+                legacy.excerpt.exit_code = Some(code);
+                for e in [legacy, exec_event("exec", "a", 9, cmd, "one", Some(code), "adapter")] {
+                    assert_eq!(extract_tests(&[e])[0].status, TestStatus::Unknown, "{cmd}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_flags_respect_tool_boundaries_without_changing_command_identity() {
+        for (cmd, expected) in [
+            (r#"cargo test "--no-run""#, Check::CompileTests),
+            ("cargo test '--no-run'", Check::CompileTests),
+            ("go test '-c' ./...", Check::CompileTests),
+            ("go test -args '-c'", Check::Test),
+            (r#"cargo test "--" --no-run"#, Check::Test),
+            (r#"cargo test -- "--no-run""#, Check::Test),
+            (r#"cargo test "a --no-run b""#, Check::Test),
+            (r#"pytest -k "x --list y""#, Check::Test),
+        ] {
+            let e = exec_event("exec", "a", 9, cmd, "one", Some(0), "adapter");
+            let result = extract_tests(&[e]).pop().unwrap();
+            assert_eq!(result.status, TestStatus::Passed, "{cmd}");
+            assert_eq!(result.name, cmd);
+            assert_eq!(check(cmd).unwrap().1, expected, "{cmd}");
+        }
+        let events = VecDeque::from([
+            exec_event("a1", "a", 9, "cargo test --no-run", "one", Some(1), "adapter"),
+            exec_event("a2", "a", 9, "cargo test '--no-run'", "two", Some(0), "adapter"),
+            event("end", "turn.ended", "a", 10, "done"),
+        ]);
+        let unit = aggregate_at_boundary(&events, "end").unwrap().work_unit;
+        assert_eq!(unit.scoped_checks().len(), 2);
+        assert!(unit.scoped_checks().keys().all(|k| k.describe().unwrap().1 == Check::CompileTests));
     }
 
     #[test]
