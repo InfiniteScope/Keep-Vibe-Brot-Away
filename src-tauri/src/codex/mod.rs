@@ -6,7 +6,7 @@ pub(crate) use kvba_codex_local::{Activity, EMITTER, same_root};
 
 /// An in-flight observation of A cannot be applied after A → B → A,
 /// even if the user changes projects within a single polling interval.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct Connection {
     generation: u64,
     pub since_ms: i64,

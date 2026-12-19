@@ -6,7 +6,9 @@ pub(crate) mod checks;
 pub(crate) mod decisions;
 pub(crate) mod desktop;
 mod handoff;
+pub(crate) mod history;
 mod observations;
+pub(crate) mod orientation;
 pub(crate) mod storage;
 #[cfg(test)]
 mod tests;

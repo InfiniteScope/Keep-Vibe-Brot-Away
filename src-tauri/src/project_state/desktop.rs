@@ -96,9 +96,10 @@ pub(super) async fn access(state: &Arc<AppState>, label: &str, key: String, peri
         storage::write(state, snapshot.clone(), false).await?;
     }
     let is_linked = path.is_some();
-    let (view, point) = spawn_blocking(move || snapshot.project_view(period, is_linked, saved, now))
+    let (mut view, point) = spawn_blocking(move || snapshot.project_view(period, is_linked, saved, now))
         .await
         .map_err(|_| "生成接手页时遇到错误，请刷新后重试。")?;
+    orientation::attach(&mut view, path.as_deref()).await;
     let mut core = state.core.lock();
     reject_if!(!selected(&core), STALE);
     if saved {

@@ -29,13 +29,9 @@ fn windows_handoff_checkout() {
             assert!(view["passed"].as_array().unwrap().is_empty());
             assert!(view["pending"].as_array().unwrap().is_empty());
             let caps = view["capabilities"].as_array().unwrap();
-            let qq = caps.iter().find(|v| v["id"] == "qq-private").unwrap();
-            assert!(qq["facets"]["group-delivery"].is_null(), "a detector or test fixture is not a delivery endpoint");
-            assert!(qq["facets"]["recipient"].is_string());
-            assert!(qq["facets"]["rebind-test"].is_string());
-            assert!(qq["facets"]["fullwidth"].is_string());
-            assert!(qq["facets"]["countdown"].is_string());
-            assert!(qq["facets"]["resend"].is_string());
+            assert!(caps.iter().any(|c| c["id"].as_str().is_some_and(|s| s.starts_with("flow-"))));
+            assert!(caps.iter().all(|c| !c["evidence"].as_array().unwrap().is_empty()));
+            assert!(view["history"]["count"].as_u64().unwrap() > 0);
             if let Some(prev) = &first {
                 assert_eq!(prev, &view);
             } else {
@@ -43,6 +39,14 @@ fn windows_handoff_checkout() {
             }
         }
         let first = first.unwrap();
+        let names = first["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["id"].as_str().is_some_and(|id| id.starts_with("flow-")))
+            .map(|c| c["name"].as_str().unwrap())
+            .join(" / ");
+        println!("Workflows: {names}");
         let data = state.core.lock();
         let inv = data.projects[&key].project.timeline.inventory.as_ref().unwrap();
         times[1..].sort_unstable();
