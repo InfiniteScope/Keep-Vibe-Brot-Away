@@ -1,12 +1,12 @@
 # 适配器指南
 
-> 状态：Current ｜ 受众：使用者与维护者 ｜ 权威范围：桌面端接入、能力边界和旧路径迁移 ｜ 最近核对：2026-12-18
+> 状态：Current ｜ 受众：使用者与维护者 ｜ 权威范围：桌面端接入、能力边界和旧路径迁移 ｜ 最近核对：2026-12-19
 
 ## 共用机制
 
 KVBA 启动后会在应用数据目录写入 `endpoint.json`。外部适配器读取其中的随机端口和鉴权信息，通过本机回环地址调用 `/kvba/hello` 与 `/kvba/events`。内置的 [Codex 本地接入](#codex) 在进程内写入事件，不需要配置这个端点。
 
-适配器的设计原则是“失败不阻塞 Agent”：网络错误会重试并最终丢弃本次上报。是否接入成功，应以 KVBA 设置面板“运行状态 → 事件链路”的计数增长为准，不能只看 Agent 侧是否报错。
+外部适配器上报失败不会阻塞 Agent。发生网络错误时会重试，仍失败则丢弃本次上报。可在 KVBA 设置面板「运行状态 → 事件链路」核对计数。Codex 本地接入可在连接后直接[查看项目现状](briefings.md#在本机接手项目)，有回合活动时再核对会话列表。
 
 Windows 默认端点文件为：
 
@@ -32,7 +32,7 @@ Windows 默认端点文件为：
 
 ## 外部适配器的安装位置
 
-使用 [Claude Code](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#claude-code)、[opencode](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#opencode) 或[旧版 Codex 通知](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#codex)时，点击对应的安装指南。Codex 内置检测随桌面仓库提供。[Qoder 钩子](#qoder)随适配器仓库提供。
+独立的 `kvba-adapters` 仓库维护 [Claude Code](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#claude-code)、[opencode](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#opencode)、[Qoder 钩子](#qoder)和可选的[旧版 Codex 通知](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#codex)。Codex 本地解析库也由该仓库维护，桌面已内置[固定版本](engineering.md#更新-codex-本地解析库)，用户无需另装库或脚本。
 
 | 已有配置 | 拆分后的处理 |
 | --- | --- |
@@ -40,7 +40,7 @@ Windows 默认端点文件为：
 | 已导出的独立钩子或已安装的 opencode 插件 | 可继续使用。更新时从适配器仓库重新导出或复制 |
 | opencode 插件 | 请从适配器仓库复制独立插件。桌面仓库不会自动安装 |
 | 旧 Codex `notify` | 脚本位于 `kvba-adapters/adapters/codex-notify/`。已使用桌面检测时不必重复配置 |
-| Qoder | 更新已有钩子的脚本绝对路径，重启 IDE |
+| [Qoder](#qoder) | 将已有命令中的脚本绝对路径指向适配器仓库，重启 IDE |
 
 ### Claude Code
 
@@ -51,7 +51,7 @@ Windows 默认端点文件为：
 ### 桌面端和 CLI 的本地检测
 
 1. 打开 KVBA 面板，点击「连接 Codex」，也可直接进入「设置 → Codex 本地接入」。
-2. 粘贴 Codex 工作目录对应的本机 Git 仓库根目录绝对路径，点击「连接」。此设置立即生效。默认关闭，同时只允许一个仓库。切换仓库前先点击「断开」。
+2. 粘贴 Codex 工作目录对应的本机 Git 仓库根目录绝对路径，点击「连接」。默认关闭，同时只允许一个仓库。切换仓库前先点击「断开」。连接后即可点胶囊的「接手」，从仓库文件核对能力与依据，无需等首轮或收到卡片。后续可[记录决策和确认版本](briefings.md#在本机接手项目)。
 3. 在这个目录开始一次 Codex 回合。KVBA 启动时也能接上正在进行的回合。面板逐行显示主会话的开始时间、最近更新时间和状态。蓝点和「进行中」表示近两分钟内检测到活动。超过两分钟没有新记录时显示「暂时无更新」，恢复活动后自动刷新。静默和中断都不会触发发卡。
 4. 如需观察多个目录，勾选「显示其他目录的主会话状态」。其他会话默认标为「其他目录」。再勾选「显示这些项目的文件夹名」，每行会显示文件夹名、时间和状态，其他项目标为「仅状态」。同名会话按列表顺序加序号。单独关闭名称可以保留匿名计数，关闭跨目录状态会同时关闭名称。
 5. 后台子任务不计入主会话。结束或中断的会话会在主列表保留约十分钟，随后移入「近 24 小时已结束或中断」。启动前结束的近期会话也能展开查看。只打开历史聊天窗口不会计为进行中。有卡片时点活动栏「详情」展开会话列表。
@@ -65,9 +65,9 @@ Windows 默认端点文件为：
 
 **看到脚本或测试提示时**，先核对依据。已有 `package.json` 中的常用脚本会按新增、修改、移除分组。KVBA 不展示或运行脚本命令。流式响应的卡片说明新增测试检查了什么，例如一次收到多行或一个汉字被拆成两段。请另查实际测试结果。
 
-KVBA 每两秒检查本机 `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`，未设置时使用用户主目录的 `.codex/sessions`。续接旧会话会更新它最初的文件。使用自定义目录时，KVBA 进程也要能看到相同的 `CODEX_HOME`。没有本机记录的远程或临时会话无法通过这种方式识别。
+桌面约每两秒调用内置解析库，检查本机 `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`。未设置时使用用户主目录的 `.codex/sessions`。续接旧会话会更新它最初的文件。使用自定义目录时，KVBA 进程也要能看到相同的 `CODEX_HOME`。没有本机记录的远程或临时会话无法通过这种方式识别。
 
-KVBA 先检查候选文件的会话头。只有会话头和回合工作目录都与授权根目录相符时才写入项目事件。子目录、其他仓库和不同工作树均不触发 Git 检查、卡片、练习或简报。会话和回合标识经散列后用于关联和去重。启用名称后仅从工作目录文本中取最后一级文件夹名，不访问其他目录。其他会话的名称与状态只留在内存，不传完整路径、标题或标识。自动检测跳过对话、工具输入和输出，不更改 Codex 配置或调用模型。断开后停止检测，保留已有卡片和简报。
+解析库核对候选文件的会话头和回合工作目录，两者都与授权根目录相符时才生成项目事件。子目录、其他仓库和不同工作树的会话均不触发 Git 检查、卡片或简报。会话和回合标识经散列后用于关联和去重。启用名称后仅从工作目录文本中取最后一级文件夹名，不访问其他目录。其他会话的名称与状态只留在内存，不向界面传完整路径、标题或标识。自动检测跳过对话、工具输入和输出，不更改 Codex 配置或调用模型。断开后停止检测，已有接手记录、卡片和简报仍保留在本机。
 
 Windows 桌面启动环境可能缺少终端的 PATH。KVBA 优先检查 Git for Windows 注册的安装位置和常用安装目录，再尝试 PATH。若仍提示 Git 读取失败，请检查 Git 安装、仓库位置与访问权限。
 
@@ -79,7 +79,7 @@ Windows 桌面启动环境可能缺少终端的 PATH。KVBA 优先检查 Git for
 
 ## Qoder
 
-在本地 kvba-adapters 仓库打开 `docs/qoder.md`，按说明安装 `adapters/qoder-hook/`。旧用户先备份设置，把已有命令中的脚本路径换成新仓库的绝对路径，再重启 IDE。避免同时注册两份钩子。桌面端继续接收原有事件。
+在本地 `kvba-adapters` 仓库打开 `docs/qoder.md`，按说明安装 `adapters/qoder-hook/`。若已配置旧版，请先备份设置，把各条钩子命令的脚本路径改为新仓库中 `adapters/qoder-hook/kvba-qoder-hook.mjs` 的绝对路径，再重启 IDE。避免重复注册。桌面端继续接收原有事件。
 
 ## 共用故障排查
 

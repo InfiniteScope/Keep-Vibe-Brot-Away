@@ -9,11 +9,14 @@
 | 任务 | 首选文档 |
 |---|---|
 | 了解产品、启动应用 | [项目 README](../README.md) |
+| 连接后立即看项目依据、记录决策、确认读到的版本 | [在本机接手项目](briefings.md#在本机接手项目) |
+| 升级到 v3、修复或回退项目快照 | [迁移、修复与回退](architecture.md#迁移修复与回退) |
 | 接入 opencode、Claude Code、Codex 或 Qoder | [适配器指南](adapters.md) |
-| 通过本机 NapCat 配对 QQ 好友，私聊查询项目简报 | [QQ 私聊](briefings.md#qq-私聊) |
+| 从「看简报」配对好友或手机、获取 RSS | [QQ 私聊](briefings.md#qq-私聊) · [手机阅读](briefings.md#在手机上直接阅读) · [直接订阅电脑](briefings.md#直接订阅电脑) |
 | 理解当前代码如何工作 | [当前架构](architecture.md) |
 | 查看已实现能力与已知限制 | [当前状态](status.md) |
-| 检查共享文件或准备安卓联调样本 | [跨仓验证](engineering.md#跨仓验证) |
+| 验证接手页或生成界面样本 | [项目接手测试](engineering.md#项目接手测试) |
+| 更新 Codex 固定源码副本、核对共享文件或准备安卓样本 | [跨仓验证](engineering.md#跨仓验证) |
 | 修改桌面代码、运行检查、准备发布 | [工程指南](engineering.md) |
 | 理解 WorkUnit 中心架构为什么被采用 | [RFC-0003](rfcs/RFC-0003-workunit-cognition-ledger.md) |
 | 评审 QQ Bot、RSS 与 Obsidian 项目简报方案 | [RFC-0004（草案）](rfcs/RFC-0004-project-briefings.md) |
@@ -26,7 +29,8 @@
 | 内容 | 唯一真相源 | 其他文档如何引用 |
 |---|---|---|
 | 产品定位与快速开始 | `README.md` | 只链接，不复制安装步骤 |
-| 桌面 Codex 检测与旧路径迁移 | `docs/adapters.md` | Qoder 随桌面端维护，其他钩子见[适配器指南](https://github.com/nisconder/kvba-adapters) |
+| 本机接手、简报与阅读渠道 | `docs/briefings.md` | 从 README 和接入指南链接到对应操作 |
+| 桌面接入、授权与旧路径迁移 | `docs/adapters.md` | [kvba-adapters](https://github.com/nisconder/kvba-adapters) 维护 Codex 本地解析库、Qoder 和其他外部钩子 |
 | 安卓本机阅读和设备验证 | [安卓阅读器](https://github.com/nisconder/kvba-android)和[设备测试](https://github.com/nisconder/kvba-android/blob/main/docs/development.md) | 桌面仓库保留配对、发布与[使用指南](briefings.md) |
 | 当前实现架构 | `docs/architecture.md` | RFC 只解释决策，不描述每日进度 |
 | 当前能力与限制 | `docs/status.md` | README 只保留摘要 |
@@ -46,6 +50,7 @@
 
 - [README](../README.md)
 - [适配器指南](adapters.md)
+- [项目接手与简报](briefings.md)
 - [当前架构](architecture.md)
 - [当前状态](status.md)
 - [工程指南](engineering.md)

@@ -84,30 +84,30 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::qq::tes
 
 | 仓库 | 主要内容 |
 | --- | --- |
-| 本仓库 | 桌面端、Codex 本地接入、简报选题和加密发布 |
-| [kvba-android](https://github.com/nisconder/kvba-android) | 安卓阅读器、解密、通知和本机 RSS |
-| [kvba-adapters](https://github.com/nisconder/kvba-adapters) | Claude Code、Codex notify 和 opencode 等外部接入 |
-
+| 本仓库 | 桌面授权、设置与 `CODEX_HOME` 路径解析、轮询和连接生命周期、事件入库、项目接手与简报发布 |
+| [kvba-adapters](https://github.com/nisconder/kvba-adapters) | Codex 本地解析库、Qoder 和 Claude Code 钩子、opencode 插件、可选的旧版 `codex-notify` |
+| [kvba-android](https://github.com/nisconder/kvba-android) | 只读简报，负责解密、离线阅读、通知和本机 RSS |
 
 | 路径 | 作用 |
 |---|---|
 | `src-tauri/` | Tauri 2 与 Rust 核心 |
 | `src/` | Vue 3 胶囊与设置界面 |
-| `shared/agent.rs` | 端点结构和 JSONL 增量读取的源文件 |
-| [Qoder 钩子](adapters.md#qoder) | kvba-adapters 仓库的钩子、配置工具与合成转录样本 |
+| `src-tauri/src/project_state/` | 仓库采样、检查摘要、决策和版本确认 |
+| `src-tauri/vendor/kvba-codex-local/` | [从适配器仓库同步](#更新-codex-本地解析库)的固定源码副本 |
+| `shared/agent.rs` | 桌面与原生适配器共用的端点结构和辅助宏 |
 | `adapters/github-pages/site/` | 桌面发布器识别的静态站点模板，含隐藏的 `.nojekyll` |
 | `tests/` | 桌面界面和可选的跨仓检查 |
 | [KVBA.code-workspace](../KVBA.code-workspace) | 可选的 VS Code 入口，使用相对路径打开三个源码仓库 |
 | `docs/` | 当前文档、RFC 与历史材料 |
 | `.github/workflows/` | 桌面 CI 和发布流水线 |
 
-`kvba-android` 和 `kvba-adapters` 与桌面仓库并列，各自拥有依赖、测试、文档和 CI。日常构建无需父仓库、Git 子模块或其他项目的检出目录。按改动所在仓库分别提交。跨端协议有改动时，请在对应提交说明中记录配套版本和联调结果。
+`kvba-android` 和 `kvba-adapters` 与桌面仓库并列，各自拥有依赖、测试、文档和 CI。桌面在 `src-tauri/Cargo.toml` 中固定 `kvba-codex-local = { path = "vendor/kvba-codex-local", version = "=0.1.0" }`，使用自己的 `Cargo.lock`。单独检出桌面仓库即可构建，无需兄弟仓库、子模块或从远端拉取适配器提交。跨端协议变更按仓库分别提交，记录配套版本和联调结果。
 
 只使用一个仓库时直接打开它的目录。如果各仓库的本地名称不同，可在 VS Code 中另存工作区后调整路径。工作区不加载 Pages 仓库、真实简报或签名配置。
 
 ## 本地验证
 
-前端：
+### 前端
 
 ```powershell
 npm ci
@@ -116,11 +116,17 @@ npm run build
 
 如需保存界面验收截图，先把 `KVBA_UI_EVIDENCE` 指向独立的绝对路径目录，再执行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib briefing::pages::tests::local_qr_renders_without_network -- --exact` 生成虚构配对样本。普通测试不用设置这个环境变量。
 
-若本机已有可供 Node 加载的 `playwright` 和 Chromium，可在构建后运行 `node --test tests/capsule.cjs`。Windows 使用已安装的 Edge 时可在该终端先设置 `$env:KVBA_BROWSER = "msedge"`。测试拦截浏览器请求，仅加载本地构建产物和模拟的桌面命令，覆盖浅色与深色、跨目录计数、名称开关、近期状态、查看变化及依据、Git 出错重试、已读、队列满时的独立练习和键盘答题。
+构建后，若 Node 能加载 `playwright` 且本机有 Chromium，可在仓库根目录运行以下界面测试。Windows 使用已安装的 Edge 时先设置 `$env:KVBA_BROWSER = "msedge"`。
+
+```powershell
+node --test tests/capsule.cjs tests/handoff-view.cjs
+```
+
+`capsule.cjs` 加载本地构建产物，检查会话状态、变更卡、独立练习、从胶囊直达已连接项目和按需读取渠道。`handoff-view.cjs` 在内存中构建接手页，检查窄屏、依据、决策冲突、撤回和确认当前展示的版本。两者都模拟桌面命令，默认使用虚构数据。
 
 变更目录用实际面板尺寸 344 × 452 检查长标题、当前项、直接跳转、返回正文和切换时收起旧依据。单项不显示目录。预览应无写入，队列卡点一次「已读」只应产生一次 `queue_mark_read`。
 
-Rust 主程序：
+### Rust 主程序
 
 ```powershell
 Push-Location src-tauri
@@ -130,10 +136,29 @@ cargo test --locked
 Pop-Location
 ```
 
+### 项目接手测试
+
+在 Windows 上从桌面仓库根目录逐条执行，每条命令使用独立的无窗口 Tauri 进程和临时数据目录。`windows_handoff_round_trip` 用临时 Git 仓库检查首次读取、决策冲突、按版本确认、重启恢复和损坏保护。`windows_handoff_checkout` 只读采样本仓库，核对没有工作回合时的能力和重复读取结果，运行期间请保持工作区稳定。
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib project_state::tests::windows::windows_handoff_round_trip -- --ignored --exact --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib project_state::tests::windows::windows_handoff_checkout -- --ignored --exact --nocapture
+```
+
+要用 Rust 返回的接手数据验证胶囊入口，先完成前端构建，并确认本地保留了 `b4dca29` 和 `b4dca29~3` 两个提交的文件树。`src-tauri/src/project_state/tests.rs` 中的 `export_handoff_ui_fixture` 用它们和模拟的决策、执行记录生成样本。以下命令在单独的 PowerShell 终端运行，未设 `KVBA_TEST_HANDOFF` 时胶囊测试使用内置样本。
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib project_state::tests::export_handoff_ui_fixture -- --ignored --exact
+$env:KVBA_TEST_HANDOFF = (Resolve-Path -LiteralPath .kvba/verification/handoff-ui/sample.json).Path
+node --test --test-name-pattern="接手" tests/capsule.cjs
+```
+
+### Codex 桌面接入
+
 Windows 可在独立进程验证 Codex 本地接入。测试使用临时工作区和两个目录的虚构主会话，在真实 Tauri 事件总线上核对活动、回合结束、Git 变更与发卡。另一目录的活动和旧版通知均不能生成项目事件或卡片。用「已读」归档后复用相同工作区再完成一次回合，第二次应有新工作单元，但没有新卡或满意度反馈。
 
 ```powershell
-cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::windows_repository_to_card -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::windows_repository_to_card -- --ignored --exact --nocapture
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib workflow::tests::windows_two_turns_in_same_second -- --ignored --exact
 ```
 
@@ -150,19 +175,31 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::liv
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::windows_readonly_worktree_to_card -- --ignored --exact --nocapture
 ```
 
-普通单测 `reopening_a_compacted_turn_uses_the_real_start_not_the_repeated_context` 用大于回溯窗口的合成记录复现长回合。应用重启后，列表开始时间和事件时间必须一致，后续上下文记录只能更新最后活动时间。另见[简报与变更卡的独立历史回放](briefings.md#本地-codex-变更卡的独立回放)。
-
-### Qoder 钩子
-
-在 kvba-adapters 仓库根目录运行 npm run test:qoder。安装说明见该仓库的 docs/qoder.md。
+长回合回溯、重复上下文和游标测试随解析库维护。桌面证据验证另见[简报与变更卡的独立历史回放](briefings.md#本地-codex-变更卡的独立回放)。
 
 ## 跨仓验证
+
+### 更新 Codex 本地解析库
+
+`kvba-adapters/adapters/codex-local/` 是 `kvba-codex-local` 的源码目录，使用独立的 `Cargo.lock`。rollout 文件发现、游标、解析、同仓限制、跨目录匿名状态和 `kvba.event.v1` 事件规范化都在这里修改和测试。不要手改桌面副本。
+
+从桌面仓库根目录运行以下检查。前两条只需桌面仓库，分别核对 `source.json` 中的源码摘要、Cargo 版本与锁文件，以及同步工具的行为。第三条再比对同级仓库中记录的提交。
+
+```powershell
+node tools/vendor-codex-local.mjs --check
+node --test tests/vendor-codex-local.cjs
+node tools/vendor-codex-local.mjs --check ../kvba-adapters
+```
+
+更新时，先用 `cargo test --locked --manifest-path ../kvba-adapters/adapters/codex-local/Cargo.toml` 验证解析库。在适配器仓库提交后，从桌面仓库执行 `node tools/vendor-codex-local.mjs --sync ../kvba-adapters <完整提交号>`，将占位符换成该提交的 40 位哈希。工具只导入该提交的清单和 Rust 源码，并生成 `source.json`。若库版本变化，同步调整桌面精确版本和锁文件，再运行上述检查与桌面测试。
 
 ### 外部适配器
 
 外部钩子的[安装说明](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md)和[开发验证](https://github.com/nisconder/kvba-adapters/blob/main/docs/development.md)在适配器仓库。旧路径的迁移见[接入指南](adapters.md#外部适配器的安装位置)。
 
-修改端点结构或 JSONL 读取时，从本仓库复制 `shared/agent.rs` 到适配器仓库同名位置，再执行下列检查。opencode 插件在适配器仓库单独维护，桌面仓库无需安装插件。两端运行时不会从相邻目录加载代码。
+[Qoder 钩子](adapters.md#qoder)、安装工具和合成转录样本都在 `kvba-adapters`。在该仓库根目录运行 `npm run test:qoder`，安装见该仓库的 `docs/qoder.md`。桌面测试 `migrated_qoder_events_close_only_the_retried_directory` 用 `tests/fixtures/qoder-v1.jsonl` 回放归一化事件，验证 README 中两个目录的复查示例。
+
+仅当共用端点结构或辅助宏有变化时，从本仓库同步 `shared/agent.rs` 到适配器仓库同名位置。下面的检查还会比对本机已安装的 opencode 插件，未安装时跳过该项。
 
 ```powershell
 # 从桌面仓库根目录运行。省略参数时默认查找同级 kvba-adapters。
@@ -177,7 +214,7 @@ node tests/check-adapters.cjs ../kvba-adapters
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::pages::tests::android_editions -- --ignored --exact
 ```
 
-该测试仅向本仓库的 `src-tauri/target/reader-fixture/` 写入一个虚构的 `example.code` 和十份 `example-1.json` 到 `example-10.json`，不访问网络。按[安卓开发指南](https://github.com/nisconder/kvba-android/blob/main/docs/development.md#与桌面端联调)将这 11 个文件复制到安卓仓库的 `app/build/reader-fixture/` 并重建测试 APK。只能用于独立调试应用，禁止将该目录提交到任一仓库。
+测试默认在 `src-tauri/target/reader-fixture/` 写入虚构的 `example.code` 和十份 `example-1.json` 到 `example-10.json`，不访问网络。需要保留上次的测试配对时，可先把 `KVBA_READER_FIXTURE` 设为另一个空目录的绝对路径。按[安卓开发指南](https://github.com/nisconder/kvba-android/blob/main/docs/development.md#与桌面端联调)将这 11 个文件复制到安卓仓库的 `app/build/reader-fixture/` 并重建测试 APK。只能用于独立调试应用，禁止将该目录提交到任一仓库。
 
 USB 验收需要独立授权的设备、adb、手机上的 curl 和未被占用的手机端口。指定 `KVBA_ANDROID_SERIAL` 后运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::tests::android::usb_reader -- --ignored --exact --nocapture`。可选 `KVBA_READER_PROMPT=1` 暂停各步骤，临时目录提供虚构 RSS 地址。测试不会打开其他应用。完成后检查 `adb reverse --list`。Pages 测试使用独立仓库和虚构数据，不依赖此转发。
 
@@ -202,9 +239,9 @@ rg -n "work-units\.json|insights\.json|P0|P1|KVBA_DATA_DIR|72 项|三 Agent" REA
 
 检查项包括：
 
-- Ubuntu 上的前端类型检查和 Vite 构建。
+- Ubuntu 上的 Codex 固定副本校验、同步工具测试、前端类型检查和 Vite 构建。
 - Windows、Ubuntu、macOS 上桌面 Rust 工程的 rustfmt、Clippy `-D warnings` 和单元测试。
-- Windows 在单独进程运行 Codex 虚构会话到 Git 证据卡片的集成测试，验证 Tauri 窗口通知实际送达。CI 不读取真实会话。
+- Windows 在独立进程验证 Codex 虚构会话到 Git 证据卡片和窗口通知、同秒回合、临时仓库接手与恢复。CI 不读取真实会话。
 
 适配器的 Node、插件和原生工程检查随 `kvba-adapters` 维护。安卓单测、Lint 与调试 APK 构建随 `kvba-android` 维护。
 
