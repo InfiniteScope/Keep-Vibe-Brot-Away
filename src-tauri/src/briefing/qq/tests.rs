@@ -242,8 +242,15 @@ async fn cancelling_an_unconfirmed_pairing_and_switching_bot_accounts_both_fail_
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (display, _ws) = begin(&p, &listener).await;
     let ticket = display["ticket"].as_str().unwrap().to_string();
+    assert_eq!(display["ttlSeconds"], 300);
+    let (replacement, _new_ws) = begin(&p, &listener).await;
+    let latest = replacement["ticket"].as_str().unwrap().to_owned();
+    assert_ne!(ticket, latest);
     p.pair_qq(PairAction::Cancel { ticket: ticket.clone() }).await.unwrap();
     assert!(p.pair_qq(PairAction::Poll { ticket }).await.is_err());
+    assert!(p.pair_qq(PairAction::Poll { ticket: latest.clone() }).await.unwrap().is_null());
+    p.pair_qq(PairAction::Cancel { ticket: latest.clone() }).await.unwrap();
+    assert!(p.pair_qq(PairAction::Poll { ticket: latest }).await.is_err());
     let channel = Channel::seal(KEY, listener.local_addr().unwrap().port(), BOT, OWNER, TOKEN.into()).unwrap();
     let state = Arc::new(Mutex::new(State::default()));
     let mut worker = Worker::new(&p, channel, state.clone()).unwrap();

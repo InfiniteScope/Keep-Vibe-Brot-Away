@@ -28,6 +28,7 @@ const secret = ref<{ text: string; label: string; title: string; qr?: Code }>();
 const outputLabels = { preferences:"确认保存", rss:"确认创建凭证", readerLink:"确认生成链接", pages:"确认开启加密同步", vault:"确认开启导出" };
 const preview = ref<Preview>(), proposal = ref<Proposal["kind"]>(), revealed = ref(false);
 const autoConnect = ref(false);
+const qqPanel = ref<InstanceType<typeof QqBot>>();
 const scroll = ref<HTMLElement>(), expire = useTimer();
 const verification = { unknown: "未知", passed: "通过", failed: "失败" };
 const filters = computed(() => {
@@ -84,7 +85,8 @@ function changeMode(next: Mode) {
 }
 
 function openQq() {
-  if (busy.value || !view.value || mode.value === "qq") return;
+  if (busy.value || !view.value) return;
+  if (mode.value === "qq") return qqPanel.value?.reopen();
   changeMode("qq");
   autoConnect.value = !dirty.value;
 }
@@ -257,7 +259,7 @@ onUnmounted(hide);
           <button class="text" :disabled="busy" @click="preview=undefined">取消</button>
         </div>
       </template>
-      <QqBot v-else-if="view && mode === 'qq'" :key="view.key" :project="view" :auto-connect="autoConnect"
+      <QqBot v-else-if="view && mode === 'qq'" ref="qqPanel" :key="view.key" :project="view" :auto-connect="autoConnect"
         :disabled="busy || !!dirty" @apply="apply" @manage="changeMode('manage')" />
       <template v-else-if="view && mode === 'phone'">
         <h2>获取 RSS <small>{{ view.preferences.alias }}</small></h2>

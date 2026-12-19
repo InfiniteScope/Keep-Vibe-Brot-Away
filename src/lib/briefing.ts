@@ -63,7 +63,7 @@ export const briefing = {
   apply: (key: string, action: Action) => invoke<{ password: string | null; link: Code | null }>("briefing_apply", { key, action }),
   query: (key: string, command: string | null) => invoke<string | null>("briefing_query", { key, command }),
   qqStart: (key: string, port: number, token: string) =>
-    invoke<{ ticket: string; code: string; bot: string }>("briefing_qq", { key, action: { kind: "start", port, token } }),
+    invoke<{ ticket: string; code: string; bot: string; ttlSeconds: number }>("briefing_qq", { key, action: { kind: "start", port, token } }),
   qqPoll: (key: string, ticket: string) => invoke<Preview | null>("briefing_qq", { key, action: { kind: "poll", ticket } }),
   qqCancel: (key: string, ticket: string) => invoke<void>("briefing_qq", { key, action: { kind: "cancel", ticket } }),
 };

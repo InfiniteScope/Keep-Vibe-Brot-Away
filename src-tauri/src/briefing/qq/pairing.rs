@@ -75,7 +75,7 @@ impl Pending {
         let mut client = OneBot::connect(port, &token, None).await?;
         let ticket = nonce();
         let code = format!("KVBA {:08}", OsRng.gen_range(0..100_000_000u32));
-        let display = json!({"ticket":ticket,"code":code,"bot":tail(client.bot)});
+        let display = json!({"ticket":ticket,"code":code,"bot":tail(client.bot),"ttlSeconds":TTL.as_secs()});
         let result = Arc::new(Mutex::new(None));
         let slot = result.clone();
         let task = tokio::spawn(async move {
@@ -87,7 +87,8 @@ impl Pending {
                     }
                 }
             };
-            *slot.lock() = tokio::time::timeout(TTL, listen).await.unwrap_or(Err(EXPIRED)).into();
+            let result = tokio::time::timeout(TTL, listen).await.unwrap_or(Err(EXPIRED));
+            *slot.lock() = Some(result);
         });
         Ok((Self { ticket, started: Instant::now(), result, task }, display))
     }
@@ -108,7 +109,11 @@ impl Project {
             }
             PairAction::Poll { ticket } => {
                 let mut slot = self.pairing.lock();
-                let pending = slot.as_ref().filter(|p| p.ticket == ticket && p.started.elapsed() < TTL).ok_or(EXPIRED)?;
+                let pending = slot.as_ref().filter(|p| p.ticket == ticket).ok_or(EXPIRED)?;
+                if pending.started.elapsed() >= TTL {
+                    *slot = None;
+                    return Err(EXPIRED);
+                }
                 let Some(result) = pending.result.lock().take() else { return Ok(Value::Null) };
                 *slot = None;
                 self.preview(Proposal::Qq { channel: result? })

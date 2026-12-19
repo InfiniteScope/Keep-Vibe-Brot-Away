@@ -693,6 +693,7 @@ for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
       const later = window.setTimeout.bind(window);
       window.setTimeout = (callback, ms, ...args) => {
         if (ms === 1000) window.mock.check = callback;
+        if (ms === 300000) window.mock.expirePair = callback;
         return later(callback, ms === 1000 ? 30000 : ms, ...args);
       };
       let qq = null, seq = 0;
@@ -705,7 +706,8 @@ for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
           const { kind, ticket } = args.action;
           if (kind === "start") {
             if (args.action.port !== 3001) throw Error("wrong local port");
-            return {ticket:"bound-" + ++seq, bot:"1234", code:"KVBA 12345678"};
+            seq++;
+            return {ticket:"bound-" + seq, bot:"1234", code:"KVBA " + (12345677 + seq), ttlSeconds:300};
           }
           if (kind === "cancel") { window.mock.cancelled = ticket; return; }
           if (kind === "poll") return { token:"preview-" + ticket, alias:"示例", qq:{path:destination, count:1, sample:"示例 · 最近 1 条，1 条待确认。\n1. 2026-12-18 登录与身份验证，检查结果未知。"} };
@@ -727,7 +729,17 @@ for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
     const code = page.getByLabel("QQ 私聊配对码");
     await page.evaluate(() => window.mock.fire("settings:qqbot"));
     await code.waitFor();
+    assert.equal(await page.getByRole("timer").textContent(), "5:00");
     await check("pair");
+    await page.evaluate(() => window.mock.fire("settings:qqbot"));
+    assert.equal(await code.textContent(), "KVBA 12345678");
+    await page.evaluate(() => window.mock.expirePair());
+    await page.getByText("重新获取配对码").waitFor();
+    assert.equal(await code.count(), 0);
+    assert.equal(await page.evaluate(() => window.mock.cancelled), "bound-1");
+    await page.evaluate(() => window.mock.fire("settings:qqbot"));
+    await code.waitFor();
+    assert.equal(await code.textContent(), "KVBA 12345679");
     await page.evaluate(() => window.dispatchEvent(new Event("blur")));
     assert.equal(await code.count(), 0);
     await click("显示配对码");
@@ -735,7 +747,7 @@ for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
     await page.getByLabel("选择项目").selectOption("b");
     await page.getByRole("heading", {name:"二号"}).waitFor();
     assert.equal(await code.count(), 0);
-    assert.equal(await page.evaluate(() => window.mock.cancelled), "bound-1");
+    assert.equal(await page.evaluate(() => window.mock.cancelled), "bound-2");
     await page.evaluate(() => window.mock.check());
     assert.equal(await page.getByText("确认绑定此项目").count(), 0);
     await page.getByLabel("选择项目").selectOption("a");
@@ -748,8 +760,16 @@ for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
     await click("连接 NapCat");
     await code.waitFor();
     assert.doesNotMatch(await page.locator(".qq").innerHTML(), /demo-access-token/);
+    await page.evaluate(() => window.mock.expirePair());
+    await page.evaluate(() => window.mock.fire("settings:qqbot"));
+    assert.equal(await code.count(), 0);
+    assert.equal(await page.getByLabel("访问令牌").inputValue(), "");
+    await page.getByLabel("访问令牌").fill("demo-access-token");
+    await click("重新获取配对码");
+    await code.waitFor();
     await page.evaluate(() => window.mock.check());
     await page.getByText("确认绑定此项目").waitFor();
+    await page.evaluate(() => window.mock.fire("settings:qqbot"));
     assert.equal(await code.count(),0);
     assert.deepEqual(await page.evaluate(() => window.mock.writes), []);
     await check("confirm");
@@ -763,7 +783,7 @@ for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
     await click("解绑机器人");
     await click("确认解绑");
     await page.getByText("未绑定", {exact:true}).waitFor();
-    assert.deepEqual(await page.evaluate(() => window.mock.writes), [{kind:"confirm",token:"preview-bound-2"},{kind:"disableQq"}]);
+    assert.deepEqual(await page.evaluate(() => window.mock.writes), [{kind:"confirm",token:"preview-bound-4"},{kind:"disableQq"}]);
     assert.deepEqual(errors, []);
   });
 }

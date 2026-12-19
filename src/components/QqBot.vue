@@ -13,6 +13,9 @@ const code = ref(""), bot = ref(""), preview = ref<Preview>(), error = ref(""), 
 const port = ref(3001), token = ref("");
 const hidden = ref(false), unlink = ref(false), sample = ref(""), detail = ref(""), reading = ref(false);
 const pollTimer = useTimer(), expiry = useTimer();
+const expired = ref(false), remaining = ref(0);
+const countdown = computed(() => Math.floor(remaining.value / 60) + ":" + String(remaining.value % 60).padStart(2, "0"));
+let deadline = 0, usedToken = false;
 let ticket = "", version = 0;
 const stamp = (at?: string | null) => at ? new Date(at).toLocaleTimeString("zh-CN", { hour12: false }) : "尚无记录";
 
@@ -26,13 +29,35 @@ function cancel() {
   preview.value = undefined;
   code.value = "";
   error.value = "";
+  expired.value = false;
 }
+
+function expirePairing() {
+  cancel();
+  expired.value = true;
+  error.value = usedToken ? "配对码已过期，请重新填写访问令牌后获取新码。" : "配对码已过期，请获取新码。";
+}
+
+function updateCountdown() {
+  if (!code.value) return;
+  remaining.value = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+  if (!remaining.value) expirePairing();
+}
+
+// A second explicit launch can renew an expired code. Leave an in-flight
+// pairing, a pending confirmation or a manually entered credential untouched.
+function reopen() {
+  updateCountdown();
+  if (expired.value && !props.disabled && !qq.value && !usedToken && !token.value) void start();
+}
+defineExpose({ reopen });
 
 async function start() {
   cancel();
   const request = version;
   loading.value = true;
   try {
+    usedToken = !!token.value;
     const connecting = briefing.qqStart(key, port.value, token.value);
     token.value = "";
     const result = await connecting;
@@ -45,7 +70,12 @@ async function start() {
     bot.value = result.bot;
     code.value = result.code;
     loading.value = false;
+    deadline = Date.now() + result.ttlSeconds * 1000;
+    updateCountdown();
     async function check() {
+      if (request !== version) return;
+      updateCountdown();
+      if (!code.value) return;
       try {
         const output = await briefing.qqPoll(key, result.ticket);
         if (request !== version) return;
@@ -58,13 +88,14 @@ async function start() {
         }
       } catch (e) {
         if (request !== version) return;
+        if (Date.now() >= deadline - 1000) return expirePairing();
         cancel();
         error.value = String(e);
         return;
       }
       pollTimer(check, 1000);
     }
-    expiry(() => { cancel(); error.value = "配对码已过期，请重新连接。"; }, 300000);
+    expiry(expirePairing, result.ttlSeconds * 1000);
     pollTimer(check, 1000);
   } catch (e) {
     if (request === version) { cancel(); error.value = String(e); }
@@ -89,7 +120,7 @@ async function query(text: string) {
 
 onMounted(() => { if (props.autoConnect && !qq.value && !props.disabled) void start(); });
 useWindow("blur", () => { hidden.value = true; });
-useWindow("focus", () => { hidden.value = false; });
+useWindow("focus", () => { updateCountdown(); hidden.value = false; });
 onUnmounted(() => {
   cancel();
   if (sample.value || reading.value) void briefing.query(key, null).catch(() => {});
@@ -143,7 +174,7 @@ onUnmounted(() => {
           <button v-if="hidden" class="tonal" @click="hidden=false">显示配对码</button>
           <code v-else aria-label="QQ 私聊配对码">{{ code }}</code>
         </div>
-        <p>配对码 5 分钟内有效，请勿发到群里。发送后回到这里核对好友尾号并确认绑定。</p>
+        <p>配对码还剩 <strong class="countdown" role="timer">{{ countdown }}</strong>，请勿发到群里。发送后回到这里核对好友尾号并确认绑定。</p>
       </template>
       <div class="actions">
         <button @click="cancel">取消配对</button>
@@ -155,7 +186,7 @@ onUnmounted(() => {
       <form v-else @submit.prevent="start">
         <label>本机端口 <input v-model.number="port" type="number" min="1024" max="65535" required /></label>
         <label>访问令牌 <input v-model.trim="token" type="password" placeholder="服务未设令牌时留空" autocomplete="off" spellcheck="false" maxlength="512" /></label>
-        <button class="primary">连接 NapCat</button>
+        <button class="primary">{{ expired ? "重新获取配对码" : "连接 NapCat" }}</button>
       </form>
       <p>只连接 127.0.0.1。建议为 OneBot 设置令牌。KVBA 不主动推送，也不回复群聊。</p>
     </template>
@@ -195,5 +226,5 @@ button.primary { color: var(--on-primary); }
 .trial { margin: 16px 0; border-top: 1px solid var(--divider); padding: 12px 0; }
 summary { cursor: pointer; width: fit-content; color: var(--ink); }
 input { min-width: 0; flex: 1; height: 36px; padding: 0 8px; border: 1px solid var(--outline); border-radius: var(--r-s); background: var(--surface); color: var(--ink); }
-dd { font-variant-numeric: tabular-nums; }
+dd, .countdown { font-variant-numeric: tabular-nums; }
 </style>
