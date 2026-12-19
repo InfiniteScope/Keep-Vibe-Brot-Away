@@ -6,9 +6,10 @@
 //
 // 能力边界:
 // - PostToolUse 的 tool_response 在 IDE 里目前是字符串,不能直接给退出码。
-//   我们从 payload 的 transcript_path 读取会话 JSONL 里的 toolUseResult.exitCode,
-//   仅用来判定 hasErrorPath;kvba.event.v1 还没有执行结果字段,测试状态仍是 Unknown。
-// - PostToolUseFailure 表示工具失败,同样按失败证据上报。
+//   仅把会话转录中能唯一对应到本次调用的退出码写入 execution。
+// - 项目目录与命令实际执行目录分别记录。缺少执行目录时，保留为空。
+// - PostToolUseFailure 只提示工具失败，不能据此构造退出码。
+import { randomUUID } from "node:crypto";
 import {
   closeSync,
   openSync,
@@ -162,66 +163,35 @@ function mapTool(name) {
   return n.toLowerCase();
 }
 
-/**
- * 从会话转录尾部读取本次工具调用的结构化结果。
- * 匹配链:user.toolUseResult ← tool_result.tool_use_id ← assistant.tool_use.name。
- * 找不到或名称对不上时返回 null,绝不猜。
- */
-function readExecution(transcriptPath, rawToolName) {
-  if (!transcriptPath) return null;
+// Limit reads to a regular file and remember whether a prefix or a line
+// was lost. A partial transcript cannot prove uniqueness for an ID-less hook.
+function transcriptTail(transcriptPath) {
+  if (!str(transcriptPath)) return null;
   let fd;
   try {
-    const size = statSync(transcriptPath).size;
-    if (size <= 0) return null;
+    const file = statSync(transcriptPath);
+    const size = file.size;
+    if (!file.isFile() || size <= 0) return null;
     const start = Math.max(0, size - TRANSCRIPT_TAIL_BYTES);
     const buf = Buffer.alloc(size - start);
     fd = openSync(transcriptPath, "r");
-    readSync(fd, buf, 0, buf.length, start);
+    if (readSync(fd, buf, 0, buf.length, start) !== buf.length) return null;
     const lines = buf.toString("utf8").split("\n");
     if (start > 0 && lines.length) lines.shift(); // 首行可能被截断
 
     const records = [];
+    let complete = start === 0, last;
     for (const line of lines) {
       if (!line.trim()) continue;
       try {
-        records.push(JSON.parse(line));
+        last = JSON.parse(line);
+        records.push(last);
       } catch {
-        /* 半行/损坏行跳过 */
+        last = null;
+        complete = false;
       }
     }
-
-    const useNames = new Map();
-    for (const r of records) {
-      if (r.type !== "assistant" || !Array.isArray(r.message?.content)) continue;
-      for (const b of r.message.content) {
-        if (b?.type === "tool_use") useNames.set(b.id, b.name);
-      }
-    }
-
-    const wanted = String(rawToolName || "").toLowerCase();
-    for (let i = records.length - 1; i >= 0; i--) {
-      const r = records[i];
-      const result = r.toolUseResult;
-      if (!result || typeof result !== "object") continue;
-      const content = r.message?.content;
-      if (!Array.isArray(content)) continue;
-      for (const block of content) {
-        if (block?.type !== "tool_result") continue;
-        const name = useNames.get(block.tool_use_id);
-        if (!name || String(name).toLowerCase() !== wanted) continue;
-        const endedAt = Date.parse(str(r.timestamp));
-        return {
-          toolUseId: str(block.tool_use_id),
-          exitCode: typeof result.exitCode === "number" ? result.exitCode : null,
-          interrupted: result.interrupted === true,
-          signal: typeof result.signal === "string" ? result.signal : null,
-          endedAt: Number.isFinite(endedAt) ? Math.floor(endedAt / 1000) : null,
-          output: [str(result.stderr), str(result.stdout)]
-            .filter(Boolean)
-            .join("\n"),
-        };
-      }
-    }
+    return { records, complete, last };
   } catch {
     return null;
   } finally {
@@ -233,7 +203,111 @@ function readExecution(transcriptPath, rawToolName) {
       }
     }
   }
-  return null;
+}
+
+// Empty fields are absent. Conflicting aliases are not a trustworthy source.
+function consistent(...values) {
+  const known = values.filter(v => v != null && v !== "");
+  if (known.some(v => !str(v).trim() || v !== known[0])) return null;
+  return known[0] ?? "";
+}
+
+function directory(input) {
+  return consistent(input?.dir_path, input?.cwd, input?.working_directory, input?.workdir);
+}
+
+function sameSession(record, session, mixed = false) {
+  const id = consistent(record?.sessionId, record?.session_id);
+  return id === session || (!mixed && id === "");
+}
+
+// Resolve the call before looking at its outcome. A pending retry can make
+// an older, completed call ambiguous even if only one result exists.
+function readExecution(hook, command, cwd) {
+  const requested = consistent(hook.tool_use_id, hook.toolUseId);
+  const session = str(hook.session_id);
+  if (requested === null || !session.trim() || !command || cwd === null) return null;
+  const tail = transcriptTail(hook.transcript_path);
+  if (!tail || (!requested && !tail.complete)) return null;
+  // Legacy per-session files can omit session IDs. Once a different session
+  // is present, neither end of the pair may rely on the file alone.
+  const mixed = tail.records.some(row => !sameSession(row, session));
+  const uses = new Map();
+  let call;
+  for (const [index, row] of tail.records.entries()) {
+    if (row?.type !== "assistant" || !Array.isArray(row.message?.content)) continue;
+    if (!sameSession(row, session, mixed)) continue;
+    for (const block of row.message.content) {
+      if (block?.type !== "tool_use" || (requested && requested !== block.id)) continue;
+      uses.set(block.id, (uses.get(block.id) ?? 0) + 1);
+      const name = mapTool(block.name);
+      const input = block.input;
+      const cmd = consistent(input?.command, input?.cmd);
+      const dir = directory(input);
+      if (name !== mapTool(hook.tool_name) || cmd !== command) {
+        if (requested) return null;
+        continue;
+      }
+      if (dir === null) return null;
+      if (dir !== cwd) {
+        if (requested && dir && cwd) return null;
+        if (!requested) {
+          if (!dir || !cwd) return null;
+          continue;
+        }
+      }
+      if (call || !str(block.id).trim()) return null;
+      call = { id: block.id, cwd: dir || cwd, index };
+    }
+  }
+  if (!call || uses.get(call.id) !== 1) return null;
+
+  let execution;
+  for (const [index, row] of tail.records.entries()) {
+    if (row?.type !== "user" || !Array.isArray(row.message?.content) || !sameSession(row, session, mixed)) continue;
+    const blocks = row.message.content.filter(b => b?.type === "tool_result");
+    if (!blocks.some(b => b.tool_use_id === call.id)) continue;
+    // A row-level exit code cannot be attributed to one of several results.
+    const result = row.toolUseResult;
+    if (execution || blocks.length !== 1 || index <= call.index || !result || typeof result !== "object") return null;
+    if (!sameSession(result, session) || !consistent(call.id, result.tool_use_id, result.toolUseId) ||
+        !consistent(command, result.command, result.cmd) || (result.kind && mapTool(result.kind) !== "bash")) {
+      return null;
+    }
+    const dir = directory(result);
+    if (dir === null || (dir && call.cwd && dir !== call.cwd)) return null;
+    const code = result.exitCode;
+    const interrupted = result.interrupted === true || !!result.signal || result.processStarted === false ||
+      (blocks[0].is_error === true && code === 0);
+    const valid = !interrupted && Number.isInteger(code) && code >= -2147483648 && code <= 2147483647;
+    const endedAt = Date.parse(str(row.timestamp));
+    execution = {
+      toolUseId: call.id,
+      cwd: dir || call.cwd,
+      exitCode: valid ? code : null,
+      interrupted,
+      endedAt: Number.isFinite(endedAt) ? Math.floor(endedAt / 1000) : null,
+      output: [str(result.stderr), str(result.stdout)].filter(Boolean).join("\n"),
+    };
+  }
+  return execution ?? null;
+}
+
+// Identical callbacks can arrive at different times. Conversely, two turns
+// can end in the same millisecond. Only deduplicate on a real boundary ID.
+function turnIdentity(hook) {
+  for (const field of ["turn_id", "turnId", "hook_event_id", "event_id", "message_id"]) {
+    const id = hook[field];
+    if (str(id).trim() || Number.isSafeInteger(id)) return [field, id];
+  }
+  const tail = transcriptTail(hook.transcript_path);
+  const last = tail?.last;
+  const session = str(hook.session_id);
+  if (last?.type === "assistant" && sameSession(last, session, tail.records.some(row => !sameSession(row, session)))) {
+    const id = str(last.uuid) || str(last.message?.id);
+    if (id.trim()) return ["assistant", id];
+  }
+  return ["unidentified", randomUUID()];
 }
 
 function toolIntent(input, files, rawTool) {
@@ -282,13 +356,16 @@ function normalize(hook) {
     sessionId: str(hook.session_id),
   };
 
+  const fingerprint = (...parts) =>
+    fnv16(JSON.stringify([base.emitter, projectPath, base.sessionId, event, ...parts]));
+
   switch (event) {
     case "UserPromptSubmit": {
       const prompt = str(hook.prompt);
       const flags = scanFlags(prompt);
       return {
         ...base,
-        id: fnv16(`qoder-up|${base.ts}|${prompt.slice(0, 40)}`),
+        id: fingerprint(base.ts, prompt),
         eventType: "message.updated",
         toolName: "prompt",
         excerpt: {
@@ -322,26 +399,28 @@ function normalize(hook) {
       const isShell = tool === "bash";
 
       let hasError = flags.hasErrorPath;
-      const exec = failed ? null : readExecution(hook.transcript_path, rawTool);
-      if (failed) {
+      const command = consistent(input.command, input.cmd);
+      const cwd = directory(input);
+      const exec = failed || !isShell ? null : readExecution(hook, command, cwd);
+      if (failed || exec?.interrupted) {
         hasError = true;
       } else if (exec && typeof exec.exitCode === "number") {
         // 有结构化退出码就以它为准;拿不到才退回文本关键词(只是风险信号,不是退出状态)
-        hasError = exec.exitCode !== 0 || exec.interrupted === true;
+        hasError = exec.exitCode !== 0;
       } else {
         hasError = hasError || /error|failed|exception|panic/i.test(respText);
       }
 
-      const command = longestOf(input, ["command", "cmd"]);
       const nowSeconds = Math.floor(base.ts / 1000);
+      const callId = consistent(hook.tool_use_id, hook.toolUseId) || exec?.toolUseId;
+      const eventId = callId
+        ? fingerprint(tool, "call", callId)
+        : fingerprint(tool, "unidentified", base.ts, intent, cwd, files);
       const execution = command
         ? {
-            id:
-              str(hook.tool_use_id) ||
-              exec?.toolUseId ||
-              fnv16(`qoder-exec|${base.ts}|${intent.slice(0, 40)}`),
+            id: callId || eventId,
             command,
-            cwd: str(input.dir_path) || projectPath,
+            cwd: exec?.cwd || cwd || "",
             startedAt: exec?.endedAt ?? nowSeconds,
             endedAt: exec?.endedAt ?? nowSeconds,
             exitCode:
@@ -359,11 +438,7 @@ function normalize(hook) {
 
       return {
         ...base,
-        id: fnv16(
-          `${failed ? "qoder-tf" : "qoder-tc"}|${tool}|${base.ts}|${(
-            hook.tool_use_id || intent
-          ).slice(0, 40)}`,
-        ),
+        id: eventId,
         eventType: "tool.completed",
         toolName: tool,
         execution,
@@ -385,7 +460,7 @@ function normalize(hook) {
       const active = hook.stop_hook_active === true;
       return {
         ...base,
-        id: fnv16(`qoder-te|${base.ts}|${event}|${active ? 1 : 0}`),
+        id: fingerprint(turnIdentity(hook)),
         eventType: "turn.ended",
         toolName: "",
         excerpt: {
@@ -409,7 +484,7 @@ function normalize(hook) {
       const reason = str(hook.reason) || "other";
       return {
         ...base,
-        id: fnv16(`qoder-se|${base.ts}|${reason}`),
+        id: fingerprint(base.ts, reason),
         eventType: "session.ended",
         toolName: "",
         excerpt: {

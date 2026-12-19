@@ -103,7 +103,11 @@ $env:KVBA_HOOK_DRY_RUN = "1"
 
 输出一行归一化事件即正常；去掉 `KVBA_HOOK_DRY_RUN` 后会读取 `endpoint.json` 并上报。
 
-能力边界：IDE 的 `PostToolUse.tool_response` 是字符串。适配器会从 `transcript_path` 指向的会话 JSONL 里匹配本次调用（`tool_use` → `tool_result` → `toolUseResult.exitCode`），把执行 ID、命令、cwd、退出码、输出定位与摘录写入事件的 `execution` 字段；匹配不到时来源记为 `unknown`、退出码留空，测试状态保持 `Unknown`。其余适配器尚未提供该字段。
+**Qoder 如何认定一次执行的结果**
+
+IDE 的 `PostToolUse.tool_response` 是文本。钩子只在本机读取 `transcript_path` 指向的会话记录，最多取末尾 512 KiB。提供 `tool_use_id` 时，调用和结果必须能一一对应，还要核对会话、工具、命令和已知执行目录。旧钩子缺少调用编号时，仅使用完整可读记录中能唯一定位的调用。结果中断、信号终止、证据矛盾或无法唯一匹配时，退出码留空，状态为 `Unknown`。
+
+钩子会向本机 KVBA 提交执行编号、命令、已知目录、退出码、输出定位和有限摘录。执行目录缺失时保持空值。即使能确认这次执行失败，也不能用另一个目录的成功来解除提醒。项目根目录仅用于确定项目归属。重复回调依据稳定的调用标识去重，回合结束优先使用轮次或事件编号。完全缺少可靠标识时，不能保证识别出重复的结束通知。
 
 ## 共用故障排查
 
