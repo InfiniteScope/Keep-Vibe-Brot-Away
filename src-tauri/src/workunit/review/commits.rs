@@ -20,6 +20,12 @@ pub(super) fn oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+impl Review {
+    pub(crate) fn legacy_recovery(&self) -> bool {
+        self.start.is_none() && self.evidence.is_none() && self.committed.is_none()
+    }
+}
+
 impl CommitWindow {
     pub(crate) fn for_unit(unit: &WorkUnit) -> Option<Self> {
         unit.change_set.files.is_empty().then(|| Self::at_end(unit))?
@@ -32,7 +38,7 @@ impl CommitWindow {
         let (start, end) = (unit.start_at, unit.end_at);
         let eligible = unit.agent == codex::EMITTER
             && unit.mode == WorkUnitMode::Control
-            && !changes.formatting_only
+            && (!changes.formatting_only || !changes.files.is_empty())
             && changes.head_ref.is_none()
             && oid(head)
             && start > 0

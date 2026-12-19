@@ -32,7 +32,7 @@ pub(crate) fn recover(state: &Arc<AppState>) {
                     .iter()
                     .find(|u| u.id == w.id)
                     .and_then(|u| u.change_set.complete_review())
-                    .is_some_and(|r| r.page.committed.is_none() && r.page.items.is_empty())
+                    .is_some_and(|r| r.legacy_recovery() && r.page.committed.is_none() && r.page.items.is_empty())
             })
             .collect_vec();
         (path, windows)
@@ -63,11 +63,17 @@ pub(crate) fn last_committed(state: &AppState, path: &str) -> Option<review::Pag
     let core = state.core.lock();
     let live = core.projects.get(&key)?;
     for window in candidates(live.work_units.iter(), &key) {
-        let saved = live.work_units.iter().find(|u| u.id == window.id)?.change_set.complete_review()?;
+        let unit = live.work_units.iter().find(|u| u.id == window.id)?;
+        let saved = unit.change_set.complete_review()?;
+        if !saved.legacy_recovery() && review::committed_batch(unit).is_none() {
+            continue;
+        }
         if window.matches(&saved.page) {
             return Some(saved.page.clone());
         }
-        if let Some(page) = project.as_ref().and_then(|p| p.recovered.read().get(&window.id).cloned()).filter(|p| window.matches(p)) {
+        if saved.legacy_recovery()
+            && let Some(page) = project.as_ref().and_then(|p| p.recovered.read().get(&window.id).cloned()).filter(|p| window.matches(p))
+        {
             return Some(page);
         }
     }

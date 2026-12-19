@@ -5,6 +5,38 @@ fn diff(path: &str, old: &str, new: &str) -> Vec<Item> {
 }
 
 #[test]
+fn workspace_proofs_must_match_the_recorded_base_and_changed_files() {
+    let mut changes = ChangeSet {
+        base_ref: Some("a".repeat(40)),
+        scope: ChangeScope::WorktreeAtTurnEnd,
+        files: vec![FileChange { path: "package.json".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let pairs = ["package.json", "another/package.json"].map(|path| Pair {
+        path: path.into(),
+        old: r#"{"name":"test","private":true}"#.into(),
+        new: r#"{"name":"test","private":false}"#.into(),
+    });
+    // Preview may consult unchanged files. Only stored proofs must belong
+    // to this snapshot. Legacy page-only records have no batch to validate.
+    let batch = Batch::analyze(&changes, &pairs, None);
+    assert_eq!(batch.files.len(), 1);
+    changes.review = Some(batch.page(&changes, None, true));
+    assert!(changes.complete_review().is_some());
+    changes.review.as_mut().unwrap().evidence = Some(batch);
+    assert_eq!(changes.complete_review().unwrap().workspace_items()[0].kind, Kind::Publish);
+
+    let mut wrong_base = changes.clone();
+    wrong_base.base_ref = Some("b".repeat(40));
+    assert!(wrong_base.complete_review().is_none());
+    let mut wrong_path = changes.clone();
+    wrong_path.files[0].path = "another/package.json".into();
+    assert!(wrong_path.complete_review().is_none());
+    changes.review.as_mut().unwrap().evidence.as_mut().unwrap().range = Some(commits::Range { head: "b".repeat(40), count: 1, at: 1700000000 });
+    assert!(changes.complete_review().is_none());
+}
+
+#[test]
 fn protocol_requires_both_identity_checks_and_an_actual_send() {
     use Kind::PrivateRecipient;
     const SOURCE: &str = include_str!("../../briefing/qq/onebot.rs");
@@ -164,6 +196,16 @@ async fn clean_end_reads_just_the_committed_trees_even_if_the_worktree_changes_l
     assert!(window.matches(&page));
     assert_eq!(page.items.iter().map(|i| i.kind).collect_vec(), [Kind::Publish]);
     assert_eq!(std::fs::read_to_string(root.join("package.json")).unwrap(), dirty);
+    // The uncommitted tail and the two committed trees have separate scopes.
+    // An otherwise empty whitespace edit cannot erase the package rule change.
+    std::fs::write(root.join("package.json"), r#"{"name":"test","private":false} "#).unwrap();
+    let mut tail = git::collect_linked(repo).await;
+    assert!(tail.formatting_only && !tail.files.is_empty());
+    tail.review = inspect(repo, &tail, None, false).await;
+    u.change_set = tail;
+    finish(repo, &mut u, None, Start::Observed { head: base, dirty: false }).await;
+    assert!(u.change_set.complete_review().unwrap().workspace_items().is_empty());
+    assert!(committed_batch(&u).is_some_and(|b| b.checked().any(|o| o.item.kind == Kind::Publish)));
     window.start = 1700000601;
     assert!(committed(repo, &window).await.is_none());
     window.head = "HEAD".into();

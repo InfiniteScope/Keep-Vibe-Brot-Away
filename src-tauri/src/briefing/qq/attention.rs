@@ -38,7 +38,7 @@ pub(in crate::briefing) fn questions(snapshot: &CognitionSnapshot, recovered: &B
         }
         if let Some(window) = review::CommitWindow::for_unit(unit) {
             let page = recovered.get(&unit.id).unwrap_or(&saved.page);
-            if saved.committed.is_none()
+            if saved.legacy_recovery()
                 && window.matches(page)
                 && let Some(range) = &page.committed
             {

@@ -80,8 +80,16 @@ pub(crate) fn line_totals(changes: impl Iterator<Item = (u64, u64)>) -> (u64, u6
 
 queries! { in ChangeSet;
     /// Analysis and phone updates require a complete end-of-turn snapshot.
+    /// Legacy reviews have no batch. A stored workspace proof must match the
+    /// recorded baseline and changed files, never a separate commit range.
     pub(crate) complete_review(&self) -> Option<&review::Review> =
-        self.review.as_ref().filter(|_| self.scope == ChangeScope::WorktreeAtTurnEnd && self.collection_error.is_none());
+        self.review.as_ref().filter(|r| {
+            self.scope == ChangeScope::WorktreeAtTurnEnd
+                && self.collection_error.is_none()
+                && r.evidence.as_ref().is_none_or(|b| {
+                    b.range.is_none() && b.base == self.base_ref && b.files.iter().all(|p| self.files.iter().any(|f| f.path == p.path))
+                })
+        });
 }
 
 queries! { in WorkUnit;
