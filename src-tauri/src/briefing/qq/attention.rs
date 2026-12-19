@@ -31,9 +31,15 @@ pub(in crate::briefing) fn questions(snapshot: &CognitionSnapshot, recovered: &B
             let mark = Mark { brief_id: format!("focus-{}", short_id(key, 24)), revision: 1 };
             questions.push(Question { mark, unit: unit.id.clone(), topic, at, learning, focus, commits });
         };
+        if let Some(batch) = review::committed_batch(unit) {
+            for o in batch.checked().filter(|o| o.fresh) {
+                add(&o.item, None, batch.range.as_ref().map_or(0, |r| r.count))
+            }
+        }
         if let Some(window) = review::CommitWindow::for_unit(unit) {
             let page = recovered.get(&unit.id).unwrap_or(&saved.page);
-            if window.matches(page)
+            if saved.committed.is_none()
+                && window.matches(page)
                 && let Some(range) = &page.committed
             {
                 for item in &page.items {

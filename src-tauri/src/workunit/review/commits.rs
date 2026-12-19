@@ -16,19 +16,22 @@ pub(crate) struct CommitWindow {
     pub end: i64,
 }
 
-fn oid(s: &str) -> bool {
+pub(super) fn oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl CommitWindow {
     pub(crate) fn for_unit(unit: &WorkUnit) -> Option<Self> {
+        unit.change_set.files.is_empty().then(|| Self::at_end(unit))?
+    }
+
+    pub(super) fn at_end(unit: &WorkUnit) -> Option<Self> {
         let changes = &unit.change_set;
         changes.complete_review()?;
         let head = changes.base_ref.as_ref()?;
         let (start, end) = (unit.start_at, unit.end_at);
         let eligible = unit.agent == codex::EMITTER
             && unit.mode == WorkUnitMode::Control
-            && changes.files.is_empty()
             && !changes.formatting_only
             && changes.head_ref.is_none()
             && oid(head)
@@ -66,6 +69,11 @@ impl CommitWindow {
 }
 
 pub(crate) async fn committed(project: &str, window: &CommitWindow) -> Option<Page> {
+    let (page, _) = inspect_range(project, window, None).await?;
+    (!page.items.is_empty()).then_some(page)
+}
+
+pub(super) async fn inspect_range(project: &str, window: &CommitWindow, expected: Option<&str>) -> Option<(Page, Batch)> {
     return_if!(!oid(&window.head), None);
     codex::validate_project(project).ok()?;
     let root = git::bounded(project, &["rev-parse", "--show-toplevel"], &[], 4096, 3).await?;
@@ -74,6 +82,7 @@ pub(crate) async fn committed(project: &str, window: &CommitWindow) -> Option<Pa
     let args = ["log", "--no-show-signature", "--first-parent", "-n", "9", "--format=%H %P %ct", &window.head, "--"];
     let log = git::bounded(project, &args, &[], 4096, 3).await?;
     let (base, range) = window.bounds(std::str::from_utf8(&log).ok()?)?;
+    return_if!(expected.is_some_and(|head| head != base), None);
     let args = ["diff", "--numstat", "--no-textconv", "--no-ext-diff", "--no-renames", base, &window.head, "--"];
     let diff = git::bounded(project, &args, &[], 256 * 1024, 3).await?;
     std::str::from_utf8(&diff).ok()?;
@@ -86,13 +95,9 @@ pub(crate) async fn committed(project: &str, window: &CommitWindow) -> Option<Pa
         ..Default::default()
     };
     let files = files::history(project, &changes).await?;
-    return_if!(files.is_empty(), None);
-    let mut items = spawn_blocking(move || observations::summarize(&files)).await.ok()?;
-    items.retain(|item| item.kind.automatic());
-    let mut page = compare(&changes, None, items).page;
-    return_if!(page.items.is_empty(), None);
-    page.committed = Some(range);
-    Some(page)
+    let mut batch = analyze(&changes, files, None).await?;
+    batch.range = Some(range);
+    Some((batch.page(&changes, None, false).page, batch))
 }
 
 #[cfg(test)]

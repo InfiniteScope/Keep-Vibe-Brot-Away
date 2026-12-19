@@ -253,7 +253,7 @@ records! { runtime struct Evidence<'a> {
 
 pub(super) fn observations(unit: &WorkUnit) -> impl Iterator<Item = (Topic, &crate::workunit::review::Item)> {
     let changes = &unit.change_set;
-    changes.complete_review().filter(|_| !changes.formatting_only).into_iter().flat_map(|r| &r.page.items).filter_map(move |item| {
+    changes.complete_review().filter(|_| !changes.formatting_only).into_iter().flat_map(|r| r.workspace_items()).filter_map(move |item| {
         return_if!(!item.sources.iter().all(|s| changes.files.iter().any(|f| f.path == s.path)), None);
         Some((Topic::file(&item.sources.first()?.path)?, item))
     })

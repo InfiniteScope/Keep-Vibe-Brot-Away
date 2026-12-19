@@ -121,10 +121,46 @@ async fn clean_end_reads_just_the_committed_trees_even_if_the_worktree_changes_l
     }
     let end = git::collect_linked(repo).await;
     assert!(end.files.is_empty());
+    assert!(matches!(capture::start(repo, now_ts()).await, Start::Observed { dirty: false, .. }));
+    assert!(matches!(capture::start(repo, now_ts() - 99).await, Start::Late));
     let mut window = CommitWindow { id: "unit".into(), head: end.base_ref.unwrap(), start: 1700000300, end: 1700000650 };
     let dirty = r#"{"name":"test","private":true,"scripts":{"test":"never"}}"#;
     std::fs::write(root.join("package.json"), dirty).unwrap();
+    assert!(matches!(capture::start(repo, now_ts()).await, Start::Observed { dirty: true, .. }));
     let page = committed(repo, &window).await.unwrap();
+    let (_, batch) = commits::inspect_range(repo, &window, None).await.unwrap();
+    let base = batch.base.clone().unwrap();
+    let mut changes = git::collect_linked(repo).await;
+    changes.review = inspect(repo, &changes, None, false).await;
+    let mut u = WorkUnit {
+        id: "wu_0000000000000001".into(),
+        project_id: "proj_test".into(),
+        session_id: "s".into(),
+        agent: crate::codex::EMITTER.into(),
+        goal: String::new(),
+        mode: WorkUnitMode::Control,
+        start_at: window.start,
+        end_at: window.end,
+        events: vec![],
+        active_since: None,
+        change_set: changes,
+        tests: vec![],
+        executions: vec![],
+    };
+    finish(repo, &mut u, None, Start::Observed { head: base.clone(), dirty: false }).await;
+    let proof = committed_batch(&u).unwrap();
+    assert_eq!(proof.checked().next().unwrap().item.kind, Kind::Publish);
+    let working = u.change_set.complete_review().unwrap();
+    assert!(working.page.committed.is_none());
+    assert!(working.workspace_items().iter().all(|o| o.kind != Kind::Publish));
+    assert_eq!(working.evidence.as_ref().unwrap().files[0].before, proof.files[0].after);
+    assert_ne!(working.evidence.as_ref().unwrap().files[0].after, proof.files[0].after);
+    let mut altered = u.clone();
+    altered.change_set.review.as_mut().unwrap().committed.as_mut().unwrap().files.clear();
+    assert_eq!(committed_batch(&altered).unwrap().checked().count(), 0);
+    altered.change_set.review.as_mut().unwrap().start = Some(Start::Shared);
+    assert!(committed_batch(&altered).is_none());
+    assert!(commits::inspect_range(repo, &window, Some(&"a".repeat(40))).await.is_none());
     assert!(window.matches(&page));
     assert_eq!(page.items.iter().map(|i| i.kind).collect_vec(), [Kind::Publish]);
     assert_eq!(std::fs::read_to_string(root.join("package.json")).unwrap(), dirty);

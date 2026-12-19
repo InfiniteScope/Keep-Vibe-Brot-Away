@@ -224,6 +224,9 @@ impl EventStore {
 
             state.briefings.activity(&key, &ev.activity_key(), ev.active_since(), ev.ts);
             push_recent(&mut live.events, ev.clone(), ROLLING_LIMIT);
+            if local {
+                review::Opening::update(state, live, &ev);
+            }
             when!(crate::workunit::is_completion_boundary(&ev) => crate::workflow::schedule_boundary(state, live, &ev));
         }
 

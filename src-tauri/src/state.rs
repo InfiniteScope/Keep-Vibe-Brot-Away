@@ -58,6 +58,7 @@ pub struct ProjectLive {
     pub facts: Option<Facts>, pub(crate) memory: crate::memory::Refresh,
     pub work_units: VecDeque<WorkUnit>, pub insights: VecDeque<Insight>,
     pub(crate) project: ProjectState,
+    pub(crate) openings: BTreeMap<String,review::Opening>,
     /// Preserve completion order within a project. Other projects run independently.
     pub(crate) completion: Option<tokio::sync::oneshot::Receiver<()>>,
 } }

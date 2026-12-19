@@ -20,15 +20,16 @@ pub(crate) fn schedule_boundary(state: &Arc<AppState>, live: &mut ProjectLive, e
     let (done, wait) = tokio::sync::oneshot::channel();
     let (previous, state) = (live.completion.replace(wait), state.clone());
     let local = event.emitter == crate::codex::EMITTER;
+    let start = review::Opening::close(live, event, &turn.source_events);
     spawn(async move {
         let _ = futures_util::future::OptionFuture::from(previous).await;
-        process_completed(&state, turn, local).await;
+        process_completed(&state, turn, local, start).await;
         when!(local => emit(&state.app, "activity:changed", &()));
         drop(done);
     });
 }
 
-async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, local: bool) {
+async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, local: bool, start: review::Start) {
     let CompletedWorkUnit { project_path: path, boundary_event_id, source_events, work_unit: mut unit } = turn;
     let (key, connected) = (project_key(&path), |c: &Core| !local || c.settings.codex_project.as_deref() == Some(&path));
     let prior = if local {
@@ -52,13 +53,8 @@ async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, local
         }));
     }
     unit.change_set = changes;
-    if local
-        && prior.as_ref().is_none_or(|p| p.change_set.base_ref != unit.change_set.base_ref)
-        && let Some(window) = review::CommitWindow::for_unit(&unit)
-        && let Some(page) = review::committed(&path, &window).await
-        && let Some(review) = &mut unit.change_set.review
-    {
-        review.page = page;
+    if local {
+        review::finish(&path, &mut unit, prior.as_ref(), start).await;
     }
     let insights = crate::insight::analyze(&unit, &source_events);
     let snapshot = {

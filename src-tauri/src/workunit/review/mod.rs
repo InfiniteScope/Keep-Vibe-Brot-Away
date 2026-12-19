@@ -12,8 +12,12 @@ macro_rules! finding {
 }
 
 mod actions;
+mod capture;
+pub(crate) use capture::{Opening, Start, committed_batch, finish};
 mod behavior;
 mod commits;
+mod evidence;
+pub(crate) use evidence::Batch;
 mod files;
 mod focus;
 mod observations;
@@ -75,6 +79,9 @@ pub struct Item { pub kind: Kind, pub title: String, pub impact: String, pub che
 
     #[derive(Default)] pub struct Review {
         pub page: Page,
+        #[serde(default,skip_serializing_if="Option::is_none")] pub(crate) evidence: Option<Batch>,
+        #[serde(default,skip_serializing_if="Option::is_none")] pub(crate) committed: Option<Batch>,
+        #[serde(default,skip_serializing_if="Option::is_none")] pub(crate) start: Option<Start>,
         // Stable evidence identities, not a snapshot of code. Include findings
         // outside the display cap so that an unchanged tree cannot drip-feed cards.
         seen: BTreeSet<String>,
@@ -89,8 +96,7 @@ fn compare(changes: &ChangeSet, previous: Option<&WorkUnit>, mut items: Vec<Item
     let (prior, mut seen) = (base.and_then(|u| Some((u.end_at, &u.change_set.complete_review()?.seen))), BTreeSet::new());
     items.sort_by_cached_key(|i| (i.priority(), i.kind));
     items.retain(|item| {
-        let refs: Vec<_> = item.sources.iter().map(|s| (&s.path, &s.detail)).collect();
-        let id = short_id(serde_json::to_vec(&(item.kind, &item.title, refs)).unwrap_or_default(), 24);
+        let id = item.presentation_id();
         let fresh = !prior.is_some_and(|(_, ids)| ids.contains(&id));
         seen.insert(id) && fresh
     });
@@ -105,19 +111,23 @@ fn compare(changes: &ChangeSet, previous: Option<&WorkUnit>, mut items: Vec<Item
     Review { page, seen, ..Default::default() }
 }
 
+async fn analyze(changes: &ChangeSet, files: Vec<Pair>, prior: Option<&WorkUnit>) -> Option<Batch> {
+    let changes = changes.clone();
+    let prior =
+        prior.filter(|u| u.change_set.base_ref == changes.base_ref).and_then(|u| u.change_set.complete_review()).map(|r| r.seen.clone());
+    spawn_blocking(move || Batch::analyze(&changes, &files, prior.as_ref())).await.ok()
+}
+
 pub(crate) async fn inspect(project: &str, changes: &ChangeSet, prior: Option<&WorkUnit>, preview: bool) -> Option<Review> {
     return_if!(changes.scope != ChangeScope::WorktreeAtTurnEnd, None);
     let linked = prior.map(|u| &u.change_set).filter(|p| p.base_ref.is_some() && p.base_ref == changes.base_ref);
     let pending = linked.and_then(|p| p.review.as_ref()).into_iter().flat_map(|r| &r.manifest_rechecks);
     let mut checks = pending.filter(|(_, done)| !**done).map(|(p, _)| (p.clone(), false)).collect::<BTreeMap<_, _>>();
     let files = files::load(project, changes, &mut checks).await?;
-    let mut items = if files.is_empty() { vec![] } else { spawn_blocking(move || observations::summarize(&files)).await.ok()? };
-    // Manual preview may offer a lookup when the change is too low-level
-    // for an alert. Never displace a usable explanation with an identifier.
-    let all = preview && !items.iter().any(|i| i.kind.automatic());
-    items.retain(|item| all || item.kind.automatic());
-    let mut review = compare(changes, prior, items);
-    checks.extend(review.page.items.iter().flat_map(Item::removals).map(|p| (p.to_owned(), false)));
+    let batch = analyze(changes, files, prior).await?;
+    let mut review = batch.page(changes, prior, preview);
+    checks.extend(batch.checked().flat_map(|o| o.item.removals()).map(|p| (p.to_owned(), false)));
+    review.evidence = Some(batch);
     review.manifest_rechecks = checks;
     if preview && review.page.items.is_empty() {
         let safe = |f: &&FileChange| files::displayable(&f.path) && !private(&f.path);
