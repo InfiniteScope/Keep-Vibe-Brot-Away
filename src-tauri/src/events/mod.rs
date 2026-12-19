@@ -2,6 +2,8 @@
 
 use crate::prelude::*;
 
+pub(crate) mod recovery;
+
 pub const SCHEMA: &str = "kvba.event.v1";
 
 pub const MAX_DIFF_CHARS: usize = 6000;
@@ -272,7 +274,7 @@ impl EventStore {
             let live = core.projects.entry(key.clone()).or_default();
 
             state.briefings.activity(&key, &ev.activity_key(), ev.active_since(), ev.ts);
-            push_recent(&mut live.events, ev.clone(), ROLLING_LIMIT);
+            recovery::append(live, ev.clone());
             if local {
                 review::Opening::update(state, live, &ev);
             }
@@ -281,7 +283,11 @@ impl EventStore {
 
         // 落盘失败不影响内存窗口(下次摄入会整体重写)
         let dir = state.ensure_project_dir(&ev.project_path);
-        when!(let Some(live) = state.core.lock().projects.get(&key) => _ = write_log(&dir.join("events.log"), &live.events));
+        if let Some(live) = state.core.lock().projects.get(&key)
+            && let Err(e) = recovery::write(&dir.join("events.log"), live)
+        {
+            log::warn!("项目 {key} 的事件日志未能保存。{e}");
+        }
         emit(&state.app, "activity:changed", &());
         Ok(Some(ev))
     }

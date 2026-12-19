@@ -19,6 +19,7 @@ pub fn automatic_route(event: &NormalizedEvent) -> AutomaticRoute {
 // (including cancellation) releases the next turn in the same project.
 pub(crate) fn schedule_boundary(state: &Arc<AppState>, live: &mut ProjectLive, event: &NormalizedEvent, link: Option<Connection>) {
     let Some(turn) = workunit::aggregate_at_boundary(&live.events, &event.id) else { return };
+    crate::events::recovery::mark(live, &turn);
     let (done, wait) = tokio::sync::oneshot::channel();
     let (previous, state) = (live.completion.replace(wait), state.clone());
     let start = review::Opening::close(live, event, &turn.source_events, link.map(|l| l.since_ms / 1000));
@@ -173,7 +174,29 @@ mod tests {
             end.project_path = path.into();
             assert!(EventStore::ingest(&state, check).unwrap().is_some());
             assert!(EventStore::ingest(&state, end.clone()).unwrap().is_some());
-            assert!(EventStore::ingest(&state, end).unwrap().is_none());
+            assert!(EventStore::ingest(&state, end.clone()).unwrap().is_none());
+            if n == 0 {
+                // Only the acknowledged event log survives an exit while the
+                // completion worker is waiting. Use a separate profile so the
+                // original worker can still exercise normal completion below.
+                let interrupted = tempfile::tempdir().unwrap();
+                let key = project_key(path);
+                let data = interrupted.path().join("projects").join(&key);
+                fs::create_dir_all(&data).unwrap();
+                fs::copy(state.project_dir(path).join("events.log"), data.join("events.log")).unwrap();
+                let restart = || AppState::init_in(app.handle(), interrupted.path().to_owned()).unwrap();
+                let recovered = restart();
+                let first = store::load(&data, &key).unwrap().unwrap();
+                assert_eq!(first.work_units.len(), 1);
+                assert_eq!(first.unresolved().groups.len(), 1);
+                assert!(first.work_units[0].change_set.base_ref.is_none());
+                assert_eq!(first.work_units[0].change_set.scope, ChangeScope::Unavailable);
+                assert!(recovered.core.lock().queue.is_empty());
+                assert!(EventStore::ingest(&recovered, end).unwrap().is_none());
+                drop(recovered);
+                assert_eq!(restart().core.lock().projects[&key].work_units.len(), 1);
+                assert_eq!(store::load(&data, &key).unwrap().unwrap(), first);
+            }
         }
         let final_wait = {
             let mut core = state.core.lock();

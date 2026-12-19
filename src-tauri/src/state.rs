@@ -55,6 +55,7 @@ records! { runtime
 pub struct ProjectLive {
     /// Rolling mirror of events.log. The opener bypass applies once per session.
     pub events: VecDeque<NormalizedEvent>, pub opener_session: Option<String>,
+    pub(crate) pending_checks: VecDeque<Option<crate::events::recovery::Mark>>,
     pub facts: Option<Facts>, pub(crate) memory: crate::memory::Refresh,
     pub work_units: VecDeque<WorkUnit>, pub insights: VecDeque<Insight>,
     pub(crate) project: ProjectState,
@@ -313,7 +314,8 @@ fn restore_cards(core: &mut Core, dir: &Path, now: i64) {
     }
 }
 
-fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
+pub(crate) fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
+    use crate::events::recovery;
     use anyhow::Context;
 
     let (mut blocked, mut core) = (HashSet::new(), Core::empty(crate::settings::load_settings(dir)?));
@@ -354,8 +356,9 @@ fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
         let newest = |slot: &mut Option<(i64, String)>, ts| {
             when!(slot.as_ref().is_none_or(|(t, _)| ts > *t) => *slot = Some((ts, key.clone())));
         };
-        let events = recent(path.join("events.log"), crate::events::ROLLING_LIMIT);
-        let mut live = ProjectLive { events, facts: crate::memory::load_facts(&path), ..Default::default() };
+        let rows = recent::<recovery::Row<NormalizedEvent>>(path.join("events.log"), crate::events::ROLLING_LIMIT);
+        let (events, pending_checks) = rows.into_iter().map(|row| (row.event, row.pending)).unzip();
+        let mut live = ProjectLive { events, pending_checks, facts: crate::memory::load_facts(&path), ..Default::default() };
         if let Some(last) = live.events.back() {
             when!(project_key(&last.project_path) != key => log::error!("项目目录键 {key} 与事件路径不一致，按目录隔离加载"));
             newest(&mut newest_event, last.ts);
@@ -379,6 +382,9 @@ fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
         } else if live.events.is_empty() && live.facts.is_none() {
             continue;
         }
+        if !blocked.contains(&key) {
+            recovery::resume(&mut live, &path, &key);
+        }
         core.projects.insert(key, live);
     }
     core.active_project = select_active_project(newest_event, newest_cognition);
@@ -394,6 +400,9 @@ impl ProjectLive {
             self.project.retire(unit);
         }
         self.work_units = s.work_units.into_iter().skip(excess).collect();
+        if !self.unsaved {
+            crate::events::recovery::forget_committed(self);
+        }
         let excess = s.insights.len().saturating_sub(insight::INSIGHT_KEEP);
         self.insights = s.insights.into_iter().skip(excess).collect();
     }
