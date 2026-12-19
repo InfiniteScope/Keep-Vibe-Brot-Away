@@ -3,6 +3,8 @@
 //! The normalized event log remains the ingestion protocol. This module raises
 //! those low-level events into one complete Agent turn.
 
+mod checks;
+pub(crate) use checks::{Check, CheckKey, check};
 pub mod git;
 pub(crate) mod layout;
 pub mod review;
@@ -84,8 +86,6 @@ queries! { in ChangeSet;
 
 queries! { in WorkUnit;
     pub(crate) activity_key(&self) -> String = crate::events::session_key(&self.agent, &self.session_id);
-    pub(crate) checks(&self) -> impl Iterator<Item = &TestResult> =
-        latest_checks(self.tests.iter().filter(|t| !t.evidence.is_empty() && self.events.contains(&t.evidence)));
 }
 
 records! { local pub struct CompletedWorkUnit {
@@ -136,70 +136,6 @@ fn infer_goal(events: &[NormalizedEvent]) -> String {
 
 queries! { pub(crate) is_generic_boundary_intent(intent: &str) -> bool =
 matches!(intent, "回合结束" | "回合结束(停止钩子应答)" | "本轮处理结束" | "Codex 回合结束") || intent.starts_with("会话结束("); }
-
-// Only fixed labels and advice may leave the desktop. Arguments stay local.
-catalog!(pub(crate) enum Check, advice -> &'static str {
-    Test => "先定位第一处报错，区分用例失败和测试未能启动。修复后重跑原命令。",
-    CompileTests => "查看编译日志中最早失败的步骤。修复后先重新编译，再运行用例。",
-    Build => "先看构建日志中最早失败的步骤。修复后按相同参数重新构建。",
-    Types => "先查看第一处类型错误，对照调用方传入的值和声明。修复后重跑类型检查。",
-    Lint => "先核对第一条未通过的规则和对应代码。修改后重跑代码检查。",
-});
-
-macro_rules! tests {
-    ($($label:literal => $($cmd:literal)|+),+ $(,)?) => {
-        const TESTS: &[(&str, &str)] = &[$($(($cmd, $label),)+)+];
-    };
-}
-tests! {
-    "Rust" => "cargo test", "Node.js" => "node --test", "Python" => "python -m unittest",
-    "npm" => "npm test" | "npm run test", "pnpm" => "pnpm test" | "pnpm run test",
-    "Yarn" => "yarn test" | "yarn run test", "pytest" => "pytest" | "python -m pytest",
-    "Go" => "go test", ".NET" => "dotnet test", "Maven" => "mvn test",
-    "Gradle" => "gradle test" | "./gradlew test" | "gradlew.bat test" | r".\gradlew.bat test",
-}
-
-pub(crate) fn check(name: &str) -> Option<(&'static str, Check)> {
-    use Check::*;
-    let cmd = name.strip_prefix("$ ").unwrap_or(name).trim();
-    let mut words = cmd.split_ascii_whitespace();
-    let starts = |s: &str| cmd.strip_prefix(s).is_some_and(|t| t.is_empty() || t.starts_with([' ', '\t']));
-    if let Some((_, label)) = TESTS.iter().find(|(s, _)| starts(s)) {
-        return Some(match *label {
-            "Rust" if words.by_ref().take_while(|a| *a != "--").contains(&"--no-run") => ("Rust 测试编译", CompileTests),
-            "Go" if words.contains(&"-c") => ("Go 测试编译", CompileTests),
-            _ => (*label, Test),
-        });
-    }
-    let (tool, arg) = (words.next()?, words.next()?);
-    Some(match (tool, arg) {
-        ("cargo", "check") => ("Rust 编译检查", Build),
-        ("cargo", "build") => ("Rust 构建", Build),
-        ("cargo", "clippy") => ("Clippy", Lint),
-        ("go", "build") => ("Go 构建", Build),
-        ("dotnet", "build") => (".NET 构建", Build),
-        ("tsc", "--noEmit") => ("类型检查", Types),
-        ("npm" | "pnpm" | "yarn", _) if arg == "run" || tool != "npm" => match if arg == "run" { words.next()? } else { arg } {
-            "build" => ("项目构建", Build),
-            "typecheck" | "type-check" => ("类型检查", Types),
-            "lint" => ("代码检查", Lint),
-            _ => return None,
-        },
-        _ => return None,
-    })
-}
-
-// Keep every execution in the ledger, but only the last attributable check
-// per command should affect pending failures and the final verdict.
-pub(crate) fn latest_checks<'a>(tests: impl Iterator<Item = &'a TestResult>) -> impl Iterator<Item = &'a TestResult> {
-    let mut latest = BTreeMap::new();
-    for test in tests {
-        if test.status != TestStatus::Unknown || !latest.contains_key(&test.name) {
-            latest.insert(&test.name, test);
-        }
-    }
-    latest.into_values()
-}
 
 /// 每条执行记录都保留，只按执行 ID 去重；重传同一执行不会变成两次运行。
 fn extract_executions(events: &[NormalizedEvent]) -> Vec<ExecutionRecord> {
@@ -261,7 +197,7 @@ fn extract_tests(events: &[NormalizedEvent]) -> Vec<TestResult> {
         };
         if status == TestStatus::Unknown {
             let lower = format!("{} {}", cmd, event.excerpt.diff_head).to_ascii_lowercase();
-            if !TESTS.iter().any(|(marker, _)| lower.contains(marker)) {
+            if !checks::mentions_test(&lower) {
                 continue;
             }
         }

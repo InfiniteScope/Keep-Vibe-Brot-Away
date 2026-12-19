@@ -8,6 +8,7 @@ use model::{Time, Topic, Verification};
 mod android;
 pub(super) mod mobile;
 mod reader;
+mod scoped;
 
 pub(super) const KEY: &str = "0123456789abcdef";
 const SECRET: &str = "sk-FAKE_KEY_0123";

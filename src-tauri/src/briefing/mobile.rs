@@ -3,6 +3,7 @@
 use super::*;
 use model::{observations, units};
 use review::Kind;
+use workunit::CheckKey;
 
 records! {value pub(super) struct Edition {
     pub id: String, pub unit: String, pub due: Time, pub category: &'static str,
@@ -34,7 +35,7 @@ impl Edition {
 
     // Keep the original GUID and read state. The update is released with the
     // digest, so a successful retry does not cause a second interruption.
-    fn rechecked(&self, names: &[&str], left: &[&str]) -> Self {
+    fn rechecked(&self, names: &[CheckKey], left: &[CheckKey]) -> Self {
         let n = names.len();
         let (category, reading) = if left.is_empty() {
             let title = format!("原提醒中的 {n} 项检查已复查通过");
@@ -66,35 +67,35 @@ fn alert(u: &WorkUnit, item: &BriefItem, snapshot: &CognitionSnapshot) -> Option
     Some(entry(u, &format!("priority:{}", item.brief_id), item.updated_at.timestamp(), Reading::selected(title, why, action, basis)))
 }
 
-fn labels<'a>(checks: impl Iterator<Item = &'a str>, separator: &str) -> String {
-    let names = checks.filter_map(check).map(|(label, _)| label).sorted().dedup().join("、");
+fn labels(checks: impl Iterator<Item = CheckKey>, separator: &str) -> String {
+    let names = checks.filter_map(CheckKey::describe).map(|(label, _)| label).sorted().dedup().join("、");
     return_if!(names.is_empty(), names);
     if separator.is_empty() { format!("（{names}）") } else { format!("{separator}{names}") }
 }
 
-fn remaining<'a>(checks: impl ExactSizeIterator<Item = &'a str> + Clone) -> (String, &'static str) {
+fn remaining(checks: impl ExactSizeIterator<Item = CheckKey> + Clone) -> (String, &'static str) {
     let title = format!("还有 {} 项待复查{}", checks.len(), labels(checks.clone(), ""));
-    let one = checks.exactly_one().ok().and_then(check);
+    let one = checks.exactly_one().ok().and_then(CheckKey::describe);
     (title, one.map_or("优先重跑尚未通过的检查，核对最新结果。", |(_, kind)| kind.advice()))
 }
 
-fn subject<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> String {
+fn subject(names: impl ExactSizeIterator<Item = CheckKey>) -> String {
     let n = names.len();
-    match names.exactly_one().ok().and_then(check) {
+    match names.exactly_one().ok().and_then(CheckKey::describe) {
         Some((tool, Check::Test)) => format!("{tool} 测试"),
         Some((tool, _)) => tool.into(),
         None => format!("{n} 项检查"),
     }
 }
 
-fn failure(u: &WorkUnit, item: &BriefItem, checks: &[&str], recurring: bool) -> Edition {
+fn failure(u: &WorkUnit, item: &BriefItem, checks: &[CheckKey], recurring: bool) -> Edition {
     let (names, prior) = (checks.iter().copied(), if recurring { "同一命令此前已通过复查。" } else { "" });
     let title = match (checks.len(), recurring) {
         (_, true) => format!("{}再次失败", subject(names)),
         (1, false) => format!("{}失败", subject(names)),
         (n, _) => format!("{n} 项检查失败{}", labels(names, " · ")),
     };
-    let mut kinds = checks.iter().map(|name| check(name).map(|(_, c)| c));
+    let mut kinds = checks.iter().map(|name| name.describe().map(|(_, c)| c));
     let kind = kinds.all_equal_value().ok().flatten();
     let context = match (kind, item.category) {
         (Some(Check::CompileTests), _) => "这条命令只编译测试，用例还没运行。".into(),
@@ -112,22 +113,21 @@ type ByUnit<'a> = HashMap<&'a String, Vec<&'a BriefItem>>;
 records! { runtime
     // A command that passed can fail again before its former neighbours are
     // fixed. Each alert owns only the remaining commands of its own occurrence.
-    struct Group<'a> { index: usize, original: Vec<&'a str>, open: Vec<&'a str> }
+    struct Group { index: usize, original: Vec<CheckKey>, open: Vec<CheckKey> }
     struct Session<'a> {
-    pending: BTreeSet<&'a str>, cleared: BTreeSet<&'a str>, groups: Vec<Group<'a>>,
+    pending: BTreeSet<CheckKey>, cleared: BTreeSet<CheckKey>, groups: Vec<Group>,
     missing: BTreeMap<(&'a str, review::Script), (usize, Option<&'a str>)>,
 } }
 
 impl<'a> Session<'a> {
     // An open failure survives a quiet period. A pass followed by another failure
     // before the digest keeps the existing alert open, without a second interruption.
-    fn new_failures(&mut self, unit: &'a WorkUnit, fixed: &mut BTreeSet<&'a str>) -> Vec<&'a str> {
+    fn new_failures(&mut self, unit: &WorkUnit, fixed: &mut BTreeSet<CheckKey>) -> Vec<CheckKey> {
         let mut failures = vec![];
-        for t in unit.checks() {
-            let name = t.name.as_str();
+        for (key, t) in unit.scoped_checks() {
             match t.status {
-                TestStatus::Failed if self.pending.insert(name) && !fixed.remove(name) => failures.push(name),
-                TestStatus::Passed if self.pending.remove(name) => fixed.extend([name]),
+                TestStatus::Failed if self.pending.insert(key) && !fixed.remove(&key) => failures.push(key),
+                TestStatus::Passed if self.pending.remove(&key) => fixed.extend([key]),
                 _ => {}
             }
         }
@@ -148,7 +148,7 @@ impl<'a> Session<'a> {
                 let mut failures = self.new_failures(u, &mut fixed);
                 for item in items.get(&u.id).into_iter().flatten() {
                     if !failures.is_empty() && item.verification == Verification::Failed {
-                        output.push(failure(u, item, &failures, failures.len() == 1 && self.cleared.contains(failures[0])));
+                        output.push(failure(u, item, &failures, failures.len() == 1 && self.cleared.contains(&failures[0])));
                         let (index, open) = (output.len() - 1, std::mem::take(&mut failures));
                         self.groups.push(Group { index, original: open.clone(), open });
                     }

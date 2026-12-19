@@ -1,0 +1,127 @@
+//! Check identity is shared by per-turn summaries and later rechecks. The
+//! project, agent family and session are isolated by the caller. Paths and
+//! arguments never enter a reading view or the long-lived check identity.
+use super::*;
+
+// Only fixed labels and advice may leave the desktop. Arguments stay local.
+catalog!(pub(crate) enum Check, advice -> &'static str {
+    Test => "先定位第一处报错，区分用例失败和测试未能启动。修复后重跑原命令。",
+    CompileTests => "查看编译日志中最早失败的步骤。修复后先重新编译，再运行用例。",
+    Build => "先看构建日志中最早失败的步骤。修复后按相同参数重新构建。",
+    Types => "先查看第一处类型错误，对照调用方传入的值和声明。修复后重跑类型检查。",
+    Lint => "先核对第一条未通过的规则和对应代码。修改后重跑代码检查。",
+});
+
+catalog!(#[serde(rename_all = "camelCase")] enum Class, describe -> (&'static str, Check) {
+    Rust => ("Rust", Check::Test), Node => ("Node.js", Check::Test), Python => ("Python", Check::Test),
+    Npm => ("npm", Check::Test), Pnpm => ("pnpm", Check::Test), Yarn => ("Yarn", Check::Test), Pytest => ("pytest", Check::Test),
+    Go => ("Go", Check::Test), DotNet => (".NET", Check::Test), Maven => ("Maven", Check::Test), Gradle => ("Gradle", Check::Test),
+    RustCompile => ("Rust 测试编译", Check::CompileTests), GoCompile => ("Go 测试编译", Check::CompileTests),
+    CargoCheck => ("Rust 编译检查", Check::Build), RustBuild => ("Rust 构建", Check::Build), GoBuild => ("Go 构建", Check::Build),
+    DotNetBuild => (".NET 构建", Check::Build), Build => ("项目构建", Check::Build),
+    Clippy => ("Clippy", Check::Lint), Lint => ("代码检查", Check::Lint),
+    Types => ("类型检查", Check::Types),
+});
+
+macro_rules! tests {
+    ($($label:ident => $($cmd:literal)|+),+ $(,)?) => {
+        const TESTS: &[(&str, Class)] = &[$($(($cmd, Class::$label),)+)+];
+    };
+}
+tests! {
+    Rust => "cargo test", Node => "node --test", Python => "python -m unittest",
+    Npm => "npm test" | "npm run test", Pnpm => "pnpm test" | "pnpm run test",
+    Yarn => "yarn test" | "yarn run test", Pytest => "pytest" | "python -m pytest",
+    Go => "go test", DotNet => "dotnet test", Maven => "mvn test",
+    Gradle => "gradle test" | "./gradlew test" | "gradlew.bat test" | r".\gradlew.bat test",
+}
+
+fn identify(name: &str) -> Option<Class> {
+    use Class::*;
+    let cmd = name.strip_prefix("$ ").unwrap_or(name).trim();
+    let mut words = cmd.split_ascii_whitespace();
+    let starts = |s: &str| cmd.strip_prefix(s).is_some_and(|t| t.is_empty() || t.starts_with([' ', '\t']));
+    if let Some(&(_, label)) = TESTS.iter().find(|(s, _)| starts(s)) {
+        return Some(match label {
+            Rust if words.by_ref().take_while(|a| *a != "--").contains(&"--no-run") => RustCompile,
+            Go if words.contains(&"-c") => GoCompile,
+            _ => label,
+        });
+    }
+    let (tool, arg) = (words.next()?, words.next()?);
+    Some(match (tool, arg) {
+        ("cargo", "check") => CargoCheck,
+        ("cargo", "build") => RustBuild,
+        ("cargo", "clippy") => Clippy,
+        ("go", "build") => GoBuild,
+        ("dotnet", "build") => DotNetBuild,
+        ("tsc", "--noEmit") => Types,
+        ("npm" | "pnpm" | "yarn", _) if arg == "run" || tool != "npm" => match if arg == "run" { words.next()? } else { arg } {
+            "build" => Build,
+            "typecheck" | "type-check" => Types,
+            "lint" => Lint,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+pub(crate) fn check(name: &str) -> Option<(&'static str, Check)> {
+    identify(name).map(Class::describe)
+}
+
+pub(super) fn mentions_test(text: &str) -> bool {
+    TESTS.iter().any(|(marker, _)| text.contains(marker))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct CheckKey {
+    id: [u8; 16],
+    class: Option<Class>,
+}
+
+impl CheckKey {
+    pub fn describe(self) -> Option<(&'static str, Check)> {
+        self.class.map(Class::describe)
+    }
+
+    fn new(test: &TestResult, execution: Option<&ExecutionRecord>) -> Self {
+        // Scope-less legacy hooks keep their own matching domain. A partial
+        // execution cannot stand in for either a known directory or a hook.
+        let (scope, path, command) = match execution {
+            Some(e) if !e.cwd.trim().is_empty() && e.cwd.chars().count() < crate::events::MAX_CWD_CHARS => {
+                ("cwd", crate::state::normalize_project_path(&e.cwd), e.command.as_str())
+            }
+            Some(e) => ("unscoped", e.event_id.clone(), e.command.as_str()),
+            None => ("legacy", String::new(), test.name.as_str()),
+        };
+        let mut hash = blake3::Hasher::new();
+        for part in [scope, &path, command] {
+            hash.update(&(part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        let mut id = [0; 16];
+        hash.finalize_xof().fill(&mut id);
+        Self { id, class: identify(command) }
+    }
+}
+
+impl WorkUnit {
+    /// Only the last explicit result for each check decides its outcome.
+    /// Recover execution scopes from v1 snapshots through the evidence link.
+    pub(crate) fn scoped_checks(&self) -> BTreeMap<CheckKey, &TestResult> {
+        let executions: HashMap<_, _> = self.executions.iter().map(|e| (&e.event_id, e)).collect();
+        let mut latest = BTreeMap::new();
+        for test in self.tests.iter().filter(|t| !t.evidence.is_empty() && self.events.contains(&t.evidence)) {
+            let key = CheckKey::new(test, executions.get(&test.evidence).copied());
+            if test.status != TestStatus::Unknown || !latest.contains_key(&key) {
+                latest.insert(key, test);
+            }
+        }
+        latest
+    }
+
+    pub(crate) fn checks(&self) -> impl Iterator<Item = &TestResult> {
+        self.scoped_checks().into_values()
+    }
+}

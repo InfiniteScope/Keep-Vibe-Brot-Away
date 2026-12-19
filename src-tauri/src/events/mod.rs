@@ -26,6 +26,7 @@ pub const EVENT_TYPES: &[&str] =
     &["tool.completed", "tool.started", "turn.started", "turn.aborted", "turn.ended", "message.updated", "session.ended"];
 
 pub const MAX_COMMAND_CHARS: usize = 2000;
+pub const MAX_CWD_CHARS: usize = 512;
 pub const MAX_OUTPUT_CHARS: usize = 2000;
 pub const MAX_OUTPUT_REF_CHARS: usize = 1024;
 
@@ -98,7 +99,7 @@ impl NormalizedEvent {
             // Never promote an untrusted execution via an older, conflicting excerpt.
             self.excerpt.exit_code = None;
             exec.command = truncate_chars(exec.command.trim(), MAX_COMMAND_CHARS);
-            exec.cwd = exec.cwd.trim().chars().take(512).collect();
+            exec.cwd = exec.cwd.trim().chars().take(MAX_CWD_CHARS).collect();
             exec.output_ref = exec.output_ref.chars().take(MAX_OUTPUT_REF_CHARS).collect();
             exec.output_excerpt = truncate_chars(&exec.output_excerpt, MAX_OUTPUT_CHARS);
             exec.started_at = normalize_seconds(exec.started_at);
