@@ -92,7 +92,7 @@ node adapters\qoder-hook\install-settings.mjs
 
 样例订阅 `UserPromptSubmit`、`PostToolUse`、`PostToolUseFailure`、`Stop`、`SubagentStop` 与 `SessionEnd`。工具名会归一化为门控使用的小写名（`Bash` ≡ `run_in_terminal`）。
 
-手工验证（不需要 KVBA 在运行）：
+手工验证可使用下面的虚构事件，无需启动 KVBA。请在单独的 PowerShell 窗口运行，验证后关闭窗口，以免调试变量影响后续会话。
 
 ```powershell
 $env:KVBA_HOOK_DEBUG = "1"
@@ -101,7 +101,7 @@ $env:KVBA_HOOK_DRY_RUN = "1"
   node adapters\qoder-hook\kvba-qoder-hook.mjs
 ```
 
-输出一行归一化事件即正常；去掉 `KVBA_HOOK_DRY_RUN` 后会读取 `endpoint.json` 并上报。
+`KVBA_HOOK_DEBUG=1` 只向标准错误输出固定的事件类型和处理状态。`KVBA_HOOK_DRY_RUN=1` 会跳过上报，向标准输出写一行完整的归一化事件，其中可能包含项目路径、命令、提示词和工具输出。请只用虚构数据试跑，避免把真实事件粘贴到日志或工单。正常运行时适配器读取 `endpoint.json`，向本机 KVBA 上报。
 
 **Qoder 如何认定一次执行的结果**
 

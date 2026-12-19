@@ -2,7 +2,7 @@
 // real session, contact the desktop or execute any of the sample commands.
 const { after, test } = require("node:test");
 const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -51,6 +51,39 @@ function unknown(event) {
   assert.equal(event.execution.exitCode, null);
   assert.equal(event.execution.resultSource, "unknown");
 }
+
+test("debug logs only contain fixed labels, even on rejected events and failed deliveries", () => {
+  const payload = {
+    hook_event_name: "PostToolUse", session_id: "session-canary", cwd: "/project-canary",
+    tool_name: "Bash", tool_input: { command: "npm test --token cmd-canary", cwd: "/scope-canary" },
+    tool_response: "response-canary",
+  };
+  const debug = (event, dryRun = true) => {
+    // Stub every request, including hello and all retries. No real endpoint or transcript.
+    const code = `globalThis.fetch = async () => { throw new Error("network-canary") };
+      await import(${JSON.stringify(pathToFileURL(hook).href)})`;
+    const child = spawnSync(process.execPath, ["--input-type=module", "--eval", code], {
+      input: JSON.stringify(event), encoding: "utf8", windowsHide: true,
+      env: { ...process.env, KVBA_HOOK_DRY_RUN: dryRun ? "1" : "0", KVBA_HOOK_DEBUG: "1",
+        KVBA_ENDPOINT: transcript, QODER_PROJECT_DIR: "/project-canary" },
+    });
+    assert.equal(child.status, 0);
+    assert.doesNotMatch(child.stderr, /canary/);
+    return { output: child.stdout, log: child.stderr.trim().split(/\r?\n/) };
+  };
+  const normalized = "[kvba-qoder] normalized tool.completed";
+  const preview = debug(payload);
+  assert.deepEqual(preview.log, [normalized]);
+  const event = JSON.parse(preview.output);
+  assert.equal(event.execution.command, payload.tool_input.command);
+  assert.equal(event.execution.cwd, payload.tool_input.cwd);
+  assert.equal(event.excerpt.diffHead, payload.tool_response);
+  assert.deepEqual(debug({ hook_event_name: "unknown-canary\ninjected" }),
+    { output: "", log: ["[kvba-qoder] skip/unrecognized"] });
+  fs.writeFileSync(transcript, JSON.stringify({ port: 1, eventToken: "fake-canary" }));
+  assert.deepEqual(debug(payload, false),
+    { output: "", log: [normalized, "[kvba-qoder] tool.completed fail/post"] });
+});
 
 const both = [use("A"), use("B", desktop), result("A", 1), result("B", 0)];
 test("explicit call IDs keep simultaneous executions and excerpts separate", () => {

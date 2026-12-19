@@ -526,10 +526,11 @@ async function main() {
 
   const ev = normalize(hook);
   if (!ev) {
-    dbg(`skip/unrecognized(event=${hook.hook_event_name ?? "?"})`);
+    dbg("skip/unrecognized");
     return;
   }
-  dbg(`normalized ${JSON.stringify(ev)}`);
+  // The IDE may keep stderr. Only use the fixed event types from normalize().
+  dbg(`normalized ${ev.eventType}`);
 
   // 手工验证用:只打印归一化结果,不依赖 KVBA 是否在运行
   if (process.env.KVBA_HOOK_DRY_RUN === "1") {
@@ -543,7 +544,7 @@ async function main() {
     return;
   }
   const ok = await postEvent(ep, ev);
-  dbg(`${hook.hook_event_name} → ${ok ? "ok" : "fail/post"}`);
+  dbg(`${ev.eventType} ${ok ? "ok" : "fail/post"}`);
 }
 
 main().catch(() => process.exit(0));
