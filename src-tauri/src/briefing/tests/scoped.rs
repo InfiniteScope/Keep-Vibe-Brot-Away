@@ -290,7 +290,7 @@ fn legacy_commit_time_fallback_cannot_replace_an_observed_or_ambiguous_start() {
     page.committed = Some(serde_json::from_value(json!({"head":head,"at":u.end_at,"count":1})).unwrap());
     let recovered = BTreeMap::from([(u.id.clone(), page)]);
     assert_eq!(qq::questions(&snap(vec![u.clone()]), &recovered).len(), 1);
-    for state in [Start::Shared, Start::Moved, Start::Observed { head, dirty: false }] {
+    for state in [Start::Shared, Start::Moved, Start::Disconnected, Start::Observed { head, dirty: false }] {
         u.change_set.review.as_mut().unwrap().start = Some(state.clone());
         assert!(qq::questions(&snap(vec![u.clone()]), &recovered).is_empty(), "fallback used for {state:?}");
     }
@@ -454,4 +454,183 @@ fn cropped_and_missing_execution_directories_are_not_same_scope() {
         let xml = selected(vec![turn(1, &[(cwd, "npm test", 1)]), turn(2, &[(cwd, "npm test", 0)])]);
         assert!(xml.contains("待确认") && !xml.contains("已复查"));
     }
+}
+
+// Boundary callbacks arrive hours apart. Actual executions can finish only
+// seconds apart, in the opposite order or before an earlier turn closed.
+fn timed_turn(n: i64, runs: &[(i64, i32)]) -> WorkUnit {
+    let mut unit = turn(n, &runs.iter().map(|&(_, code)| (WEB, "npm test", code)).collect_vec());
+    for (e, &(end, _)) in unit.executions.iter_mut().zip(runs) {
+        e.ended_at = if end == 0 { 0 } else { WHEN + end };
+        e.started_at = e.ended_at;
+    }
+    unit
+}
+
+#[test]
+fn execution_completion_orders_a_turn_without_reordering_the_raw_evidence() {
+    for (runs, expected, index) in [
+        ([(20, 1), (10, 0)], TestStatus::Failed, 0),
+        ([(20, 0), (10, 1)], TestStatus::Passed, 0),
+        ([(20, 1), (20, 0)], TestStatus::Passed, 1),
+        ([(20, 0), (20, 1)], TestStatus::Failed, 1),
+        ([(0, 1), (0, 0)], TestStatus::Passed, 1),
+        ([(4000, 1), (20, 0)], TestStatus::Passed, 1),
+    ] {
+        let u = timed_turn(1, &runs);
+        let before = u.clone();
+        assert_eq!(u.checks().count(), 1);
+        let check = u.checks().next().unwrap();
+        assert_eq!(check.status, expected, "{runs:?}");
+        assert_eq!(check.evidence, u.executions[index].event_id);
+        assert_eq!(u, before);
+        assert_eq!(u.tests.len(), 2);
+        assert_eq!(u.executions.len(), 2);
+        assert_eq!(selected(vec![u]).contains("待确认"), expected == TestStatus::Failed);
+    }
+    let mut reversed_clock = timed_turn(1, &[(20, 1), (10, 0)]);
+    reversed_clock.executions[0].started_at = WHEN + 30;
+    assert_eq!(reversed_clock.checks().next().unwrap().status, TestStatus::Passed);
+}
+
+#[test]
+fn stale_success_never_rechecks_a_newer_failure_before_or_after_archival() {
+    let failed = timed_turn(1, &[(20, 1)]);
+    let stale = timed_turn(2, &[(10, 0)]);
+    let mut s = snap(vec![failed.clone(), stale]);
+    let local = model::rebuild(&s, &[], None);
+    let item = local.iter().find(|i| i.verification == Verification::Failed).unwrap();
+    assert!(item.pending() && !item.rechecked);
+    for cut in 0..=2 {
+        let state = s.unresolved();
+        assert_eq!(state.groups.len(), 1, "cut {cut}");
+        assert_eq!(state.groups[0].unit, failed.id);
+        assert!(state.passed.is_empty());
+        assert!(pending_xml(&s).contains("待确认"));
+        for at in [20, 21] {
+            // Neither a tie nor a genuine retry before the first callback
+            // should be discarded because the turn ended much later.
+            let mut after = s.clone();
+            after.work_units.push(timed_turn(3, &[(at, 0)]));
+            assert!(after.unresolved().groups.is_empty());
+            assert!(!pending_xml(&after).contains("待确认"));
+            if cut == 0 {
+                assert!(after.rechecked().contains(failed.id.as_str()));
+            }
+        }
+        if cut < 2 {
+            s.project.retire(&s.work_units.remove(0));
+            s = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            assert!(s.project.valid(KEY));
+        }
+    }
+}
+
+#[test]
+fn late_callbacks_cannot_replace_a_more_recent_success_or_reopen_it() {
+    let passed = timed_turn(1, &[(20, 0)]);
+    let mut s = snap(vec![passed.clone(), timed_turn(2, &[(10, 0)]), timed_turn(3, &[(15, 1)])]);
+    for cut in 0..=3 {
+        let state = s.unresolved();
+        assert_eq!(state.passed.len(), 1, "cut {cut}");
+        assert_eq!(state.passed[0].unit, passed.id);
+        assert!(state.groups.is_empty());
+        assert!(!pending_xml(&s).contains("待确认"));
+        assert!(!model::rebuild(&s, &[], None).iter().any(|i| i.verification == Verification::Failed && i.pending()));
+        let mut after = s.clone();
+        after.work_units.push(timed_turn(4, &[(21, 1)]));
+        assert_eq!(after.unresolved().groups.len(), 1);
+        assert!(pending_xml(&after).contains("待确认"));
+        if cut < 3 {
+            s.project.retire(&s.work_units.remove(0));
+            assert!(s.project.valid(KEY));
+        }
+    }
+}
+
+#[test]
+fn emitter_fallback_is_not_a_cross_turn_check_identity() {
+    let anonymous = |mut u: WorkUnit| {
+        u.session_id = NormalizedEvent { emitter: u.agent.clone(), ..Default::default() }.session();
+        u
+    };
+    let folded = anonymous(timed_turn(1, &[(10, 1), (20, 0)]));
+    assert_eq!(folded.checks().count(), 1);
+    assert_eq!(folded.checks().next().unwrap().status, TestStatus::Passed);
+    let mut s = snap(vec![anonymous(timed_turn(2, &[(20, 1)])), anonymous(timed_turn(3, &[(30, 0)]))]);
+    for _ in 0..=2 {
+        assert_eq!(s.unresolved().groups.len(), 1);
+        assert!(s.rechecked().is_empty());
+        assert!(pending_xml(&s).contains("待确认"));
+        if !s.work_units.is_empty() {
+            s.project.retire(&s.work_units.remove(0));
+        }
+    }
+}
+
+#[test]
+fn interleaved_directories_keep_their_individual_completion_clocks() {
+    let both = |n, runs: &[(i64, i32)]| {
+        let mut u = timed_turn(n, runs);
+        u.executions[1].cwd = DESKTOP.into();
+        u
+    };
+    let mut s = snap(vec![both(1, &[(20, 1), (30, 1)]), both(2, &[(25, 0), (10, 0)])]);
+    let first_id = s.work_units[0].id.clone();
+    let reminder = pending_xml(&s);
+    assert!(reminder.contains("还有 1 项待复查"));
+    for cut in 0..=2 {
+        let state = s.unresolved();
+        assert_eq!(state.groups.len(), 1);
+        assert_eq!(state.groups[0].open.len(), 1);
+        assert_eq!(state.groups[0].open[0].ended_at, Some(WHEN + 30));
+        assert_eq!(state.passed.len(), 1);
+        assert_eq!(state.passed[0].ended_at, Some(WHEN + 25));
+        assert_eq!(pending_xml(&s), reminder);
+        assert!(!s.rechecked().contains(first_id.as_str()));
+        let mut fresh = s.clone();
+        fresh.work_units.push(both(3, &[(23, 1), (31, 0)]));
+        assert!(fresh.unresolved().groups.is_empty());
+        assert!(!pending_xml(&fresh).contains("待确认"));
+        if cut == 0 {
+            assert!(fresh.rechecked().contains(first_id.as_str()));
+        }
+        if cut < 2 {
+            s.project.retire(&s.work_units.remove(0));
+            assert!(s.project.valid(KEY));
+        }
+    }
+}
+
+#[test]
+fn an_archived_turn_boundary_is_not_a_substitute_for_an_execution_clock() {
+    let mut s = snap(vec![]);
+    s.project.retire(&timed_turn(1, &[(20, 1)]));
+    let mut legacy = serde_json::to_value(&s.project.checks).unwrap();
+    let attempt = legacy["groups"][0]["open"][0].as_object_mut().unwrap();
+    assert!(attempt.remove("endedAt").is_some());
+    s.project.checks = serde_json::from_value(legacy).unwrap();
+    assert!(s.project.valid(KEY));
+    assert!(s.project.checks.groups[0].open[0].ended_at.is_none());
+    s.work_units.push(timed_turn(2, &[(21, 0)]));
+    assert!(s.unresolved().groups.is_empty());
+    assert!(!pending_xml(&s).contains("待确认"));
+}
+
+#[test]
+fn a_full_success_summary_cannot_hide_a_live_execution_clock() {
+    let mut batch = timed_turn(1, &[(20, 0); 129]);
+    for (index, e) in batch.executions.iter_mut().enumerate() {
+        e.cwd = format!("{WEB}/package-{index}");
+    }
+    let outcomes = batch.scoped_checks();
+    assert_eq!(outcomes.len(), 129);
+    let earliest = outcomes.first_key_value().unwrap().1;
+    let mut stale = timed_turn(2, &[(10, 1)]);
+    stale.executions[0].cwd = batch.executions.iter().find(|e| e.event_id == earliest.evidence).unwrap().cwd.clone();
+    let s = snap(vec![batch, stale]);
+    assert!(!pending_xml(&s).contains("待确认"));
+    let history = s.unresolved();
+    assert_eq!(history.passed.len(), 128);
+    assert!(history.groups.is_empty());
 }

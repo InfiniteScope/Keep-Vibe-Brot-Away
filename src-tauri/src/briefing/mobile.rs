@@ -125,7 +125,7 @@ records! { runtime
 impl<'a> Session<'a> {
     fn resume(&mut self, key: &str, g: &OpenFailure, output: &mut Vec<Edition>) {
         let Some(due) = Time::from_timestamp(g.at, 0) else { return };
-        self.pending.0.extend(g.open.iter().map(|a| (a.key, a.latest)));
+        self.pending.open.extend(g.open.iter().map(|a| (a.key, *a)));
         let open = g.open.iter().map(|a| a.key).collect_vec();
         let id = edition_id(&format!("proj_{key}"), &g.unit, &g.brief_id);
         let mut alert = Edition {
@@ -148,8 +148,8 @@ impl<'a> Session<'a> {
     // An open failure survives a quiet period. A pass followed by another failure
     // before the digest keeps the existing alert open, without a second interruption.
     fn new_failures(&mut self, unit: &WorkUnit, fixed: &mut BTreeSet<CheckKey>) -> Vec<CheckKey> {
-        let (failed, passed) = self.pending.update(unit);
-        alert_keys(&failed, passed, fixed)
+        let update = self.pending.update(unit);
+        alert_keys(&update.opened, update.fixed, fixed)
     }
 
     fn round(&mut self, round: &[&'a WorkUnit], items: &ByUnit, snapshot: &CognitionSnapshot, output: &mut Vec<Edition>) {
@@ -229,10 +229,10 @@ impl<'a> Session<'a> {
         if !fixed.is_empty() {
             self.cleared.extend(&fixed);
             let title = format!("{}已通过", subject(fixed.iter().copied()));
-            let (detail, action) = if self.pending.0.is_empty() {
+            let (detail, action) = if self.pending.open.is_empty() {
                 (format!("此前的失败项都已完成复查{}。", labels(fixed.iter().copied(), "")), "合并前确认其余必需检查的结果。")
             } else {
-                let (message, step) = remaining(self.pending.0.keys().copied());
+                let (message, step) = remaining(self.pending.open.keys().copied());
                 (format!("{message}。"), step)
             };
             facts.insert((false, Kind::Test, title), (detail, action));
@@ -288,8 +288,10 @@ pub(super) fn build(snapshot: &CognitionSnapshot, items: &[BriefItem]) -> Vec<Ed
     let mut sessions = units(snapshot).map(|(u, _)| u).into_group_map_by(|u| (session_id(u), u.mode == WorkUnitMode::Learning));
     let mut prior = HashMap::<_, Session>::new();
     let history = &snapshot.project.checks;
-    for p in history.passed.iter().filter(|p| p.rechecked) {
-        prior.entry((p.session.clone(), false)).or_default().cleared.insert(p.key);
+    for p in &history.passed {
+        let session = prior.entry((p.session.clone(), false)).or_default();
+        session.pending.passed.insert(p.key, p.ended_at);
+        when!(p.rechecked => session.cleared.insert(p.key));
     }
     for g in history.groups.iter().filter(|g| !history.digests.contains_key(&g.session)) {
         let id = (g.session.clone(), false);
@@ -314,7 +316,7 @@ pub(super) fn build(snapshot: &CognitionSnapshot, items: &[BriefItem]) -> Vec<Ed
                 session.resume(&snapshot.project_key, g, &mut output)
             }
             for key in &digest.fixed {
-                session.pending.0.remove(key);
+                session.pending.open.remove(key);
             }
             if continues {
                 session.carried = digest.fixed;

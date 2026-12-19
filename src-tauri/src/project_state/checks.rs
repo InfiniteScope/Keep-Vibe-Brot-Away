@@ -14,6 +14,7 @@ records! { derive(Debug, PartialEq, Eq)
 
     #[derive(Copy)] pub(crate) struct Attempt {
         pub key: CheckKey, pub latest: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub ended_at: Option<i64>,
     }
 
     #[derive(Default)] pub(crate) struct CheckHistory {
@@ -30,6 +31,7 @@ records! { derive(Debug, PartialEq, Eq)
 
     pub(crate) struct Passed {
         pub session: String, pub unit: String, pub at: i64, pub key: CheckKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub ended_at: Option<i64>,
         #[serde(default)] pub rechecked: bool,
         #[serde(default)] pub head:Option<String>, #[serde(default)] pub changed:bool,
     }
@@ -57,10 +59,10 @@ pub(crate) fn same_round(previous: i64, u: &WorkUnit) -> bool {
 }
 
 impl OpenFailure {
-    fn new(session: &str, u: &WorkUnit, original: Vec<CheckKey>, cleared: &BTreeSet<CheckKey>) -> Self {
+    fn new(session: &str, u: &WorkUnit, original: Vec<CheckKey>, cleared: &BTreeSet<CheckKey>, set: &CheckSet) -> Self {
         let (brief_id, topic) = crate::briefing::check_brief(u);
         let recurring = original.len() == 1 && cleared.contains(&original[0]);
-        let open = original.iter().map(|&key| Attempt { key, latest: u.end_at }).collect();
+        let open = original.iter().map(|key| set.open[key]).collect();
         Self { unit: u.id.clone(), at: u.end_at, brief_id, topic: Some(topic), recurring, session: session.to_owned(), original, open }
     }
 
@@ -71,7 +73,11 @@ impl OpenFailure {
             && (0..=253402214399).contains(&self.at)
             && !self.open.is_empty()
             && self.original.len() <= workunit::MAX_WORKUNIT_EVENTS
-            && self.open.iter().all(|a| self.original.contains(&a.key) && (self.at..=253402214399).contains(&a.latest))
+            && self.open.iter().all(|a| {
+                self.original.contains(&a.key)
+                    && (self.at..=253402214399).contains(&a.latest)
+                    && a.ended_at.is_none_or(|at| (1..=a.latest).contains(&at))
+            })
     }
 }
 
@@ -111,30 +117,56 @@ pub(crate) fn alert_keys(failed: &[CheckKey], passed: Vec<CheckKey>, fixed: &mut
     failed.iter().copied().filter(|k| !fixed.remove(k)).collect()
 }
 
-// Both the compacted history and a fresh briefing use this reducer. The last
-// known failure wins over an older pass that arrived out of order.
+// Boundary times date the briefing. Only completion times can order two
+// executions when their callbacks were delivered in reverse order.
 #[derive(Default)]
-pub(crate) struct CheckSet(pub BTreeMap<CheckKey, i64>);
+pub(crate) struct CheckSet {
+    pub open: BTreeMap<CheckKey, Attempt>,
+    pub passed: BTreeMap<CheckKey, Option<i64>>,
+}
+
+type Sessions = HashMap<String, CheckSet>;
+
+#[derive(Default)]
+pub(crate) struct CheckUpdate {
+    pub opened: Vec<CheckKey>,
+    pub fixed: Vec<CheckKey>,
+    accepted: Vec<CheckKey>,
+    // Historical cards still show a failure if its callback was delayed.
+    observed_failures: Vec<CheckKey>,
+}
 
 impl CheckSet {
-    pub fn update(&mut self, u: &WorkUnit) -> (Vec<CheckKey>, Vec<CheckKey>) {
-        let (mut failed, mut passed) = (vec![], vec![]);
-        for (key, t) in u.scoped_checks() {
-            let prior = self.0.get(&key).copied();
-            if prior.is_some_and(|at| at > u.end_at) {
+    pub fn update(&mut self, u: &WorkUnit) -> CheckUpdate {
+        let mut update = CheckUpdate::default();
+        for (key, outcome) in u.check_outcomes() {
+            if outcome.test.status == TestStatus::Failed {
+                update.observed_failures.push(key);
+            }
+            let open = self.open.get(&key);
+            let prior = open.map(|a| a.ended_at).or_else(|| self.passed.get(&key).copied()).flatten();
+            if open.is_some_and(|a| a.latest > u.end_at) || outcome.predates(prior) {
                 continue;
             }
-            match t.status {
+            match outcome.test.status {
                 TestStatus::Failed => {
-                    if self.0.insert(key, u.end_at).is_none() {
-                        failed.push(key)
+                    self.passed.remove(&key);
+                    let attempt = Attempt { key, latest: u.end_at, ended_at: outcome.ended_at };
+                    if self.open.insert(key, attempt).is_none() {
+                        update.opened.push(key)
                     }
                 }
-                TestStatus::Passed if self.0.remove(&key).is_some() => passed.push(key),
-                _ => {}
+                TestStatus::Passed => {
+                    self.passed.insert(key, outcome.ended_at);
+                    if self.open.remove(&key).is_some() {
+                        update.fixed.push(key)
+                    }
+                }
+                _ => continue,
             }
+            update.accepted.push(key);
         }
-        (failed, passed)
+        update
     }
 }
 
@@ -147,6 +179,7 @@ impl CheckHistory {
                     && marker(&p.unit, "wu_", 16)
                     && p.head.as_ref().is_none_or(|h| marker(h, "", 40) || marker(h, "", 64))
                     && (0..=253402214399).contains(&p.at)
+                    && p.ended_at.is_none_or(|at| (1..=p.at).contains(&at))
                     && seen.insert((&p.session, p.key))
             })
         {
@@ -157,10 +190,36 @@ impl CheckHistory {
     }
 
     pub fn absorb(&mut self, key: &str, u: &WorkUnit) {
-        self.fold(key, u, true);
+        let mut sessions = self.sessions(std::iter::once(u));
+        self.fold(key, u, true, &mut sessions);
     }
 
-    fn fold(&mut self, key: &str, u: &WorkUnit, archive: bool) {
+    // Replay keeps each live clock even when the bounded list of successful
+    // checks has rotated. Seed from the archived prefix just once per replay.
+    fn sessions<'a>(&self, units: impl Iterator<Item = &'a WorkUnit>) -> Sessions {
+        let mut sessions = Sessions::new();
+        for u in units {
+            if !u.tests.is_empty() || !self.digests.is_empty() {
+                sessions.entry(session_id(u)).or_default();
+            }
+        }
+        if sessions.is_empty() {
+            return sessions;
+        }
+        for group in &self.groups {
+            if let Some(set) = sessions.get_mut(&group.session) {
+                set.open.extend(group.open.iter().map(|a| (a.key, *a)));
+            }
+        }
+        for p in &self.passed {
+            if let Some(set) = sessions.get_mut(&p.session) {
+                set.passed.insert(p.key, p.ended_at);
+            }
+        }
+        sessions
+    }
+
+    fn fold(&mut self, key: &str, u: &WorkUnit, archive: bool, sessions: &mut Sessions) {
         if !eligible(u, key) {
             return;
         }
@@ -176,11 +235,9 @@ impl CheckHistory {
         if u.tests.is_empty() && !self.digests.contains_key(&session) {
             return;
         }
-        let mut set = CheckSet::default();
-        for group in self.groups.iter().filter(|g| g.session == session) {
-            set.0.extend(group.open.iter().map(|a| (a.key, a.latest)));
-        }
-        let (failed, passed) = set.update(u);
+        let set = sessions.entry(session.clone()).or_default();
+        let had_open = !set.open.is_empty();
+        let CheckUpdate { opened: failed, fixed: passed, accepted, .. } = set.update(u);
         let cleared = self
             .passed
             .iter()
@@ -202,24 +259,23 @@ impl CheckHistory {
             digest.unit.clone_from(&u.id);
             let new = alert_keys(&failed, passed, &mut digest.fixed);
             if !new.is_empty() {
-                digest.groups.push(OpenFailure::new(&session, u, new, &cleared));
+                digest.groups.push(OpenFailure::new(&session, u, new, &cleared, set));
             }
             for attempt in digest.groups.iter_mut().flat_map(|g| &mut g.open) {
-                if let Some(at) = set.0.get(&attempt.key) {
-                    attempt.latest = *at
+                if let Some(latest) = set.open.get(&attempt.key) {
+                    *attempt = *latest
                 }
             }
         }
-        for (key, test) in u.scoped_checks() {
-            if !matches!(test.status, TestStatus::Passed | TestStatus::Failed) {
-                continue;
-            }
-            self.passed.retain(|p| p.key != key || p.session != session);
-            if test.status == TestStatus::Passed && !set.0.contains_key(&key) {
+        // The update visits a BTreeMap in key order.
+        self.passed.retain(|p| p.session != session || accepted.binary_search(&p.key).is_err());
+        for key in accepted {
+            if let Some(&ended_at) = set.passed.get(&key) {
                 self.passed.push(Passed {
                     session: session.clone(),
                     unit: u.id.clone(),
                     at: u.end_at,
+                    ended_at,
                     key,
                     rechecked: cleared.contains(&key),
                     head: head.cloned(),
@@ -243,18 +299,20 @@ impl CheckHistory {
                 }
             }
         }
-        for g in self.groups.iter_mut().filter(|g| g.session == session) {
-            g.open.retain_mut(|a| match set.0.get(&a.key) {
-                Some(at) => {
-                    a.latest = *at;
-                    true
-                }
-                None => false,
-            });
+        if had_open {
+            for g in self.groups.iter_mut().filter(|g| g.session == session) {
+                g.open.retain_mut(|a| match set.open.get(&a.key) {
+                    Some(latest) => {
+                        *a = *latest;
+                        true
+                    }
+                    None => false,
+                });
+            }
+            self.groups.retain(|g| !g.open.is_empty());
         }
-        self.groups.retain(|g| !g.open.is_empty());
         if !failed.is_empty() {
-            self.groups.push(OpenFailure::new(&session, u, failed, &cleared));
+            self.groups.push(OpenFailure::new(&session, u, failed, &cleared, set));
         }
         if self
             .digests
@@ -270,7 +328,8 @@ impl store::CognitionSnapshot {
     /// Historical rows keep their original result even when later evidence
     /// closes the incident. A subsequent recurrence has its own row.
     pub(crate) fn rechecked(&self) -> BTreeSet<&str> {
-        let mut passed = BTreeSet::new();
+        let mut sessions = self.project.checks.sessions(self.work_units.iter());
+        let mut pending = BTreeMap::<_, Vec<&str>>::new();
         let mut done = BTreeSet::new();
         let mut units = self
             .work_units
@@ -278,14 +337,22 @@ impl store::CognitionSnapshot {
             .filter(|u| u.mode == WorkUnitMode::Control && !u.tests.is_empty() && eligible(u, &self.project_key))
             .collect_vec();
         units.sort_by_key(|u| (u.end_at, u.start_at));
-        for u in units.into_iter().rev() {
+        for u in units {
             let session = session_id(u);
-            let checks = u.scoped_checks();
-            let failed = checks.iter().filter(|(_, t)| t.status == TestStatus::Failed).map(|(key, _)| *key).collect_vec();
-            if !failed.is_empty() && failed.iter().all(|k| passed.contains(&(session.clone(), *k))) {
-                done.insert(u.id.as_str());
+            let state = sessions.entry(session.clone()).or_default();
+            let update = state.update(u);
+            for key in update.fixed {
+                pending.remove(&(session.clone(), key));
             }
-            passed.extend(checks.iter().filter(|(_, t)| t.status == TestStatus::Passed).map(|(key, _)| (session.clone(), *key)));
+            for key in update.observed_failures {
+                done.insert(u.id.as_str());
+                if state.open.contains_key(&key) {
+                    pending.entry((session.clone(), key)).or_default().push(&u.id);
+                }
+            }
+        }
+        for id in pending.into_values().flatten() {
+            done.remove(id);
         }
         done
     }
@@ -293,8 +360,9 @@ impl store::CognitionSnapshot {
     pub(crate) fn unresolved(&self) -> CheckHistory {
         let mut result = self.project.checks.clone();
         result.digests.clear();
+        let mut sessions = result.sessions(self.work_units.iter());
         for unit in self.work_units.iter().sorted_by_key(|u| (u.end_at, u.start_at)) {
-            result.fold(&self.project_key, unit, false);
+            result.fold(&self.project_key, unit, false, &mut sessions);
         }
         result
     }
