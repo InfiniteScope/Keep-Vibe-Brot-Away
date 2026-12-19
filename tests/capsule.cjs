@@ -106,6 +106,196 @@ async function openView(browser, label, colorScheme, errors) {
   return page;
 }
 
+// The optional fixture is the exact Rust handoff response. Production assets
+// run in an isolated desktop with an intentionally different active project.
+async function handoffDesktop(browser, scheme, errors) {
+  const page = await openView(browser, "settings", scheme, errors);
+  await page.getByText("暂停提问").waitFor();
+  const file = process.env.KVBA_TEST_HANDOFF;
+  const payload = file ? JSON.parse(require("node:fs").readFileSync(file, "utf8")) : {
+    projectKey:"0123456789abcdef", version:12, acknowledgedVersion:10, acknowledgedAt:1797336000,
+    name:"潮位观测", purpose:"整理每天的潮位记录，交给值班员复查。", saved:true, linked:true,
+    updatedAt:1797573600, head:"12345678".repeat(5), dirty:false,
+    next:"核对潮位导入时缺少日期的记录，确认导出清单会标出异常。",
+    comparison:{label:"对比第 10 版至第 12 版。", since:1797336000, complete:true},
+    capabilities:[{id:"daily", name:"导入潮位", purpose:"按日期整理潮位数据。",
+      input:"测站记录", output:"每日清单", boundary:"只读取本站数据", next:"核对缺失日期",
+      dependencies:[], facets:{}, needsReview:false, evidence:[
+        {kind:"implementation",path:"src/observations.ts",line:23,label:"整理每天的记录"},
+      ]}],
+    changes:[{kind:"changed",title:"导入潮位",detail:"新增缺失日期的检查。",evidence:[]}],
+    pending:[{id:"p",title:"缺少日期的记录仍未核对",detail:"尚无匹配的通过记录。",next:"重新检查导出清单。",accepted:false,evidence:[],at:1797573600}],
+    coverage:[], decisions:[], passed:[], observations:[], scenarios:[],
+  };
+  assert.equal(payload.projectKey, "0123456789abcdef");
+  const other = "fedcba9876543210";
+  await page.evaluate(({payload, other}) => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    const mock = window.mock, linked = payload.projectKey;
+    mock.launch = () => mock.fire("settings:handoff");
+    mock.calls = [];
+    mock.linked = linked;
+    // Capture any background reads the old channel page may have left running.
+    const interval = window.setInterval;
+    window.setInterval = (fn, ms, ...args) => interval(fn, [1200,4500].includes(ms) ? 75 : ms, ...args);
+    bridge.invoke = async (cmd, args) => {
+      if (/^(briefing_|project_handoff|acknowledge_handoff|record_project_decision)/.test(cmd)) mock.calls.push([cmd,args]);
+      if (cmd === "briefing_projects") return { linked:mock.linked, active:other, projects:{[other]:"旧项目",[linked]:payload.name} };
+      if (cmd === "project_handoff") {
+        if (args.projectKey === other) return {...payload, projectKey:other, linked:false, name:"旧项目", decisions:[]};
+        return structuredClone(payload);
+      }
+      if (cmd === "acknowledge_handoff") {
+        payload.acknowledgedVersion = args.version;
+        payload.acknowledgedAt = 1797573700;
+        payload.version++;
+        return structuredClone(payload);
+      }
+      if (cmd === "briefing_view") {
+        if (mock.wait) await new Promise(resolve => { mock.release = resolve; });
+        if (mock.fail) throw "渠道信息暂时不可用";
+        return { ...await prior(cmd, args),
+          preferences:{alias:args.key === linked ? "当前简报" : "旧简报", timezone:"", learning:false},
+          vault:{root:"C:/Notes",folder:"KVBA",remaining:1,error:null},
+          qq:{destination:"已绑定的测试账号",state:{online:true,error:null,receivedAt:null,repliedAt:null}},
+        };
+      }
+      return prior(cmd,args);
+    };
+  }, {payload,other});
+  const click = name => page.getByRole("button", {name,exact:true}).click();
+  const calls = () => page.evaluate(() => window.mock.calls);
+  const check = async selector => {
+    const overflow = await page.locator(selector).evaluateAll(nodes => nodes.flatMap(n =>
+      n.scrollWidth > n.clientWidth + 1 ? [n.className] : []
+    ));
+    assert.deepEqual(overflow, []);
+    assert.ok(await page.locator(".bar select").evaluate(n => n.clientWidth >= 120));
+  };
+  return { page, click, payload, other, calls, check };
+}
+
+test("接手入口从胶囊直达已接入项目，重复打开保留草稿，确认只提交正在阅读的版本", async t => {
+  const browser = await chromium.launch({headless:true,channel:process.env.KVBA_BROWSER || undefined});
+  t.after(() => browser.close());
+  const errors = [];
+  const { page, click, payload, other, calls, check } = await handoffDesktop(browser, "light", errors);
+  const panel = await openView(browser, "capsule-panel", "light", errors);
+  await panel.exposeFunction("showSettings", section => page.evaluate(name => window.mock.fire("settings:" + name), section));
+  await panel.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    bridge.invoke = async (cmd,args) => {
+      if (cmd === "settings_open") { window.mock.writes.push([cmd,args]); return window.showSettings(args.section); }
+      if (cmd === "panel_close") window.mock.writes.push([cmd]);
+      return prior(cmd,args);
+    };
+  });
+  const launch = panel.getByRole("button", {name:"接手",exact:true});
+  await launch.waitFor();
+  await capture(panel,"light","handoff-entry");
+  assert.ok(await panel.locator(".panel-head,.head-actions").evaluateAll(nodes =>
+    nodes.length === 2 && nodes.every(n => n.scrollWidth <= n.clientWidth + 1)));
+  await launch.click();
+  await page.locator(".handoff h2").first().waitFor();
+  await panel.waitForFunction(() => window.mock.writes.length >= 2);
+  assert.deepEqual(await panel.evaluate(() => window.mock.writes),[["settings_open",{section:"handoff"}],["panel_close"]]);
+  assert.equal(await page.getByLabel("选择项目").inputValue(),payload.projectKey);
+  assert.equal(await page.locator(".handoff h2").first().textContent(),payload.name);
+  assert.deepEqual((await calls()).map(([cmd])=>cmd),["briefing_projects","project_handoff"]);
+  await check(".settings,.bar,.briefings,.handoff,.reading-scroll,.receipt");
+  await capture(page,"light","handoff");
+
+  await click("记录决策");
+  const body = page.getByLabel("内容",{exact:true});
+  await body.fill("保留这段本机草稿");
+  await page.evaluate(async other => {
+    window.mock.linked = other;
+    await window.mock.launch();
+    await window.mock.fire("settings:qqbot");
+    await window.mock.fire("settings:codex");
+  }, other);
+  assert.equal(await body.inputValue(),"保留这段本机草稿");
+  assert.equal(await page.locator(".bar select").inputValue(),payload.projectKey);
+  await click("取消");
+  await page.evaluate(() => window.mock.launch());
+  await page.getByRole("heading",{name:"旧项目",exact:true}).waitFor();
+  await page.getByLabel("选择项目").selectOption(payload.projectKey);
+  await page.locator(".handoff h2").first().waitFor();
+  await click("近 30 天");
+  await page.locator(".period button[aria-pressed='true']").filter({hasText:"近 30 天"}).waitFor();
+  if (payload.acknowledgedVersion !== payload.version) {
+    await click("已了解第 " + payload.version + " 版");
+    await page.getByText(/阅读期间有新变化/).waitFor();
+    assert.deepEqual((await calls()).at(-1),["acknowledge_handoff",{
+      projectKey:payload.projectKey, period:"month", version:payload.version,
+    }]);
+    await page.getByRole("button",{name:"已了解第 " + (payload.version+1) + " 版"}).waitFor();
+  }
+  assert.ok((await calls()).every(([cmd])=>["briefing_projects","project_handoff","acknowledge_handoff"].includes(cmd)));
+  assert.deepEqual(errors,[]);
+});
+
+test("接手页按需读取渠道，窄屏切换项目和 QQ 入口，处理中不遗漏再次打开", async t => {
+  const browser = await chromium.launch({headless:true,channel:process.env.KVBA_BROWSER || undefined});
+  t.after(() => browser.close());
+  const errors = [];
+  const { page, click, payload, other, calls, check } = await handoffDesktop(browser,"dark",errors);
+  await page.setViewportSize({width:320,height:600});
+  await page.getByRole("tab",{name:"项目简报"}).click();
+  const heading = () => page.locator(".handoff h2").first().waitFor();
+  await heading();
+  await check(".settings,.bar,.briefings,.handoff,.reading-scroll,.receipt");
+  await capture(page,"dark","handoff");
+  assert.deepEqual((await calls()).map(([cmd])=>cmd),["briefing_projects","project_handoff"]);
+  await page.evaluate(() => {window.mock.fail = true;});
+  await click("管理渠道");
+  await page.getByText("渠道信息暂时不可用").waitFor();
+  await heading();
+  await page.evaluate(() => {window.mock.fail = false;});
+  await click("管理渠道");
+  await page.getByText("阅读设置",{exact:true}).waitFor();
+  await click("返回阅读");
+  await page.getByRole("heading",{name:"当前简报"}).waitFor();
+  await check(".settings,.bar,.briefings,.scroll");
+  await capture(page,"dark","handoff-briefings");
+  await page.getByLabel("选择项目").selectOption(other);
+  await page.getByRole("heading",{name:"旧简报"}).waitFor();
+  await click("接手");
+  await heading();
+  assert.equal(await page.getByLabel("选择项目").inputValue(),other);
+  await page.evaluate(() => {window.mock.calls.length = 0; window.dispatchEvent(new Event("focus"));});
+  await page.waitForTimeout(220);
+  assert.deepEqual(await calls(),[]);
+  await page.evaluate(() => window.mock.launch());
+  await page.waitForFunction(k => document.querySelector(".bar select").value === k,payload.projectKey);
+  await heading();
+  await page.evaluate(() => window.mock.fire("settings:qqbot"));
+  await page.getByRole("heading",{name:"QQ 私聊"}).waitFor();
+  await page.getByText("已绑定的测试账号").waitFor();
+  await click("返回阅读");
+  await page.evaluate(() => {window.mock.wait = true;});
+  await click("刷新");
+  await page.waitForFunction(() => !!window.mock.release);
+  await page.evaluate(async () => {
+    await window.mock.launch();
+    window.mock.wait = false;
+    window.mock.release();
+  });
+  await heading();
+  await click("看简报");
+  await page.getByRole("heading",{name:"当前简报"}).waitFor();
+  assert.ok((await calls()).every(([cmd])=>["briefing_projects","project_handoff","briefing_view"].includes(cmd)));
+  await page.evaluate(async () => {
+    window.mock.calls.length = 0;
+    window.dispatchEvent(new Event("focus"));
+    await window.mock.launch();
+  });
+  await heading();
+  await page.waitForTimeout(220);
+  assert.deepEqual((await calls()).map(([cmd])=>cmd),["briefing_projects","project_handoff"]);
+  assert.deepEqual(errors,[]);
+});
+
 for (const scheme of ["light", "dark"]) {
   test("主会话名称、项目变更卡、阅读与独立练习 · " + scheme, async t => {
     const browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });

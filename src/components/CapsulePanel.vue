@@ -36,6 +36,11 @@ watch(() => stats.value?.codexProject, (_, old) => {
 });
 watch(mode, m => void api.capsuleSetState(m).catch(() => {}));
 
+async function openHandoff() {
+  try { await api.settingsOpen("handoff"); await closePanel(); }
+  catch { showToast("无法打开接手页，请从设置的「项目简报」重试。"); }
+}
+
 async function inspectActivity() {
   if (failed.value || queueFailed.value) return Promise.all([refreshActivity(), refresh()]);
   try { await api.settingsOpen("codex"); await closePanel(); }
@@ -117,6 +122,7 @@ useEvent<{ mode: string }>("panel:show", async ({ mode: next }) => {
         <span class="queue-info">{{ queueFailed ? "队列未更新" : `队列 ${cards.length}/${MAX_PENDING}` }}</span>
       </div>
       <div class="head-actions line">
+        <button v-if="page !== 'practice' && (stats?.codexProject || stats?.activeProject)" class="text pressable handoff-link" title="查看当前能力、上次确认后的变化和待复查项" :disabled="working" @click="openHandoff">接手</button>
         <button v-if="page !== 'practice' && stats?.codexProject" class="text pressable head-tip" title="查看当前工作区和最近提交的差异" :disabled="working || (loading && page === 'changes')" @click="showChanges">
           {{ page === 'changes' ? "刷新" : "看变化" }}
         </button>
@@ -260,8 +266,8 @@ useEvent<{ mode: string }>("panel:show", async ({ mode: next }) => {
 }
 .panel-head { padding: 2px 4px 0; }
 .head-actions { gap: 2px; }
-.head-tip, .quiz { padding: 0 9px; }
-.quiz { font-size: 13px; }
+.head-tip, .quiz, .handoff-link { padding: 0 6px; font-size: 13px; }
+.handoff-link { font-weight: 650; color: var(--primary); }
 .back { padding: 0 8px; }
 .back span { font-size: 22px; line-height: 1; }
 .head-close { width: 28px; height: 28px; padding: 0; font-size: 12px; border-radius: var(--r-full); }

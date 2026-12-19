@@ -1,0 +1,313 @@
+// Build this component in memory and exercise it with a fake IPC transport.
+// No desktop settings, saved ledgers or repositories are read by the browser.
+const { test, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const { chromium } = require("playwright");
+
+let browser, js, css;
+before(async () => {
+  const { build } = await import("vite");
+  const { default: vue } = await import("@vitejs/plugin-vue");
+  const entry = path.resolve("handoff-fixture.js").replaceAll(path.sep, "/");
+  const built = await build({
+    configFile: false, logLevel: "error", define: { "process.env.NODE_ENV": JSON.stringify("production") },
+    plugins: [vue(), {
+      name: "handoff-fixture",
+      resolveId: id => id.replaceAll(path.sep, "/") === entry ? entry : undefined,
+      load: id => id === entry ? `
+        import { createApp, h, ref } from "vue";
+        import "./src/styles/tokens.css";
+        import HandoffView from "./src/components/HandoffView.vue";
+        const key = ref("one");
+        window.choose = value => key.value = value;
+        createApp({render: () => h(HandoffView, {projectKey: key.value})}).mount("#app");
+      ` : undefined,
+    }],
+    build: { write: false, target: "es2021", lib: { entry, formats: ["iife"], name: "Fixture" } },
+  });
+  const { output } = Array.isArray(built) ? built[0] : built;
+  js = output.find(o => o.type === "chunk").code;
+  css = output.find(o => o.fileName.endsWith(".css")).source;
+  browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });
+});
+after(() => browser?.close());
+
+function mockDesktop() {
+  const at = 1797206400;
+  const evidence = [
+    { kind: "document", path: "docs/briefings.md", line: 83, label: "好友可以私信读取简报。" },
+    { kind: "implementation", path: "src-tauri/src/briefing/qq/onebot.rs", line: 170, label: "发送前核对收件人。" },
+    { kind: "test", path: "src-tauri/src/briefing/qq/tests/boundaries.rs", line: 48, label: "换绑后旧编号失效" },
+  ];
+  const cap = {
+    id: "qq", name: "QQ 私聊读取", purpose: "绑定好友可以私信查看最近简报和详情。",
+    input: "好友指令", output: "简报目录或详情", boundary: "需要电脑和机器人在线。", next: "试一次改绑。",
+    evidence, facets: { digits: "已定位全角编号处理" }, dependencies: ["NapCat", "OneBot"], needsReview: true,
+  };
+  const report = {
+    projectKey: "one", version: 12, saved: true, updatedAt: at, acknowledgedAt: at - 86400, acknowledgedVersion: 10,
+    name: "KVBA", purpose: "跟踪编程助手改了什么，哪些结果还待确认。", linked: true, head: "b4dca29a8378698b48ff2", dirty: true,
+    next: "改绑后，核对旧好友的排队请求和目录编号是否失效。",
+    coverage: ["实际收件尚未验证。"], comparison: { label: "与第 10 版比较", since: at - 86400, complete: true },
+    capabilities: [cap, { ...cap, id: "qq-old", name: "手机简报", purpose: "手机可读取项目里的精选变化。", needsReview: false }],
+    changes: [{ kind: "added", title: "新增配对倒计时", detail: "配对码显示剩余时间。", evidence }],
+    observations: Array.from({length: 9}, (_,i) => ({
+      id: "o" + i, at, title: "操作记录 " + (i+1), detail: "需要额外核对。", scope: "工作区",
+      channel: "仅保留在本机", evidence: [{ ...evidence[0], path: "src/模块/" + i + "x".repeat(124) + ".ts" }],
+    })),
+    scenarios: [{question: "改绑后旧好友还能查详情吗？", fact: "每次访问都核对好友。", risk: "可能收到旧请求。", check: "重发旧编号。"}],
+    decisions: [], pending: [{id: "f1", accepted: false, at, title: "npm 测试失败", detail: "原目录还没有通过记录。", next: "在相同目录复查。", evidence}],
+    passed: [{ id: "p1", at, label: "Rust 测试", detail: "仅本次执行通过。", stale: false }],
+  };
+  const two = { ...report, projectKey: "two", version: 2, name: "独立仓库", purpose: "", head: null, dirty: false, linked: false,
+    coverage: [], next: "连接仓库后再确认。", acknowledgedVersion: null, acknowledgedAt: null,
+    comparison: { label: "暂无比较起点", since: null, complete: false }, capabilities: [], changes: [], observations: [],
+    scenarios: [], pending: [], passed: [], saved: false };
+  window.mock = { report, two, calls: [] };
+  window.__TAURI_INTERNALS__ = {
+    async invoke(name, args) {
+      const mock = window.mock, row = args.projectKey === "one" ? report : two;
+      mock.calls.push({name, args: structuredClone(args)});
+      if (mock.pause === name) {
+        mock.pause = null;
+        await new Promise(resolve => { mock.resume = resolve; });
+      }
+      if (mock.conflict) {
+        mock.conflict = false;
+        row.version++;
+        throw "项目已变化，请刷新后重试。";
+      }
+      if (name === "record_project_decision") {
+        if (row.version !== args.version) throw "版本不匹配";
+        const { entry } = args;
+        row.version++;
+        if (entry.supersedes) {
+          const prior = row.decisions.find(d => d.id === entry.supersedes);
+          prior.active = false;
+          if (entry.kind === "withdraw" && prior.kind === "accept")
+            row.pending.find(p => p.id === prior.subject).accepted = false;
+        }
+        row.decisions.unshift({...entry, id: String(row.version), at, version: row.version, active: entry.kind !== "withdraw", stale: false});
+        if (entry.kind === "accept") row.pending.find(p => p.id === entry.subject).accepted = true;
+      } else if (name === "acknowledge_handoff") {
+        row.acknowledgedVersion = args.version;
+        row.acknowledgedAt = at;
+      } else if (name !== "project_handoff") throw "未预期的 IPC";
+      const copy = structuredClone(row);
+      if (args.period === "month") copy.comparison = { label: "30 天记录不完整", complete: false, since: null };
+      return copy;
+    },
+  };
+}
+
+async function open(t, width = 460, scheme = "light", setup) {
+  const page = await browser.newPage({viewport: { width, height: 600 }, colorScheme: scheme});
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", e => errors.push(String(e)));
+  t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
+  await page.setContent('<body class="label-settings"><div id="app" class="stack" style="height:calc(100vh - 106px);margin-top:106px"></div></body>');
+  await page.evaluate(mockDesktop);
+  if (setup) await page.evaluate(setup);
+  await page.addStyleTag({content: css});
+  await page.addScriptTag({content: js});
+  assert.deepEqual(errors, []);
+  assert.equal(await page.locator(".handoff").count(), 1, await page.locator("#app").innerText());
+  return page;
+}
+const button = (page, name) => page.getByRole("button", {name, exact: true});
+const click = (page, name) => button(page, name).click();
+const last = page => page.evaluate(() => window.mock.calls.at(-1));
+
+async function capture(page, name) {
+  const folder = process.env.KVBA_UI_EVIDENCE;
+  if (folder) await page.screenshot({path: path.join(folder, "handoff-" + name + ".png"), animations: "disabled"});
+}
+
+async function fits(page) {
+  const over = await page.evaluate(() => [...document.querySelectorAll(".handoff, .reading-scroll, .reading-body, dialog, .receipt, fieldset")]
+    .filter(el => el.offsetWidth && el.scrollWidth > el.clientWidth+1).map(el => el.className || el.tagName));
+  assert.deepEqual(over, []);
+}
+
+for (const [width, scheme] of [[460, "light"], [320, "dark"]]) {
+  test("接手页 · " + width + "px " + scheme + " · 证据与阅读位置", async t => {
+    const page = await open(t, width, scheme);
+    await button(page, "已了解第 12 版").waitFor();
+    await capture(page, scheme);
+    await fits(page);
+    await page.locator(".citations summary").first().click();
+    await page.getByText("测试定义", {exact:true}).first().waitFor();
+    await fits(page);
+    await click(page, "查看 1 项变化");
+    await click(page, "近 30 天");
+    await page.getByText("30 天记录不完整").waitFor();
+    await capture(page, scheme + "-changes");
+    await click(page, "上次确认后");
+    await page.getByText("查看解释", {exact:true}).click();
+    await page.getByText("重发旧编号。", {exact:false}).waitFor();
+    await page.getByText("查看项目记录", {exact:false}).click();
+    await page.getByRole("searchbox").fill("操作记录 7");
+    const row = page.locator("article").filter({ hasText: "操作记录 7" });
+    await row.locator(".citations summary").click();
+    await row.locator("code").waitFor();
+    await fits(page);
+    assert.ok(await page.evaluate(() => window.mock.calls.every(c => c.name === "project_handoff")));
+    await page.evaluate(() => window.mock.report.version++);
+    await click(page, "已了解第 12 版");
+    await button(page, "已了解第 13 版").waitFor();
+    assert.deepEqual(await last(page), { name:"acknowledge_handoff",args:{ projectKey:"one",period:"checkpoint",version:12 }});
+    await click(page, "已了解第 13 版");
+    assert.ok(await button(page, "第 13 版已确认").isDisabled());
+    await page.getByText("npm 测试失败", {exact:true}).waitFor();
+  });
+}
+
+test("写入冲突保留草稿，刷新后显式重试，替代关系可追溯", async t => {
+  const page = await open(t, 320, "dark");
+  await click(page,"记录决策");
+  const form = page.getByRole("dialog");
+  await form.getByLabel("内容").fill("只允许已绑定好友");
+  await form.getByLabel("理由").fill("限制读取范围");
+  await form.getByLabel("代价").fill("需要配对");
+  await form.getByLabel("适用能力").selectOption("qq");
+  await page.evaluate(() => window.mock.conflict = true);
+  await click(form, "保存决策");
+  await form.getByText("草稿已保留。").waitFor();
+  await capture(page, "conflict");
+  await fits(page);
+  const rect = await form.locator("[role=alert]").boundingBox();
+  const controls = await form.locator("footer").boundingBox();
+  assert.ok(rect.y + rect.height <= controls.y + 1, "conflict actions must not overlap the submit row");
+  await click(form, "刷新当前版本");
+  await form.getByText("已刷新", {exact:false}).waitFor();
+  assert.equal(await form.getByLabel("内容").inputValue(),"只允许已绑定好友");
+  assert.equal(await form.getByLabel("适用能力").inputValue(),"qq");
+  await click(form,"保存决策");
+  await form.waitFor({state:"hidden"});
+  const call = await last(page);
+  assert.equal(call.args.version,13);
+  assert.deepEqual(call.args.entry, {kind:"decision",text:"只允许已绑定好友",reason:"限制读取范围",cost:"需要配对",capabilityId:"qq",subject:null,supersedes:null});
+  await click(page,"更新记录");
+  await form.getByLabel("内容").fill("重新核对绑定好友");
+  await click(form,"保存决策");
+  await form.waitFor({state:"hidden"});
+  assert.equal((await last(page)).args.entry.supersedes,"14");
+  await page.getByText("已替代的记录", {exact:false}).click();
+  await page.getByText("只允许已绑定好友", {exact:true}).waitFor();
+});
+
+test("撤回需要新理由，取消不写入，风险仍存在时恢复提醒", async t => {
+  const page = await open(t, 320, "dark");
+  const form = page.getByRole("dialog");
+  await click(page,"接受当前风险");
+  await form.getByLabel("理由").fill("临时允许");
+  await click(form,"确认接受风险");
+  await form.waitFor({state:"hidden"});
+  const version = await page.evaluate(() => window.mock.report.version);
+  await click(page, "撤回记录");
+  assert.equal(await form.getByLabel("理由").inputValue(), "");
+  assert.ok(await button(form,"确认撤回记录").isDisabled());
+  await click(form,"取消");
+  assert.equal(await page.evaluate(() => window.mock.report.version),version);
+  await click(page, "撤回记录");
+  await form.getByLabel("理由").fill("之前看错了执行范围");
+  await fits(page);
+  await click(form,"确认撤回记录");
+  await form.waitFor({state:"hidden"});
+  assert.deepEqual((await last(page)).args.entry, { kind:"withdraw", supersedes:String(version),
+    subject:null, capabilityId:null, text:"", cost:"", reason:"之前看错了执行范围" });
+  await button(page, "接受当前风险").waitFor();
+  await page.getByText("历史记录与撤回理由", {exact:false}).click();
+  await page.getByText("之前看错了执行范围", {exact:false}).first().waitFor();
+  assert.equal(await button(page, "撤回记录").count(),0);
+});
+
+test("关联、接受和合并均需说明理由，分别绑定来源", async t => {
+  const page = await open(t);
+  const form = page.getByRole("dialog");
+  await click(page,"接受当前风险");
+  assert.ok(await button(form,"确认接受风险").isDisabled());
+  await form.getByLabel("理由").fill("本地验证暂缓");
+  await click(form,"确认接受风险");
+  await form.waitFor({state:"hidden"});
+  assert.equal((await last(page)).args.entry.subject,"f1");
+  await page.getByText("通过记录（", {exact:false}).click();
+  await click(page,"关联能力");
+  await form.getByLabel("适用能力").selectOption("qq");
+  await form.getByLabel("理由").fill("校验好友过滤");
+  await click(form, "确认关联检查");
+  await form.waitFor({state:"hidden"});
+  assert.equal((await last(page)).args.entry.subject,"p1");
+  await page.getByText("输入与输出", {exact:true}).first().click();
+  await click(page, "合并线索");
+  await form.getByLabel("要合并的线索").selectOption("qq-old");
+  await form.getByLabel("理由").fill("重命名");
+  await click(form, "确认合并线索");
+  await form.waitFor({state:"hidden"});
+  assert.equal((await last(page)).args.entry.subject,"qq-old");
+  assert.equal((await last(page)).args.entry.capabilityId,"qq");
+});
+
+test("更换项目后，延迟读写响应不能带回旧项目", async t => {
+  const page = await open(t, 460, "light", () => { window.mock.pause = "project_handoff"; });
+  await page.waitForFunction(() => window.mock.resume);
+  await page.evaluate(() => window.choose("two"));
+  await page.getByText("独立仓库", {exact:true}).waitFor();
+  await page.evaluate(() => window.mock.resume());
+  assert.ok(await button(page,"已了解第 2 版").isDisabled());
+  assert.ok(await button(page,"记录决策").isDisabled());
+  await page.evaluate(() => window.choose("one"));
+  await click(page,"记录决策");
+  await page.getByLabel("内容").fill("A 的草稿");
+  await page.getByLabel("理由").fill("只在 A 可见");
+  await page.evaluate(() => { window.mock.pause = "record_project_decision"; window.mock.resume = null; });
+  await click(page,"保存决策");
+  await page.waitForFunction(() => window.mock.resume);
+  await page.evaluate(() => window.choose("two"));
+  await page.getByText("独立仓库", {exact:true}).waitFor();
+  await page.evaluate(() => window.mock.resume());
+  assert.equal(await page.getByRole("dialog").count(),0);
+  assert.doesNotMatch(await page.locator("body").innerText(), /A 的草稿|KVBA|已保存在本机/);
+});
+
+test("读取失败可重试，记录目标和约束不会隐式确认阅读位置", async t => {
+  const page = await open(t, 460, "light", () => { window.mock.conflict = true; });
+  await click(page, "重新读取");
+  await button(page, "记录决策").focus();
+  await page.keyboard.press("Enter");
+  const form = page.getByRole("dialog");
+  await form.waitFor();
+  await page.keyboard.press("Escape");
+  await form.waitFor({state:"hidden"});
+  assert.ok(await button(page, "记录决策").evaluate(el => document.activeElement === el));
+  for (const [kind, label] of [["goal", "目标"], ["constraint", "约束"]]) {
+    await click(page, "记录决策");
+    await form.getByLabel("类型").selectOption(kind);
+    assert.ok(await button(form, "保存" + label).isDisabled());
+    await form.getByLabel("内容").fill("  项目" + label + "正文  ");
+    await click(form, "保存" + label);
+    await form.waitFor({state:"hidden"});
+    const {args} = await last(page);
+    assert.deepEqual(args.entry, {kind, text:"项目" + label + "正文", reason:"", cost:"", capabilityId:null, subject:null, supersedes:null});
+  }
+  assert.ok(await page.evaluate(() => window.mock.calls.every(c => c.name !== "acknowledge_handoff")));
+});
+
+test("刷新后旧风险已解决，保留原文供参考但禁止转给其他风险", async t => {
+  const page = await open(t, 320, "dark");
+  await click(page, "接受当前风险");
+  const form = page.getByRole("dialog");
+  await form.getByLabel("理由").fill("A 项仅在本机使用");
+  await page.evaluate(() => {
+    window.mock.conflict = true;
+    window.mock.report.pending[0].id = "replacement";
+  });
+  await click(form, "确认接受风险");
+  await click(form, "刷新当前版本");
+  await form.getByText("这项风险已处理。").waitFor();
+  assert.ok(await button(form, "确认接受风险").isDisabled());
+  assert.equal(await form.getByLabel("理由").inputValue(), "A 项仅在本机使用");
+  assert.equal((await last(page)).name, "project_handoff");
+});

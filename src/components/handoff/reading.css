@@ -1,0 +1,71 @@
+/* The marker beside the next action is the only large color accent. The
+   same readable column and spacing apply to every level of evidence. */
+.handoff {
+  --muted: color-mix(in srgb, var(--ink) 42%, var(--subtle));
+  --heading: "Microsoft YaHei UI", "PingFang SC", var(--font);
+  --inset: clamp(12px, 4vw, 24px);
+  flex: 1; min-width: 0; min-height: 0; line-height: 1.6; overflow-wrap: anywhere;
+}
+.handoff .reading-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+.handoff .reading-body { max-width: 740px; margin-inline: auto; padding-inline: var(--inset); }
+.handoff .reading-scroll .reading-body { padding-block: 14px 28px; user-select: text; }
+.handoff .reading-row, .handoff .reading-options {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; min-width: 0;
+}
+.handoff .reading-row { justify-content: space-between; }
+.handoff :is(.reading-row, .reading-options) > * { min-width: 0; }
+.handoff .reading-row :is(h2, h4) { flex: 1 1 50%; }
+.handoff .reading-options details[open] { flex: 1 0 100%; }
+.handoff :is(h2, h3, h4) { font-family: var(--heading); line-height: 1.5; }
+.handoff h2 { font-size: 19px; }
+.handoff h3 { font-size: 16px; }
+.handoff h4 { font-size: 14px; }
+.handoff :is(.reading-note, .reading-meta) { color: var(--muted); }
+.handoff :is(.reading-note, .reading-link, .reading-options, .coverage, details:not(.supplement)) { font-size: 13px; }
+.handoff .reading-meta { font-size: 12px; font-variant-numeric: tabular-nums; }
+.handoff .reading-meta code { font-family: "Cascadia Mono", Consolas, monospace; user-select: all; }
+.handoff .reading-link, .handoff summary {
+  min-height: 30px; cursor: pointer; color: var(--secondary); font-weight: 600; user-select: none;
+}
+.handoff .reading-link:disabled { cursor: default; }
+.handoff summary { width: fit-content; padding-block: 4px; }
+.handoff .reading-link:enabled:hover, .handoff summary:hover { text-decoration: underline; text-underline-offset: 3px; }
+.handoff .purpose { margin-top: 7px; }
+.handoff .next-step {
+  margin: 14px 0 4px; position: relative; padding: 11px 14px 10px 35px; border-radius: var(--r-s);
+  background: color-mix(in srgb, var(--primary-container) 34%, var(--surface));
+}
+.handoff .next-step::before {
+  content: ""; position: absolute; inset: 0 auto auto 13px; width: 13px; height: 28px; background: var(--primary);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 81%, 0 100%);
+}
+.handoff .next-step h3 { font-size: 14px; color: var(--primary); margin-bottom: 3px; }
+.handoff .next-step p { font-size: 15px; line-height: 1.65; font-weight: 600; }
+.handoff .next-step .reading-options { column-gap: 20px; }
+.handoff .coverage summary { color: var(--muted); font-weight: 500; }
+.handoff .coverage ul { padding-inline-start: 16px; }
+.handoff .reading-section { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--divider); }
+.handoff :is([tabindex="-1"], .reading-section) { scroll-margin-top: 10px; }
+.handoff .reading-entry { margin-top: 10px; }
+.handoff .reading-entry + .reading-entry { margin-top: 14px; }
+.handoff .reading-section p { margin-top: 4px; }
+.handoff .reading-section .reading-options { margin-top: 2px; }
+.handoff .period { display: flex; gap: 3px; }
+.handoff .period button { font-size: 13px; border-radius: var(--r-full); padding: 6px 9px; color: var(--muted); }
+.handoff .period button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
+.handoff .change h4 span { color: var(--secondary); font-size: 13px; margin-right: 8px; }
+.handoff .caution, .handoff .change h4 .caution { color: var(--tertiary); }
+.handoff .receipt { background: var(--surface); padding-block: 10px; border-top: 1px solid var(--divider); }
+.handoff .receipt [role] {
+  font-size: 13px; color: var(--secondary); padding: 0 0 6px; max-height: 20vh; overflow: auto; user-select: text;
+}
+.handoff .receipt [role="alert"], .handoff .warning, .handoff .blank [role="alert"] { color: var(--error); }
+.handoff .receipt .reading-row:last-child > span { flex: 1 0 94px; }
+.handoff .receipt .reading-row:last-child button { max-width: 100%; height: auto; min-height: 36px; }
+.handoff .blank { margin: auto; color: var(--muted); padding: 24px; text-align: center; }
+.handoff .blank button { margin-top: 12px; }
+@media (max-width: 380px) {
+  .handoff .receipt .reading-row:last-child button { padding-inline: 11px; font-size: 13px; }
+  .handoff .next-step { padding-inline: 29px 10px; }
+  .handoff .next-step::before { left: 10px; width: 11px; }
+}

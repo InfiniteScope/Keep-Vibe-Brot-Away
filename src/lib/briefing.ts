@@ -43,7 +43,7 @@ export interface Preview extends Preferences {
   qq: Output | null;
 }
 
-type Projects = { active: string | null; projects: Record<string, string> };
+type Projects = { linked?: string | null; active: string | null; projects: Record<string, string> };
 export type Proposal =
   | { kind: "preferences"; preferences: Preferences }
   | { kind: "rss" }
