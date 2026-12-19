@@ -84,7 +84,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::qq::tes
 
 | 仓库 | 主要内容 |
 | --- | --- |
-| 本仓库 | 桌面端、Codex 本地接入、Qoder 钩子、简报选题和加密发布 |
+| 本仓库 | 桌面端、Codex 本地接入、简报选题和加密发布 |
 | [kvba-android](https://github.com/nisconder/kvba-android) | 安卓阅读器、解密、通知和本机 RSS |
 | [kvba-adapters](https://github.com/nisconder/kvba-adapters) | Claude Code、Codex notify 和 opencode 等外部接入 |
 
@@ -94,7 +94,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::qq::tes
 | `src-tauri/` | Tauri 2 与 Rust 核心 |
 | `src/` | Vue 3 胶囊与设置界面 |
 | `shared/agent.rs` | 端点结构和 JSONL 增量读取的源文件 |
-| [Qoder 钩子](../adapters/qoder-hook/) | 上游原有的钩子、配置工具与合成转录样本 |
+| [Qoder 钩子](adapters.md#qoder) | kvba-adapters 仓库的钩子、配置工具与合成转录样本 |
 | `adapters/github-pages/site/` | 桌面发布器识别的静态站点模板，含隐藏的 `.nojekyll` |
 | `tests/` | 桌面界面和可选的跨仓检查 |
 | [KVBA.code-workspace](../KVBA.code-workspace) | 可选的 VS Code 入口，使用相对路径打开三个源码仓库 |
@@ -154,13 +154,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::win
 
 ### Qoder 钩子
 
-从桌面仓库根目录验证语法和配置。CI 还会用虚构转录核对一次非零退出码。
-
-```powershell
-node --check adapters/qoder-hook/kvba-qoder-hook.mjs
-node --check adapters/qoder-hook/install-settings.mjs
-Get-Content adapters/qoder-hook/hooks.sample.json -Raw | ConvertFrom-Json | Out-Null
-```
+在 kvba-adapters 仓库根目录运行 npm run test:qoder。安装说明见该仓库的 docs/qoder.md。
 
 ## 跨仓验证
 
@@ -208,7 +202,7 @@ rg -n "work-units\.json|insights\.json|P0|P1|KVBA_DATA_DIR|72 项|三 Agent" REA
 
 检查项包括：
 
-- Ubuntu 上的前端类型检查、Vite 构建和 Qoder 钩子验证。
+- Ubuntu 上的前端类型检查和 Vite 构建。
 - Windows、Ubuntu、macOS 上桌面 Rust 工程的 rustfmt、Clippy `-D warnings` 和单元测试。
 - Windows 在单独进程运行 Codex 虚构会话到 Git 证据卡片的集成测试，验证 Tauri 窗口通知实际送达。CI 不读取真实会话。
 

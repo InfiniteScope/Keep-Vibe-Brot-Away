@@ -186,7 +186,7 @@ Git 证据按来源分开记录。
 | `src/` | Vue 3 胶囊、设置、历史和决策日志 |
 | `shared/agent.rs` | 桌面维护的端点格式与 JSONL 增量读取 |
 | `adapters/github-pages/site/` | 静态站点模板与加密频道标识 |
-| `adapters/qoder-hook/` | 会话转录与逐次执行证据 |
+| `kvba-adapters/adapters/qoder-hook/` | 会话转录与逐次执行证据 |
 | 独立仓库 `kvba-adapters` | 外部 Agent 的事件归一化、钩子、插件与上报 |
 | 独立仓库 `kvba-android` | 本地解密、离线阅读、通知与回环 RSS |
 | `src-tauri/src/codex/` | 主会话状态、单仓库回合事件及范围校验 |
