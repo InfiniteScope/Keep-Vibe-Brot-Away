@@ -7,6 +7,25 @@ use rollout::{Batch, Cursor};
 
 pub(crate) const EMITTER: &str = "codex-local";
 
+/// An in-flight observation of A cannot be applied after A → B → A,
+/// even if the user changes projects within a single polling interval.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Connection {
+    generation: u64,
+    pub since_ms: i64,
+}
+
+fn apply_settings(core: &mut Core, settings: Settings) {
+    if core.settings.codex_project != settings.codex_project {
+        if let Some(old) = core.settings.codex_project.as_ref().and_then(|path| core.projects.get_mut(&project_key(path))) {
+            old.openings.clear();
+        }
+        core.connection = Connection { generation: core.connection.generation.wrapping_add(1), since_ms: Utc::now().timestamp_millis() };
+    }
+    core.settings = settings;
+    core.codex = Activity::default();
+}
+
 records! { derive(Default, PartialEq, Eq, Debug)
     #[derive(Copy)] pub(crate) enum Phase { #[default] Waiting, Active, Quiet, Ended, Interrupted, Unavailable }
 
@@ -95,8 +114,7 @@ pub(crate) fn codex_set_project(
     settings.codex_show_names = settings.codex_all_sessions && show_names.unwrap_or(false);
     settings.codex_project = project;
     crate::settings::save_settings(&state.data_dir, &settings).map_err(|_| "无法保存接入设置。")?;
-    core.settings = settings;
-    core.codex = Activity::default();
+    apply_settings(&mut core, settings);
     drop(core);
     crate::briefing::recover(&state);
     emit(&state.app, "activity:changed", &());
@@ -124,10 +142,19 @@ fn discover(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) -> io::Result<()
     Ok(())
 }
 
-records! {runtime struct Observer { project: String, since: i64, show_all: bool, show_names: bool, files: BTreeMap<PathBuf, Cursor> } }
+records! {runtime struct Observer { project: String, since: i64, connection:Connection, show_all: bool, show_names: bool, files: BTreeMap<PathBuf, Cursor> } }
 
 impl Observer {
     queries! { new(project: String, since: i64) -> Self = Self { project, since, ..Default::default() }; }
+
+    fn resume(last: Option<Self>, project: String, connection: Connection, now: i64) -> Self {
+        last.filter(|w| w.project == project && w.connection == connection).unwrap_or_else(|| {
+            // Do not lose a short turn completed between the opt-in and
+            // the first poll. A process restart does not replay old turns.
+            let since = if connection.since_ms > 0 { connection.since_ms.min(now) } else { now };
+            Self { connection, ..Self::new(project, since) }
+        })
+    }
 
     fn set_visibility(&mut self, show_all: bool, show_names: bool) {
         let next = (show_all, show_all && show_names);
@@ -138,8 +165,9 @@ impl Observer {
     }
 
     fn poll(&mut self, sessions: &Path, now: i64) -> Batch<'_> {
-        let Self { project, since, show_all, show_names, files } = self;
-        let mut batch = Batch { project, since: *since, show_all: *show_all, show_names: *show_names, now, ..Default::default() };
+        let Self { project, since, connection, show_all, show_names, files } = self;
+        let mut batch =
+            Batch { project, since: *since, connection: *connection, show_all: *show_all, show_names: *show_names, now, ..Default::default() };
         let mut discovered = Vec::new();
         if !sessions.is_absolute() || validate_project(project).is_err() || discover(sessions, 0, &mut discovered).is_err() {
             batch.activity.phase = Phase::Unavailable;
@@ -158,6 +186,7 @@ impl Observer {
             files.insert(path, cursor);
         }
         batch.events.sort_by_key(|e| e.ts);
+        batch.complete = batch.activity.phase != Phase::Unavailable;
         batch.summarize();
         batch
     }
@@ -165,7 +194,17 @@ impl Observer {
 
 fn deliver(state: &Arc<AppState>, batch: Batch<'_>) {
     let mut core = state.core.lock();
-    return_if!(core.settings.codex_project.as_deref() != Some(batch.project));
+    return_if!(core.connection != batch.connection || core.settings.codex_project.as_deref() != Some(batch.project));
+    // An archived rollout or a change of turn_context may have no final
+    // event. Keep real endings until ingestion has consumed their openers.
+    if batch.complete
+        && let Some(live) = core.projects.get_mut(&project_key(batch.project))
+    {
+        live.openings.retain(|session, _| {
+            batch.activity.sessions.iter().any(|s| s.linked && s.key == *session && matches!(s.phase, Phase::Active | Phase::Quiet))
+                || batch.events.iter().any(|e| e.session_id == *session && matches!(e.event_type.as_str(), "turn.ended" | "turn.aborted"))
+        });
+    }
     // A stale list must never re-expose anonymous sessions after opt-out.
     // Only linked events can be present, so a visibility toggle need not
     // discard a local completion that arrived during the poll.
@@ -185,17 +224,18 @@ fn deliver(state: &Arc<AppState>, batch: Batch<'_>) {
     for event in batch.events {
         // Local metadata goes through the same store and completion pipeline,
         // but never through HTTP's optional model-based project discovery.
-        let _ = EventStore::ingest(state, event).inspect_err(|_| log::warn!("Codex 本地回合记录无法入库"));
+        let _ = EventStore::ingest_if_current(state, event, Some(batch.connection)).inspect_err(|_| log::warn!("Codex 本地回合记录无法入库"));
     }
 }
 
 fn tick(state: &Arc<AppState>, last: Option<Observer>) -> Option<Observer> {
-    let (project, all, names) = {
-        let s = &state.core.lock().settings;
-        (s.codex_project.clone()?, s.codex_all_sessions, s.codex_show_names)
+    let (project, all, names, connection) = {
+        let core = state.core.lock();
+        let s = &core.settings;
+        (s.codex_project.clone()?, s.codex_all_sessions, s.codex_show_names, core.connection)
     };
     let now = Utc::now().timestamp_millis();
-    let mut watcher = last.filter(|w| w.project == project).unwrap_or_else(|| Observer::new(project, now));
+    let mut watcher = Observer::resume(last, project, connection, now);
     watcher.set_visibility(all, names);
     deliver(state, watcher.poll(&sessions_path().unwrap_or_default(), now));
     Some(watcher)

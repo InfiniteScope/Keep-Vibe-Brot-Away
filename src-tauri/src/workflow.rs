@@ -1,5 +1,6 @@
 //! Phase 1 orchestration: boundary event -> WorkUnit -> evidence -> Insight -> capsule.
 
+use crate::codex::Connection;
 use crate::prelude::*;
 use crate::workunit::{CompletedWorkUnit, git};
 
@@ -15,23 +16,24 @@ pub fn automatic_route(event: &NormalizedEvent) -> AutomaticRoute {
 // Reserve the project's position while the event is still under the ingestion
 // lock. No async operation or Git I/O runs under that lock. A dropped sender
 // (including cancellation) releases the next turn in the same project.
-pub(crate) fn schedule_boundary(state: &Arc<AppState>, live: &mut ProjectLive, event: &NormalizedEvent) {
+pub(crate) fn schedule_boundary(state: &Arc<AppState>, live: &mut ProjectLive, event: &NormalizedEvent, link: Option<Connection>) {
     let Some(turn) = workunit::aggregate_at_boundary(&live.events, &event.id) else { return };
     let (done, wait) = tokio::sync::oneshot::channel();
     let (previous, state) = (live.completion.replace(wait), state.clone());
-    let local = event.emitter == crate::codex::EMITTER;
-    let start = review::Opening::close(live, event, &turn.source_events);
+    let start = review::Opening::close(live, event, &turn.source_events, link.map(|l| l.since_ms / 1000));
     spawn(async move {
         let _ = futures_util::future::OptionFuture::from(previous).await;
-        process_completed(&state, turn, local, start).await;
-        when!(local => emit(&state.app, "activity:changed", &()));
+        process_completed(&state, turn, link, start).await;
+        when!(link.is_some() => emit(&state.app, "activity:changed", &()));
         drop(done);
     });
 }
 
-async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, local: bool, start: review::Start) {
+async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, link: Option<Connection>, start: review::Start) {
     let CompletedWorkUnit { project_path: path, boundary_event_id, source_events, work_unit: mut unit } = turn;
-    let (key, connected) = (project_key(&path), |c: &Core| !local || c.settings.codex_project.as_deref() == Some(&path));
+    let local = link.is_some();
+    let (key, connected) =
+        (project_key(&path), |c: &Core| link.is_none_or(|epoch| c.connection == epoch && c.settings.codex_project.as_deref() == Some(&path)));
     let prior = if local {
         let core = state.core.lock();
         return_if!(!connected(&core));

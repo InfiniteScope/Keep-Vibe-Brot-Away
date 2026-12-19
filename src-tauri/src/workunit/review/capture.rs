@@ -9,7 +9,7 @@ records! { derive(Debug, PartialEq, Eq)
     #[serde(tag="kind")]
     pub(crate) enum Start {
         Observed { head:String, dirty:bool },
-        Missing, Late, Shared, Moved, Uncertain,
+        Missing, Late, Shared, Moved, Uncertain, Disconnected,
     }
 }
 
@@ -82,8 +82,15 @@ impl Opening {
         });
     }
 
-    pub(crate) fn close(live: &mut ProjectLive, event: &NormalizedEvent, events: &[NormalizedEvent]) -> Start {
-        let Some(mut open) = live.openings.remove(&event.activity_key()) else { return Start::Missing };
+    pub(crate) fn close(live: &mut ProjectLive, event: &NormalizedEvent, events: &[NormalizedEvent], linked_since: Option<i64>) -> Start {
+        let open = live.openings.remove(&event.activity_key());
+        if let Some(since) = linked_since.filter(|at| *at > 0) {
+            let first = events.first().map_or(event.ts, |e| e.ts).min(event.active_since());
+            if first < since || (first == since && open.is_none()) {
+                return Start::Disconnected;
+            }
+        }
+        let Some(mut open) = open else { return Start::Missing };
         if open.shared {
             return Start::Shared;
         }

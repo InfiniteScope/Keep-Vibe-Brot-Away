@@ -151,6 +151,8 @@ impl Session {
 }
 
 records! { runtime pub(super) struct Batch<'a> {
+    pub connection: super::Connection,
+    pub complete:bool,
     pub project: &'a str, pub show_all: bool, pub show_names: bool,
     pub since: i64, pub now: i64,
     pub activity: Activity, pub events: Vec<NormalizedEvent>,

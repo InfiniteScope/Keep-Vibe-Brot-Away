@@ -87,6 +87,7 @@ pub struct Core {
     /// Project keyed by its normalized path. Activity and Codex sessions are transient.
     pub projects: HashMap<String, ProjectLive>, pub active_project: Option<String>,
     pub(crate) codex: crate::codex::Activity, pub capsule_state: String,
+    pub(crate) connection: crate::codex::Connection,
     pub queue: VecDeque<Card>, pub history: Vec<Card>, pub last_card_at: Option<i64>,
     pub cooldowns: CooldownMap, pub stats: Stats,
     /// Rolling gate history and deferred work share the snapshot cadence.

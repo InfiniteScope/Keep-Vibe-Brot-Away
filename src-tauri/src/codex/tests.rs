@@ -83,6 +83,22 @@ fn private_activity_bridges_a_busy_turn_but_respects_a_full_quiet_interval() {
 }
 
 #[test]
+fn first_poll_keeps_turns_finished_since_opt_in_and_skips_the_disconnected_gap() {
+    let mut f = Fixture::new();
+    append(
+        &f.file,
+        &(header(&f.repo) + &start(&f.repo, FIRST, -1200) + &finish(FIRST, -400) + &start(&f.repo, SECOND, 300) + &finish(SECOND, 1000)),
+    );
+    let link = Connection { generation: 2, since_ms: NOW };
+    f.watcher = Observer::resume(Some(f.watcher), f.repo.clone(), link, NOW + 1800);
+    assert_eq!(f.watcher.since, NOW);
+    let (_, events) = f.poll(1800);
+    assert_eq!(kinds(&events), ["turn.started", "turn.ended"]);
+    let mut restart = Observer::resume(None, f.repo.clone(), Connection::default(), NOW + 2100);
+    assert!(restart.poll(&f.home, NOW + 2100).events.is_empty());
+}
+
+#[test]
 fn joins_open_turn_without_replaying_history_or_conversation() {
     let mut f = Fixture::new();
     append(&f.file, &(header(&f.repo) + &start(&f.repo, FIRST, -900) + &finish(FIRST, -600) + &start(&f.repo, SECOND, -500)));
@@ -461,6 +477,18 @@ fn check_windows_card(readonly: Option<String>) {
     deliver(&state, f.watcher.poll(&f.home, NOW + 10));
     let stats = crate::state::stats_info(app.state());
     assert_eq!(stats.codex.phase, Phase::Active);
+    {
+        let mut core = state.core.lock();
+        let link = core.connection;
+        let mut prefs = core.settings.clone();
+        prefs.codex_show_names = true;
+        apply_settings(&mut core, prefs);
+        assert_eq!(link, core.connection);
+        assert_eq!(core.projects[&key].openings.len(), 1);
+        let mut prefs = core.settings.clone();
+        prefs.codex_show_names = false;
+        apply_settings(&mut core, prefs);
+    }
     assert_eq!(stats.codex.sessions.len(), 2);
     assert!(stats.codex_all_sessions);
     assert!(!serde_json::to_string(&stats).unwrap().contains(other));
@@ -585,9 +613,49 @@ fn check_windows_card(readonly: Option<String>) {
     // Disconnect while a poll is finishing. No event for this batch may enter.
     append(&f.file, &start(&f.repo, "00000000-bbbb-4ccc-8ddd-ffffffffffff", 6000));
     let batch = f.watcher.poll(&f.home, NOW + 6010);
-    state.core.lock().settings.codex_project = None;
+    let stale = batch.events.first().unwrap().clone();
+    let stale_link = batch.connection;
+    {
+        let mut core = state.core.lock();
+        let current = core.settings.clone();
+        let mut away = current.clone();
+        away.codex_project = None;
+        apply_settings(&mut core, away);
+        apply_settings(&mut core, current);
+        assert_ne!(stale_link, core.connection);
+    }
     deliver(&state, batch);
+    assert!(EventStore::ingest_if_current(&state, stale.clone(), Some(stale_link)).unwrap().is_none());
     assert_eq!(state.core.lock().events_ingested, 4);
+    // A fresh start is accepted. Its opener is discarded when switching
+    // to a different checkout, even if the session ends while away.
+    let current = state.core.lock().connection;
+    assert!(EventStore::ingest_if_current(&state, stale.clone(), Some(current)).unwrap().is_some());
+    // A partial poll cannot prove the session is gone. A complete poll
+    // with no live session and no terminal event can retire the stale opener.
+    let empty = |complete| Batch { project: &f.repo, connection: current, complete, ..Default::default() };
+    deliver(&state, empty(false));
+    assert_eq!(state.core.lock().projects[&key].openings.len(), 1);
+    deliver(&state, empty(true));
+    assert!(state.core.lock().projects[&key].openings.is_empty());
+    let next = NormalizedEvent { id: "independent-start".into(), ..stale };
+    assert!(EventStore::ingest_if_current(&state, next, Some(current)).unwrap().is_some());
+    let mut core = state.core.lock();
+    assert_eq!(core.projects[&key].openings.len(), 1);
+    let mut away = core.settings.clone();
+    away.codex_project = Some(other.into());
+    apply_settings(&mut core, away);
+    assert!(core.projects[&key].openings.is_empty());
+}
+
+#[test]
+fn a_boundary_crossing_disconnection_cannot_use_the_commit_time_fallback() {
+    let mut live = ProjectLive::default();
+    let opening = NormalizedEvent { event_type: "turn.started".into(), emitter: EMITTER.into(), ts: 110, ..Default::default() };
+    let end = NormalizedEvent { event_type: "turn.ended".into(), emitter: EMITTER.into(), ts: 115, ..Default::default() };
+    let events = [opening, end.clone()];
+    assert_eq!(review::Opening::close(&mut live, &end, &events, Some(111)), review::Start::Disconnected);
+    assert_eq!(review::Opening::close(&mut live, &end, &events, Some(109)), review::Start::Missing);
 }
 
 #[test]
