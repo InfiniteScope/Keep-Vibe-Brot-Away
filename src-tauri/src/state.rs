@@ -314,6 +314,8 @@ fn restore_cards(core: &mut Core, dir: &Path, now: i64) {
 }
 
 fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
+    use anyhow::Context;
+
     let (mut blocked, mut core) = (HashSet::new(), Core::empty(crate::settings::load_settings(dir)?));
     let now = now_ts();
     restore_cards(&mut core, dir, now);
@@ -324,13 +326,31 @@ fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
     core.pending_batch = read_json(dir.join("batch.json")).unwrap_or_default();
     core.pending_batch.retain(BatchItem::fresh(now));
     core.decision_log = recent(dir.join("decision-log.jsonl"), crate::gate::DECISION_LOG_KEEP);
-    let (mut newest_event, mut newest_cognition) = (None, None);
-    for entry in fs::read_dir(dir.join("projects")).into_iter().flatten().flatten() {
+    // A failed listing must not look like a first launch. Check every project
+    // directory before migrating any legacy data, including errors mid-listing.
+    let projects = dir.join("projects");
+    let listing_error = || format!("无法读取项目数据目录 {}", projects.display());
+    // A dangling directory link also makes read_dir report NotFound.
+    let missing = || fs::symlink_metadata(&projects).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    let entries = match fs::read_dir(&projects) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && missing() => return Ok((core, blocked)),
+        Err(e) => return Err(e).with_context(listing_error),
+    };
+    let mut folders = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(listing_error)?;
         let (path, key) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
         if key.len() != 16 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
             log::warn!("忽略无法识别的项目数据目录 {}", path.display());
             continue;
         }
+        let metadata = fs::metadata(&path).with_context(|| format!("无法检查项目数据目录 {}", path.display()))?;
+        anyhow::ensure!(metadata.is_dir(), "项目数据路径应为目录 {}", path.display());
+        folders.push((path, key));
+    }
+    let (mut newest_event, mut newest_cognition) = (None, None);
+    for (path, key) in folders {
         let newest = |slot: &mut Option<(i64, String)>, ts| {
             when!(slot.as_ref().is_none_or(|(t, _)| ts > *t) => *slot = Some((ts, key.clone())));
         };
@@ -481,6 +501,41 @@ mod tests {
         for path in ["", "C:\\", "C:/ /demo", "//share//ROOT", " /\\\\示例/A/Ö ", " .\\..\\path"] {
             assert_eq!(normalize_project_path(path), old(path));
         }
+    }
+
+    #[test]
+    fn startup_distinguishes_a_missing_projects_folder_from_a_broken_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let (core, blocked) = load_persisted(dir.path()).unwrap();
+        assert!(core.projects.is_empty() && blocked.is_empty());
+        assert!(!projects.exists());
+        fs::write(&projects, b"preserve this file").unwrap();
+        assert!(load_persisted(dir.path()).is_err());
+        assert_eq!(fs::read(&projects).unwrap(), b"preserve this file");
+    }
+
+    #[test]
+    fn startup_checks_project_folders_before_migrating_any_legacy_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let valid = projects.join(project_key("legacy"));
+        fs::create_dir_all(&valid).unwrap();
+        for file in [store::LEGACY_WORK_UNITS_FILE, store::LEGACY_INSIGHTS_FILE] {
+            fs::write(valid.join(file), b"[]").unwrap();
+        }
+        let unexpected = projects.join("unrelated.txt");
+        fs::write(&unexpected, b"unrelated").unwrap();
+        let invalid = projects.join(project_key("broken"));
+        fs::write(&invalid, b"not a project folder").unwrap();
+        assert!(load_persisted(dir.path()).is_err());
+        assert!(!valid.join(store::COGNITION_FILE).exists());
+        assert_eq!(fs::read(&invalid).unwrap(), b"not a project folder");
+        fs::rename(&invalid, projects.join("moved-aside.txt")).unwrap();
+        let (core, blocked) = load_persisted(dir.path()).unwrap();
+        assert!(blocked.is_empty());
+        assert!(core.projects.contains_key(&project_key("legacy")));
+        assert_eq!(fs::read(unexpected).unwrap(), b"unrelated");
     }
 
     #[test]

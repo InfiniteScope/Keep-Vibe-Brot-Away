@@ -36,21 +36,23 @@ queries! { in LegacyArtifacts;
 
 type StoreResult<T> = Result<T, CognitionStoreError>;
 
+// Display is used in application logs. Keep paths, keys and source text
+// available to code inspecting the error, but out of its log message.
 #[derive(Debug, thiserror::Error)]
 pub enum CognitionStoreError {
-    #[error("{operation} cognition file {path} failed: {source}")]
+    #[error("{operation} cognition file failed ({:?})", .source.kind())]
     Io { operation: &'static str, path: PathBuf, source: io::Error },
-    #[error("{operation} cognition JSON {path} failed: {source}")]
+    #[error("{operation} cognition JSON failed ({:?}, line {}, column {})", .source.classify(), .source.line(), .source.column())]
     Json { operation: &'static str, path: PathBuf, source: serde_json::Error },
-    #[error("unsupported cognition schema {found} in {path} (supported: {supported})")]
+    #[error("unsupported cognition schema {found} (supported {supported})")]
     UnsupportedSchema { path: PathBuf, found: u32, supported: u32 },
-    #[error("cognition project key mismatch in {path} (expected {expected}, found {found})")]
+    #[error("cognition project key mismatch")]
     ProjectKeyMismatch { path: PathBuf, expected: String, found: String },
-    #[error("invalid project state in {path}")]
+    #[error("invalid project state")]
     InvalidState { path: PathBuf },
     /// 原子替换已经完成，但父目录同步失败。文件内容已是新快照，只是
     /// 断电后的目录项耐久性没有得到确认。
-    #[error("cognition snapshot {path} was replaced, but parent directory sync failed: {source}")]
+    #[error("cognition snapshot was replaced, but parent directory sync failed ({:?})", .source.kind())]
     Durability { path: PathBuf, source: io::Error },
 }
 
@@ -332,6 +334,30 @@ mod tests {
     fn snapshot(project_key: &str, suffix: &str) -> CognitionSnapshot {
         let work_unit_id = format!("wu_{suffix}");
         CognitionSnapshot::new(project_key, vec![work_unit(&work_unit_id)], vec![insight(&format!("ins_{suffix}"), &work_unit_id)])
+    }
+
+    #[test]
+    fn store_error_display_redacts_paths_project_keys_and_input() {
+        use CognitionStoreError::*;
+        let path = || PathBuf::from("dir-canary/cognition.json");
+        let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "io-canary");
+        let json = decode(&path(), "expected-canary", br#"{"schemaVersion":"json-canary"}"#).unwrap_err();
+        let io = CognitionStoreError::io("read", &path(), denied());
+        // Callers still have the original typed errors for diagnosis.
+        assert!(std::error::Error::source(&json).unwrap().to_string().contains("json-canary"));
+        assert!(std::error::Error::source(&io).unwrap().to_string().contains("io-canary"));
+        for (err, hint) in [
+            (json, "line 1"),
+            (io, "PermissionDenied"),
+            (UnsupportedSchema { path: path(), found: 99, supported: 3 }, "99"),
+            (ProjectKeyMismatch { path: path(), expected: "expected-canary".into(), found: "found-canary".into() }, "mismatch"),
+            (InvalidState { path: path() }, "invalid"),
+            (Durability { path: path(), source: denied() }, "sync"),
+        ] {
+            let message = err.to_string();
+            assert!(!message.contains("canary"));
+            assert!(message.contains(hint));
+        }
     }
 
     #[test]
