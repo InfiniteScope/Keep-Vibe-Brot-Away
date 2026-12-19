@@ -1,6 +1,6 @@
 # 工程指南
 
-> 状态：Current ｜ 受众：贡献者与维护者 ｜ 权威范围：长期工程规则、验证命令、CI 与发布 ｜ 最近核对：2026-12-18
+> 状态：Current ｜ 受众：贡献者与维护者 ｜ 权威范围：长期工程规则、验证命令、CI 与发布 ｜ 最近核对：2026-12-19
 
 ## 开始修改前
 
@@ -51,6 +51,19 @@ Windows 只构建 NSIS 安装包：
 
 ```powershell
 npm run tauri build -- --bundles nsis
+```
+
+本地联调 QQ 私聊时，在 NapCat 登录机器人号并启用 OneBot v11 正向 WebSocket。在仓库根目录执行 `npm run build`，再构建带前端资源的程序。以下命令会打开绑定页，未绑定时尝试连接本机的 3001 端口。用好友账号私发配对码并在桌面确认后，才会启用私聊。步骤见[QQ 私聊](briefings.md#qq-私聊)。
+
+```powershell
+cargo build --manifest-path src-tauri/Cargo.toml --locked --release --features tauri/custom-protocol --bin kvba
+.\src-tauri\target\release\kvba.exe --qqbot
+```
+
+若本机已有免令牌的 3001 端口服务，可单独运行下列只读测试。它只核对登录和在线状态，不配对、不发送消息。已配置令牌时直接通过界面联调，保留原有鉴权。
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::qq::tests::napcat_login_status_read_only -- --ignored --exact
 ```
 
 ### 配置模型

@@ -28,6 +28,10 @@ export interface Briefing {
     delivery: { state: "idle" | "publishing" | "queued" | "error"; until?: string; error?: string };
   };
   vault: null | { root: string; folder: string; remaining: number; error: string | null };
+  qq: null | {
+    destination: string;
+    state: { online: boolean; error: string | null; receivedAt: string | null; repliedAt: string | null };
+  };
 }
 
 type Output = { selected?: boolean; selectedCount?: number | null; next?: string | null; path: string; count: number; sample: string | null };
@@ -36,6 +40,7 @@ export type Code = { text: string; size: number; path: string };
 export interface Preview extends Preferences {
   token: string; count: number; rss: Output | null; vault: Output | null;
   pages: (Output & { repo: string; next: string | null }) | null;
+  qq: Output | null;
 }
 
 type Projects = { active: string | null; projects: Record<string, string> };
@@ -48,7 +53,7 @@ export type Proposal =
 export type Action =
   | { kind: "confirm"; token: string }
   | { kind: "revoke"; id: string }
-  | { kind: "disableRss" | "disableVault" | "disablePages" | "retry" };
+  | { kind: "disableRss" | "disableVault" | "disablePages" | "disableQq" | "retryQq" | "retry" };
 
 export const briefing = {
   projects: () => invoke<Projects>("briefing_projects"),
@@ -57,4 +62,8 @@ export const briefing = {
   preview: (key: string, proposal: Proposal) => invoke<Preview>("briefing_preview", { key, proposal }),
   apply: (key: string, action: Action) => invoke<{ password: string | null; link: Code | null }>("briefing_apply", { key, action }),
   query: (key: string, command: string | null) => invoke<string | null>("briefing_query", { key, command }),
+  qqStart: (key: string, port: number, token: string) =>
+    invoke<{ ticket: string; code: string; bot: string }>("briefing_qq", { key, action: { kind: "start", port, token } }),
+  qqPoll: (key: string, ticket: string) => invoke<Preview | null>("briefing_qq", { key, action: { kind: "poll", ticket } }),
+  qqCancel: (key: string, ticket: string) => invoke<void>("briefing_qq", { key, action: { kind: "cancel", ticket } }),
 };

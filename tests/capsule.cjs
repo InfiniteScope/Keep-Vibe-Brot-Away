@@ -680,3 +680,90 @@ test("常驻窗口处理乱序回包、保存失败、切换筛选后恢复更�
   assert.equal(await page.locator("article.pending").count(), 0);
   assert.deepEqual(errors, []);
 });
+
+for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
+  test("QQ 好友配对、项目确认、试读与解绑 · " + scheme, async t => {
+    const browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });
+    t.after(() => browser.close());
+    const errors = [];
+    const page = await openView(browser, "settings", scheme, errors);
+    await page.setViewportSize({ width, height: 600 });
+    await page.evaluate(() => {
+      const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+      const later = window.setTimeout.bind(window);
+      window.setTimeout = (callback, ms, ...args) => {
+        if (ms === 1000) window.mock.check = callback;
+        return later(callback, ms === 1000 ? 30000 : ms, ...args);
+      };
+      let qq = null, seq = 0;
+      const destination = "机器人尾号 1234 · 好友尾号 5678 · 本机端口 3001";
+      bridge.invoke = async (cmd, args) => {
+        if (cmd === "briefing_projects") return { active:"a", projects:{a:"TestProject",b:"Another"} };
+        if (cmd === "briefing_view") return { ...await prior(cmd, args), qq, preferences:{alias:args.key==="a"?"示例":"二号",learning:false,timezone:""} };
+        if (cmd === "briefing_query") return args.command ? "本机试读结果" : null;
+        if (cmd === "briefing_qq") {
+          const { kind, ticket } = args.action;
+          if (kind === "start") {
+            if (args.action.port !== 3001) throw Error("wrong local port");
+            return {ticket:"bound-" + ++seq, bot:"1234", code:"KVBA 12345678"};
+          }
+          if (kind === "cancel") { window.mock.cancelled = ticket; return; }
+          if (kind === "poll") return { token:"preview-" + ticket, alias:"示例", qq:{path:destination, count:1, sample:"示例 · 最近 1 条，1 条待确认。\n1. 2026-12-18 登录与身份验证，检查结果未知。"} };
+        }
+        if (cmd === "briefing_apply") {
+          window.mock.writes.push(args.action);
+          if (args.action.kind === "confirm") qq = { destination, state:{online:true, receivedAt:"2026-12-18T06:01:00Z", repliedAt:"2026-12-18T06:01:01Z", error:null} };
+          if (args.action.kind === "disableQq") qq = null;
+          return {};
+        }
+        return prior(cmd, args);
+      };
+    });
+    const click = name => page.getByRole("button", {name, exact:true}).click();
+    const check = async name => {
+      assert.ok(await page.locator(".bar,.scroll,.qq").evaluateAll(nodes => nodes.length === 3 && nodes.every(n=> n.scrollWidth <= n.clientWidth+1)));
+      await capture(page, scheme, "qq-"+name);
+    };
+    const code = page.getByLabel("QQ 私聊配对码");
+    await page.evaluate(() => window.mock.fire("settings:qqbot"));
+    await code.waitFor();
+    await check("pair");
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    assert.equal(await code.count(), 0);
+    await click("显示配对码");
+    await code.waitFor();
+    await page.getByLabel("选择项目").selectOption("b");
+    await page.getByRole("heading", {name:"二号"}).waitFor();
+    assert.equal(await code.count(), 0);
+    assert.equal(await page.evaluate(() => window.mock.cancelled), "bound-1");
+    await page.evaluate(() => window.mock.check());
+    assert.equal(await page.getByText("确认绑定此项目").count(), 0);
+    await page.getByLabel("选择项目").selectOption("a");
+    await click("管理渠道");
+    await click("连接 QQ 私聊");
+    await page.getByText("在本机试读").click();
+    await click("最近简报");
+    await page.getByText("本机试读结果").waitFor();
+    await page.getByLabel("访问令牌").fill("demo-access-token");
+    await click("连接 NapCat");
+    await code.waitFor();
+    assert.doesNotMatch(await page.locator(".qq").innerHTML(), /demo-access-token/);
+    await page.evaluate(() => window.mock.check());
+    await page.getByText("确认绑定此项目").waitFor();
+    assert.equal(await code.count(),0);
+    assert.deepEqual(await page.evaluate(() => window.mock.writes), []);
+    await check("confirm");
+    await click("确认绑定此项目");
+    await page.getByText("在线", {exact:true}).waitFor();
+    await page.getByText("NapCat 确认发送").waitFor();
+    await check("online");
+    await click("解绑机器人");
+    await click("取消");
+    assert.equal(await page.evaluate(() => window.mock.writes.length),1);
+    await click("解绑机器人");
+    await click("确认解绑");
+    await page.getByText("未绑定", {exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.mock.writes), [{kind:"confirm",token:"preview-bound-2"},{kind:"disableQq"}]);
+    assert.deepEqual(errors, []);
+  });
+}

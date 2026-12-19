@@ -199,8 +199,20 @@ macro_rules! commands {
 
 /// 应用入口:启用插件、初始化状态与后台服务、装配命令
 pub fn run() {
+    let mut context = tauri::generate_context!();
+    if std::env::args_os().skip(1).any(|arg| arg == "--qqbot")
+        && let Some(w) = context.config_mut().app.windows.iter_mut().find(|w| w.label == "settings")
+    {
+        w.url = tauri::WebviewUrl::App("index.html#qqbot".into());
+        w.visible = true;
+        w.center = true;
+    }
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if argv.iter().any(|arg| arg == "--qqbot") {
+                windows::settings_open(app.clone(), Some("qqbot".into()));
+                return;
+            }
             // 已有实例:唤起胶囊并提示
             when!(app.try_state::<std::sync::Arc<state::AppState>>().is_some() => windows::set_hidden(app, false));
         }))
@@ -245,7 +257,7 @@ pub fn run() {
             codex { codex_set_project }
             practice { practice_questions }
             workunit { review::review_worktree }
-            briefing { briefing_projects, briefing_view, briefing_preview, briefing_apply, briefing_pair, briefing_query }
+            briefing { briefing_projects, briefing_view, briefing_preview, briefing_apply, briefing_pair, briefing_query, briefing_qq }
             queue { queue_listen, queue_mark_read, queue_answer, queue_dismiss, queue_mute_theme }
             gate { gate_tick, decision_log_list }
             state { history_list, endpoint_info, facts_get, stats_info }
@@ -254,6 +266,6 @@ pub fn run() {
             llm { budget::budget_info, llm_test_connection }
             tray { quit_app }
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("KVBA 启动失败");
 }

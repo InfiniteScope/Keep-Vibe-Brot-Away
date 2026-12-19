@@ -1,14 +1,23 @@
-//! On-demand command interpreter. Only the settings-window simulator is wired.
-//! A future platform adapter must verify the sender before constructing Identity.
-use super::{Book, BriefItem, Mark, Time, model::today};
+//! Local preview and the loopback OneBot client use separate, project-bound catalogues.
+mod gateway;
+mod onebot;
+mod pairing;
+#[cfg(test)]
+mod tests;
 
-const REFRESH: &str = "目录已过期，请重新发送「今日简报」或「待确认」。";
-const HELP: &str = "可用指令：今日简报、下一页、详情 N、待确认、帮助。";
+use super::*;
+pub(super) use gateway::Bot;
+pub(crate) use pairing::PairAction;
+pub(super) use pairing::{Channel, Pending};
+
+const REFRESH: &str = "目录已过期，请重新发送「今日简报」「最近简报」或「待确认」。";
+const HELP: &str =
+    "今日简报 · 查看今天的变化\n最近简报 · 查看最近 10 条\n待确认 · 筛出今天待核对的条目\n下一页 · 继续浏览\n详情 1 · 查看第 1 条的依据和建议";
 const PAGE: usize = 3;
 
 records! {value
     pub(super) struct Identity { pub application: String, pub sender: String, pub conversation: String, pub private: bool }
-    struct Catalogue { created: Time, list: Vec<Mark>, offset: usize, pending_only: bool }
+    struct Catalogue { created: Time, list: Vec<Mark>, offset: usize, pending_only: bool, recent: bool }
     pub(super) struct Session { identity: Identity, key: String, directory: Option<Catalogue> }
 }
 
@@ -30,10 +39,15 @@ impl Session {
         return_if!(command == "帮助", Some(HELP.into()));
         let (pending_only, detail) = (command == "待确认", command.strip_prefix("详情 ").filter(|s| s.bytes().all(|n| n.is_ascii_digit())));
         let index = detail.and_then(|s| s.parse::<usize>().ok()?.checked_sub(1));
-        if command == "今日简报" || pending_only {
-            let latest = today(&book.items, now, book.preferences.zone());
-            let list = latest.into_iter().filter(|i| book.enabled(i) && (!pending_only || i.pending())).map(BriefItem::mark).collect();
-            self.directory = Some(Catalogue { created: now, list, offset: 0, pending_only });
+        let recent = command == "最近简报";
+        if command == "今日简报" || pending_only || recent {
+            let list = if recent {
+                book.visible().sorted_by_key(|i| Reverse(i.updated_at)).take(10).map(BriefItem::mark).collect()
+            } else {
+                let latest = model::today(&book.items, now, book.preferences.zone());
+                latest.into_iter().filter(|i| book.enabled(i) && (!pending_only || i.pending())).map(BriefItem::mark).collect()
+            };
+            self.directory = Some(Catalogue { created: now, list, offset: 0, pending_only, recent });
         } else {
             return_if!(command != "下一页" && index.is_none(), None);
         }
@@ -52,9 +66,14 @@ impl Session {
         let Some(entries) = catalogue.list.iter().map(resolve).collect::<Option<Vec<_>>>() else { return Some(REFRESH.into()) };
         let (total, pending) = (entries.len(), entries.iter().filter(|i| i.pending()).count());
         let counts = if catalogue.pending_only { format!("{total} 条待确认") } else { format!("{total} 条，{pending} 条待确认") };
-        let mut text = format!("{} · 今天有 {counts}。", book.preferences.alias);
+        let period = if catalogue.recent { "最近" } else { "今天有" };
+        let mut text = format!("{} · {period} {counts}。", book.preferences.alias);
+        if total == 0 && !catalogue.recent && book.visible().next().is_some() {
+            text.push_str("\n回复「最近简报」查看最近 10 条。");
+        }
         for (index, item) in entries.iter().enumerate().skip(catalogue.offset).take(PAGE) {
-            text.push_str(&format!("\n{}. {}，检查结果{}。", index + 1, item.reading().title, item.verification.labels().1));
+            let date = if catalogue.recent { format!("{} ", model::day(item.updated_at, book.preferences.zone())) } else { String::new() };
+            text.push_str(&format!("\n{}. {date}{}，检查结果{}。", index + 1, item.reading().title, item.verification.labels().1));
         }
         return_if!(total == 0, Some(text));
         text.push_str(&format!("\n回复「详情 {}」查看依据和建议。", catalogue.offset + 1));

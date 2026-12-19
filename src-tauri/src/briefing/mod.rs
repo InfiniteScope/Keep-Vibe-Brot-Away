@@ -55,6 +55,7 @@ records! { derive(PartialEq, Eq)
         version: u32, key: String, preferences: Preferences, items: Vec<BriefItem>,
         #[serde(skip)] mobile: Vec<mobile::Edition>, rss: Option<rss::Feed>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pages: Option<pages::Channel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] qq: Option<qq::Channel>,
         vault: Option<Binding>,
         // Highest committed revision by stable destination and brief_id.
         exported: BTreeMap<String, BTreeMap<String, u32>>,
@@ -79,7 +80,11 @@ impl Book {
         let entries = || self.items.iter().all(|i| belongs(i) && i.brief_id.strip_prefix("brief-").is_some_and(valid_id));
         let identity = self.version == 1 && self.key == key && self.preferences.validate().is_ok();
         let feeds = || self.rss.as_ref().is_none_or(rss::Feed::valid) && self.pages.as_ref().is_none_or(pages::Channel::valid);
-        identity && feeds() && self.vault.as_ref().is_none_or(|v| v.target.validate() && hex(&v.generation, 32)) && entries()
+        identity
+            && feeds()
+            && self.qq.as_ref().is_none_or(qq::Channel::valid)
+            && self.vault.as_ref().is_none_or(|v| v.target.validate() && hex(&v.generation, 32))
+            && entries()
     }
 
     queries! {
@@ -117,6 +122,7 @@ records! { runtime struct Project {
     export_error: Mutex<Option<&'static str>>, preview: Mutex<Option<desktop::Preview>>,
     // In-memory receipt per active credential. No URL, address or client identity.
     simulation: Mutex<Option<qq::Session>>, fetched: Mutex<BTreeMap<String, model::Time>>,
+    pairing: Mutex<Option<qq::Pending>>, bot: qq::Bot,
     publisher: pages::Publisher, holds: Mutex<BTreeMap<String, (i64, i64)>>,
 } }
 
@@ -217,6 +223,7 @@ impl Project {
 
 records! { runtime pub(crate) struct Briefings {
     projects: RwLock<BTreeMap<String, Arc<Project>>>, listener: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    qq_grant: Mutex<()>,
 } }
 
 impl Briefings {
@@ -246,6 +253,7 @@ impl Briefings {
     }
 
     fn sync_channels(self: &Arc<Self>, project: &Arc<Project>) {
+        project.bot.schedule(project, false);
         let _ = self.sync_listener().inspect_err(|_| log::warn!("briefing target=rss error=bind"));
         project.schedule_export();
     }

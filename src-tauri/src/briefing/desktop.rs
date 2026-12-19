@@ -53,6 +53,7 @@ impl Project {
             "selected":plan.ready.into_iter().map(selected).collect_vec(), "next":plan.next,
             "address":rss::ADDRESS, "rss":rss, "vault":vault,
             "pages":book.pages.as_ref().map(|channel| self.publisher.status(channel)),
+            "qq":book.qq.as_ref().map(|channel| self.bot.status(channel)),
         }))
     }
 }
@@ -62,9 +63,11 @@ records! { actions
         Preferences { preferences: Preferences }, Rss,
         ReaderLink { origin: String, #[serde(default)] selected: bool },
         Pages { repo: String }, Vault { root: PathBuf, folder: String },
+        // Only a matching private pairing message can construct this proposal.
+        #[serde(skip)] Qq { channel: qq::Channel },
     }
     pub(crate) enum Action {
-        Confirm { token: String }, Revoke { id: String }, DisableRss, DisablePages, DisableVault, Retry,
+        Confirm { token: String }, Revoke { id: String }, DisableRss, DisablePages, DisableVault, DisableQq, RetryQq, Retry,
     }
 }
 
@@ -90,6 +93,10 @@ impl Project {
             }
             Proposal::Vault { root, folder } => {
                 next.vault = Some(Binding { target: vault::Target { root, folder }.authorize()?, generation: nonce() });
+            }
+            Proposal::Qq { channel } => {
+                reject_if!(next.qq.is_some(), "请先解绑当前项目的 QQ 机器人。");
+                next.qq = Some(channel);
             }
         }
         when!(issue.is_some() => next.rss.get_or_insert_with(rss::Feed::new));
@@ -120,6 +127,7 @@ impl Project {
         });
         let response = json!({"token":token, "alias":alias, "rss":rss, "vault":vault,
             "pages":next.pages.as_ref().map(|channel| channel.preview(&plan)),
+            "qq":next.qq.as_ref().map(|channel| channel.preview(&next)),
             "count":next.visible().count(), "learning":next.preferences.learning, "timezone":next.preferences.timezone});
         *self.preview.lock() = Some(Preview { token, when: Instant::now(), original: book, next, issue });
         Ok(response)
@@ -147,12 +155,50 @@ impl Project {
             Action::DisableRss => next.to_mut().rss = None,
             Action::DisablePages => next.to_mut().pages = None,
             Action::DisableVault => next.to_mut().vault = None,
-            Action::Retry => return Ok(None),
+            Action::DisableQq => next.to_mut().qq = None,
+            Action::Retry | Action::RetryQq => return Ok(None),
         }
         self.save(next.into_owned())?;
         *self.simulation.lock() = None;
         Ok(issued)
     }
+}
+
+impl Briefings {
+    pub(super) fn apply_channel(&self, project: &Arc<Project>, action: Action) -> Result<Option<Issued>> {
+        // The same QQ bot must never answer one private message for two projects.
+        let _guard = matches!(action, Action::Confirm { .. }).then(|| self.qq_grant.lock());
+        if let Action::Confirm { token } = &action {
+            let app = project
+                .preview
+                .lock()
+                .as_ref()
+                .filter(|p| &p.token == token && p.original.qq.is_none())
+                .and_then(|p| p.next.qq.as_ref())
+                .map(|c| c.app.clone());
+            if let Some(app) = app {
+                let claimed = |p: Arc<Project>| p.key != project.key && p.view().is_some_and(|b| b.qq.as_ref().is_some_and(|q| q.app == app));
+                reject_if!(self.projects().into_iter().any(claimed), "该 QQ 机器人已绑定其他项目，请在那里解绑后重试。");
+            }
+        }
+        let retry = matches!(action, Action::RetryQq);
+        let issued = project.apply(action)?;
+        if retry {
+            project.bot.schedule(project, true);
+        }
+        Ok(issued)
+    }
+}
+
+fn selected_project(window: &tauri::WebviewWindow, state: &App<'_>, key: &str) -> Result<Arc<Project>> {
+    settings_only(window)?;
+    reject_if!(!state.core.lock().projects.contains_key(key), "未找到项目。");
+    state.briefings.project(key, state.data_dir.join("projects").join(key))
+}
+
+#[tauri::command]
+pub(crate) async fn briefing_qq(window: tauri::WebviewWindow, state: App<'_>, key: String, action: qq::PairAction) -> Result<Value> {
+    selected_project(&window, &state, &key)?.pair_qq(action).await
 }
 
 // Each project-scoped command has exactly the same authorization and thread boundary.
@@ -161,9 +207,7 @@ macro_rules! project_commands {
     ($($cmd:ident($p:ident, $service:ident $(, $arg:ident: $ty:ty)*) -> $result:ty $body:block)+) => {$(
         #[tauri::command]
         pub(crate) async fn $cmd(window: tauri::WebviewWindow, state: App<'_>, key: String, $($arg: $ty,)*) -> Result<$result> {
-            settings_only(&window)?;
-            reject_if!(!state.core.lock().projects.contains_key(&key), "未找到项目。");
-            let $p = state.briefings.project(&key, state.data_dir.join("projects").join(&key))?;
+            let $p = selected_project(&window, &state, &key)?;
             let $service = state.briefings.clone();
             spawn_blocking(move || $body).await.map_err(|_| UNAVAILABLE)?
         }
@@ -189,7 +233,7 @@ project_commands! {
     }
 
     briefing_apply(p, service, action: Action) -> Value {
-        let issued = p.apply(action)?;
+        let issued = service.apply_channel(&p, action)?;
         service.sync_channels(&p);
         Ok(issued.map(|value| json!(value)).unwrap_or_else(|| json!({"password":null,"link":null})))
     }

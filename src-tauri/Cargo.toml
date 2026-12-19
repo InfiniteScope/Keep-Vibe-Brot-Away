@@ -23,6 +23,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.29"
 tokio-util = {version = "0.7", features = ["io", "codec"] }
 axum = "0.8"
 reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
