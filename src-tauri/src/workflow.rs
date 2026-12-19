@@ -28,17 +28,6 @@ pub(crate) fn schedule_boundary(state: &Arc<AppState>, live: &mut ProjectLive, e
     });
 }
 
-impl ProjectLive {
-    fn record(&mut self, unit: &WorkUnit, findings: &[Insight]) -> bool {
-        return_if!(self.work_units.iter().any(|u| u.id == unit.id), false);
-        push_recent(&mut self.work_units, unit.clone(), workunit::WORKUNIT_KEEP);
-        for i in findings {
-            when!(!self.insights.iter().any(|old| old.id == i.id) => push_recent(&mut self.insights, i.clone(), crate::insight::INSIGHT_KEEP));
-        }
-        true
-    }
-}
-
 async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, local: bool) {
     let CompletedWorkUnit { project_path: path, boundary_event_id, source_events, work_unit: mut unit } = turn;
     let (key, connected) = (project_key(&path), |c: &Core| !local || c.settings.codex_project.as_deref() == Some(&path));
@@ -78,7 +67,7 @@ async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, local
         let live = core.projects.entry(key.clone()).or_default();
         return_if!(!live.record(&unit, &insights));
         let blocked = state.cognition_blocked.contains(&key);
-        (!blocked).then(|| store::CognitionSnapshot::new(&key, live.work_units.clone().into(), live.insights.clone().into()))
+        (!blocked).then(|| live.snapshot(&key))
     };
     if let Some(snapshot) = snapshot {
         let dir = state.project_dir(&path);

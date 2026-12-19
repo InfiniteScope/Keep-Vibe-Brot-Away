@@ -40,7 +40,7 @@ const filters = computed(() => {
   }));
   const local = (data?.items ?? []).map(i => ({
     ...i, time: i.date + (i.revision > 1 ? " · r" + i.revision : ""),
-    label: (i.learning ? "学习" : i.pending ? "待核对" : "动态") + " · 检查结果" + verification[i.verification],
+    label: (i.learning ? "学习" : i.pending ? "待核对" : "动态") + (i.rechecked ? " · 后续已复查通过" : " · 检查结果" + verification[i.verification]),
   }));
   const recent = local.filter(i => !i.learning), today = recent.filter(i => i.date === data?.today);
   const tab = (name: string, rows: typeof local | typeof selected, empty: string, count = false) =>

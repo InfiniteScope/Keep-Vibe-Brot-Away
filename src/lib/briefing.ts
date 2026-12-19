@@ -6,7 +6,7 @@ interface Reading { title: string; summary: string; impact: string; nextAction: 
 
 export interface Entry {
   id: string; revision: number; correctionOf: string | null;
-  updatedAt: string; date: string; learning: boolean; pending: boolean; verification: "unknown" | "passed" | "failed";
+  updatedAt: string; date: string; learning: boolean; pending: boolean; rechecked?: boolean; verification: "unknown" | "passed" | "failed";
   sources: string[]; reading: Reading;
 }
 

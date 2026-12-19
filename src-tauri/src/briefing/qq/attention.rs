@@ -59,7 +59,7 @@ impl Row<'_> {
     fn rank(self) -> u8 {
         match self {
             Self::Probe(q) if !q.learning => q.focus.rank,
-            Self::Brief(i) if i.verification == Verification::Failed || i.risk >= RiskLevel::P1 => 0,
+            Self::Brief(i) if i.verification == Verification::Failed && !i.rechecked || i.risk >= RiskLevel::P1 => 0,
             Self::Brief(i) if !i.learning => 30,
             _ => 40,
         }
@@ -95,6 +95,7 @@ impl Row<'_> {
 
     pub(super) fn title(self) -> String {
         match self {
+            Self::Brief(i) if i.rechecked => format!("{}，已复查。", i.feed_reading().title),
             Self::Brief(i) => format!("{}，检查结果{}。", i.feed_reading().title, i.verification.labels().1),
             Self::Probe(q) => q.focus.question.clone(),
         }

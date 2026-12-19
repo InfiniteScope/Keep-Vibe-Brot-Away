@@ -11,6 +11,7 @@ mod rss;
 mod vault;
 
 pub(crate) use desktop::*;
+pub(crate) use model::check_brief_id;
 pub(crate) use recovery::{last_committed, recover};
 
 use crate::cognition_store::{self, CognitionSnapshot};

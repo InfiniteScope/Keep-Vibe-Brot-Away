@@ -57,6 +57,7 @@ pub struct ProjectLive {
     pub events: VecDeque<NormalizedEvent>, pub opener_session: Option<String>,
     pub facts: Option<Facts>, pub(crate) memory: crate::memory::Refresh,
     pub work_units: VecDeque<WorkUnit>, pub insights: VecDeque<Insight>,
+    pub(crate) project: ProjectState,
     /// Preserve completion order within a project. Other projects run independently.
     pub(crate) completion: Option<tokio::sync::oneshot::Receiver<()>>,
 } }
@@ -256,7 +257,7 @@ fn recent<T: serde::de::DeserializeOwned>(path: PathBuf, limit: usize) -> VecDeq
 }
 
 fn load_cognition(dir: &Path, key: &str) -> Result<Option<store::CognitionSnapshot>, store::CognitionStoreError> {
-    return_if!(let Some(snapshot) = store::load(dir,key)?, Ok(Some(snapshot)));
+    return_if!(let Some(snapshot) = store::restore(dir,key)?, Ok(Some(snapshot)));
     let Some(legacy) = store::load_legacy(dir)? else { return Ok(None) };
     let (complete, snapshot) = (legacy.is_complete(), legacy.into_snapshot(key.to_owned()));
     match complete.then(|| store::save(dir, key, &snapshot)) {
@@ -316,8 +317,7 @@ fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
         });
         if let Some(s) = snapshot {
             newest(&mut newest_cognition, s.saved_at);
-            live.work_units = tail(s.work_units, crate::workunit::WORKUNIT_KEEP);
-            live.insights = tail(s.insights, crate::insight::INSIGHT_KEEP);
+            live.restore_snapshot(s);
         } else if live.events.is_empty() && live.facts.is_none() {
             continue;
         }
@@ -327,8 +327,18 @@ fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
     Ok((core, blocked))
 }
 
-fn tail<T>(mut data: Vec<T>, keep: usize) -> VecDeque<T> {
-    data.split_off(data.len().saturating_sub(keep)).into()
+impl ProjectLive {
+    pub(crate) fn restore_snapshot(&mut self, mut s: store::CognitionSnapshot) {
+        s.work_units.sort_by_key(|u| (u.end_at, u.start_at));
+        self.project = s.project;
+        let excess = s.work_units.len().saturating_sub(workunit::WORKUNIT_KEEP);
+        for unit in &s.work_units[..excess] {
+            self.project.retire(unit);
+        }
+        self.work_units = s.work_units.into_iter().skip(excess).collect();
+        let excess = s.insights.len().saturating_sub(insight::INSIGHT_KEEP);
+        self.insights = s.insights.into_iter().skip(excess).collect();
+    }
 }
 
 fn select_active_project(event: Option<(i64, String)>, saved: Option<(i64, String)>) -> Option<String> {

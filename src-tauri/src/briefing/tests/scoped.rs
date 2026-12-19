@@ -55,6 +55,90 @@ const WEB: &str = "C:/repo/private_web";
 const DESKTOP: &str = "C:/repo/desktop";
 
 #[test]
+fn unresolved_checks_outlive_the_window_and_recheck_without_a_new_alert() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut live = ProjectLive::default();
+    let mut service = Briefings::default();
+    let mut original = None;
+    let now = Time::from_timestamp(WHEN + 31 * 86400, 0).unwrap();
+    for n in 1..=204 {
+        let runs: &[(&str, &str, i32)] = match n {
+            1 => &[(WEB, "npm test", 1)],
+            102 => &[(DESKTOP, "npm test", 0)],
+            103 => &[(WEB, "npm test", 0)],
+            _ => &[],
+        };
+        let mut u = turn(n, runs);
+        u.change_set = ChangeSet::default();
+        assert!(live.record(&u, &[]));
+        if ![1, 100, 101, 102, 103, 204].contains(&n) {
+            continue;
+        }
+        let snapshot = live.snapshot(KEY);
+        assert!(snapshot.work_units.len() <= workunit::WORKUNIT_KEEP);
+        let p = project_for(&service, &dir, &snapshot);
+        let book = p.view().unwrap();
+        let plan = p.plan(&book, now);
+        if n == 101 {
+            let archived = serde_json::to_string(&snapshot.project).unwrap();
+            for word in [WEB, DESKTOP, "npm test", "same-session", "tool-1-0", "src/example"] {
+                assert!(!archived.contains(word));
+            }
+            live = ProjectLive::default();
+            let restored = cognition_store::restore(&dir.path().join(KEY), KEY).unwrap().unwrap();
+            live.restore_snapshot(restored);
+            service = Briefings::default();
+            assert!(!live.record(&turn(1, &[(WEB, "npm test", 1)]), &[]));
+            assert_eq!(live.project.revision, 101);
+        }
+        let active = plan.ready.iter().filter(|e| e.urgent()).collect_vec();
+        if n < 103 {
+            assert_eq!(active.len(), 1, "round {n}");
+            assert_eq!(original.get_or_insert_with(|| active[0].id.clone()), &active[0].id);
+            assert!(book.items.iter().any(|item| item.verification == Verification::Failed));
+        } else {
+            assert!(active.is_empty());
+            if n == 103 {
+                assert!(plan.ready.iter().any(|e| Some(&e.id) == original.as_ref() && e.category == "已复查"));
+            }
+        }
+    }
+}
+
+#[test]
+fn pending_survives_fifty_newer_digests_and_old_retransmissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut live = ProjectLive::default();
+    assert!(live.record(&turn(1, &[(WEB, "npm test", 1), (DESKTOP, "npm test", 2)]), &[]));
+    assert!(live.record(&turn(2, &[(DESKTOP, "npm test", 0)]), &[]));
+    for n in 3..110 {
+        let u = super::mobile::changed(n as usize, WHEN + n * 3600, crate::workunit::review::Kind::Action);
+        assert!(live.record(&u, &[]));
+    }
+    let snapshot = live.snapshot(KEY);
+    assert_eq!(snapshot.project.checks.groups[0].open.len(), 1);
+    assert_eq!(snapshot.project.checks.passed.len(), 1);
+    let p = project_for(&Briefings::default(), &dir, &snapshot);
+    let book = p.view().unwrap();
+    let read = p.plan(&book, Time::from_timestamp(WHEN + 120 * 3600, 0).unwrap());
+    assert_eq!(read.ready.len(), 50);
+    assert_eq!(read.ready.iter().filter(|e| e.urgent()).count(), 1);
+    assert!(read.xml("KVBA").contains("还有 1 项待复查"));
+    // Replaying the original event after its successful recheck has retired
+    // must not create a second failure.
+    assert!(!live.record(&turn(1, &[(DESKTOP, "npm test", 1)]), &[]));
+    assert!(live.record(&turn(112, &[(WEB, "npm test", 0)]), &[]));
+    assert!(live.record(&turn(111, &[(WEB, "npm test", 1)]), &[]));
+    assert!(live.snapshot(KEY).unresolved().groups.is_empty());
+    let again = turn(113, &[(WEB, "npm test", 1)]);
+    assert!(live.record(&again, &[]));
+    assert!(!live.record(&again, &[]));
+    let now = live.snapshot(KEY).unresolved();
+    assert_eq!(now.groups.len(), 1);
+    assert_eq!(now.groups[0].unit, again.id);
+}
+
+#[test]
 fn same_turn_keeps_evidence_for_both_directories() {
     let u = turn(1, &[(WEB, "npm test", 1), (DESKTOP, "npm test", 0)]);
     assert_eq!(u.checks().count(), 2);
@@ -74,7 +158,12 @@ fn only_an_equivalent_check_in_the_original_directory_closes_the_alert() {
         let xml = selected(vec![failed.clone(), other]);
         assert!(xml.contains("待确认") && !xml.contains("复查通过"), "{xml}");
     }
-    let xml = selected(vec![failed, turn(2, &[(DESKTOP, "npm test", 0)]), turn(3, &[("C:/repo/private_web/", "npm test", 0)])]);
+    let rerun = vec![failed, turn(2, &[(DESKTOP, "npm test", 0)]), turn(3, &[("C:/repo/private_web/", "npm test", 0)])];
+    let local = model::rebuild(&snap(rerun.clone()), &[], None);
+    let original = local.iter().find(|i| i.verification == Verification::Failed).unwrap();
+    assert!(original.rechecked && !original.pending());
+    assert!(original.description().contains("复查通过"));
+    let xml = selected(rerun);
     assert!(xml.contains("已复查") && !xml.contains("待确认"), "{xml}");
 }
 

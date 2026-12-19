@@ -141,6 +141,7 @@ mod prelude {
         memory::Facts,
         process::{capture, quiet},
         project,
+        project_state::ProjectState,
         queue::{self, Card, CooldownMap, MAX_PENDING},
         settings::{Settings, adjust, settings_get},
         state::{App, AppState, BatchItem, Core, ProjectLive, emit, now_ts, project_key, push_recent, read_json, write_log},
@@ -184,6 +185,7 @@ pub mod memory;
 mod practice;
 mod process;
 mod project;
+mod project_state;
 pub mod queue;
 pub mod settings;
 pub mod state;

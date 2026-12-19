@@ -74,19 +74,29 @@ queries! { in Focus;
     };
 }
 
+fn brief_id(unit: &WorkUnit, category: Topic) -> String {
+    let seed = serde_json::to_vec(&(&unit.project_id, &unit.session_id, &unit.id, category)).unwrap();
+    format!("brief-{}", short_id(seed, 24))
+}
+
+/// Preserve the existing feed GUID when the original file evidence ages out.
+pub(crate) fn check_brief_id(u: &WorkUnit) -> String {
+    let category = gather(u, std::iter::empty()).into_iter().find(|(_, g)| !g.checks.is_empty()).map_or(Topic::Checks, |(t, _)| t);
+    brief_id(u, category)
+}
+
 // Keep the narrow projection on disk as well. On startup we reconstruct it
 // from cognition.json before making any channel available.
 records! { projection #[derive(Debug, PartialEq, Eq)] pub(super) struct BriefItem
     from WorkUnit::draft(&self, category: Topic, evidence: Evidence<'_>, time: Time, zone: Option<Tz>) {
         let Evidence { files, events, insights, risk, signals, observation, checks: statuses } = evidence;
-        let seed = serde_json::to_vec(&(&self.project_id, &self.session_id, &self.id, category)).unwrap();
         let selected = self.change_set.files.iter().filter(|f| files.contains(f.path.as_str()));
         let stats: BTreeMap<_, _> = selected.map(|f| (&f.path, (f.additions, f.deletions, f.hunks))).collect();
         let hash = blake3::hash(&serde_json::to_vec(&(&stats, events, &statuses)).unwrap());
         let (additions, deletions, unmeasured) = crate::workunit::line_totals(stats.values().map(|&(a, d, _)| (a, d)));
         let source_refs = std::iter::once(self.id.clone()).chain(insights.into_iter().map(str::to_owned)).collect();
     } {
-        pub brief_id: String = format!("brief-{}", short_id(seed, 24)), pub project_id: String = self.project_id.clone(),
+        pub brief_id: String = brief_id(self,category), pub project_id: String = self.project_id.clone(),
         pub revision: u32 = 1, pub published_at: Time = time, pub updated_at: Time = time, pub archive_day: NaiveDate = day(time, zone),
         pub source_refs: Vec<String>, pub verification: Verification = verification(&statuses), pub category: Topic,
         #[serde(default, skip_serializing_if = "Option::is_none")] observation: Option<Observation>,
@@ -96,6 +106,8 @@ records! { projection #[derive(Debug, PartialEq, Eq)] pub(super) struct BriefIte
         focus: BTreeSet<Focus> = files.iter().filter_map(|f| Focus::of(f)).collect(), checks: usize = statuses.len(),
         pub(super) risk: RiskLevel, pub(super) signals: BTreeSet<RiskSignal>,
         evidence_hash: String = hash.to_hex().to_string(), pub correction_of: Option<String> = None,
+        #[serde(default,skip_serializing_if="std::ops::Not::not")] retained:bool=false,
+        #[serde(default,skip_serializing_if="std::ops::Not::not")] pub rechecked:bool=false,
     }
 }
 
@@ -104,14 +116,45 @@ records! { view derive(Clone, PartialEq, Eq, Debug) pub(super) struct Reading {
 } }
 
 impl BriefItem {
+    fn retained(key: &str, g: &crate::project_state::checks::OpenFailure, zone: Option<Tz>) -> Option<Self> {
+        let time = Time::from_timestamp(g.at, 0)?;
+        let evidence_hash = short_id(serde_json::to_vec(&g.open).ok()?, 64);
+        Some(Self {
+            brief_id: g.brief_id.clone(),
+            project_id: format!("proj_{key}"),
+            category: Topic::Checks,
+            published_at: time,
+            updated_at: time,
+            revision: 1,
+            archive_day: day(time, zone),
+            source_refs: vec![g.unit.clone()],
+            verification: Verification::Failed,
+            observation: None,
+            learning: false,
+            scope: ChangeScope::Unavailable,
+            files: 0,
+            additions: 0,
+            deletions: 0,
+            unmeasured: 0,
+            focus: BTreeSet::new(),
+            checks: g.open.len(),
+            risk: RiskLevel::P2,
+            signals: BTreeSet::new(),
+            evidence_hash,
+            correction_of: None,
+            retained: true,
+            rechecked: false,
+        })
+    }
     queries! {
         pub pending(&self) -> bool = !self.learning && (matches!(self.category, Topic::Risk | Topic::Configuration)
-            || self.verification == Verification::Failed
+            || self.verification == Verification::Failed && !self.rechecked
             || self.verification == Verification::Unknown && self.category != Topic::Documentation);
         pub reading(&self) -> Reading = self.compose(false);
         // RSS and QQ keep the check status separate and file counts out of the headline.
         pub feed_reading(&self) -> Reading = self.compose(true);
         pub check_sentence(&self) -> &'static str = match self.verification {
+            Verification::Failed if self.rechecked => "当时有失败记录，后来已在相同范围复查通过。",
             Verification::Failed => "引用的检查中有失败记录。",
             Verification::Passed => "仅引用的检查已通过。",
             Verification::Unknown if self.checks > 0 => "记录到测试命令，结果未知。",
@@ -128,6 +171,9 @@ impl BriefItem {
                 (format!("待核对 · {signals}"), "适配器在事件中标记了这些信号。".into(), "事件标记")
             }
             Topic::Risk => (subject.to_string(), "事件记录带有需要复核的标记。".into(), "事件标记"),
+            Topic::Checks if self.retained => {
+                ("早期检查仍待复查".into(), format!("仍有 {} 项失败未见对应的通过记录。", self.checks), "保留的检查摘要，原回合已移出近期记录")
+            }
             Topic::Checks => (subject.to_string(), format!("本次记录涉及 {} 项检查。", self.checks), "命令记录"),
             _ => {
                 let (verb, scope) = match self.scope {
@@ -153,6 +199,7 @@ impl BriefItem {
         let (title, mut evidence_summary) = (format!("{learning}{correction}{title}"), evidence.to_owned());
         when!(self.checks > 0 && self.category != Topic::Checks => evidence_summary.push_str(&format!(" · 同一工作单元的 {} 项检查", self.checks)));
         let next_action = match self.verification {
+            Verification::Failed if self.rechecked => "复查只覆盖对应检查，后续改动需另行核对。",
             Verification::Failed => "先查看失败用例或命令的首条报错。",
             Verification::Unknown if self.checks > 0 => "先核对对应的测试报告，再判断影响。",
             _ => action,
@@ -260,10 +307,8 @@ fn gather<'a>(unit: &'a WorkUnit, insights: impl Iterator<Item = &'a Insight>) -
 }
 
 pub(super) fn units(snapshot: &CognitionSnapshot) -> impl Iterator<Item = (&WorkUnit, Time)> {
-    let project = format!("proj_{}", snapshot.project_key);
     snapshot.work_units.iter().filter_map(move |u| {
-        return_if!(u.project_id != project || !source(&u.id, "wu_") || u.session_id.is_empty(), None);
-        return_if!(!(0..=253402214399).contains(&u.end_at), None);
+        return_if!(!crate::project_state::checks::eligible(u, &snapshot.project_key), None);
         Some((u, Time::from_timestamp(u.end_at, 0)?))
     })
 }
@@ -280,13 +325,22 @@ pub(super) fn rebuild(snapshot: &CognitionSnapshot, old: &[BriefItem], zone: Opt
         gather(u, related.get(&u.id).into_iter().flatten().copied()).into_iter().map(move |(k, v)| u.draft(k, v, at, zone))
     });
     let stamp = |i: &BriefItem| (i.revision, i.published_at, i.archive_day);
-    for mut item in drafts {
+    let current = snapshot.unresolved();
+    let rechecked = snapshot.rechecked();
+    let retained = current
+        .groups
+        .iter()
+        .filter(|g| !snapshot.work_units.iter().any(|u| u.id == g.unit))
+        .filter_map(|g| BriefItem::retained(&snapshot.project_key, g, zone));
+    for mut item in drafts.chain(retained) {
+        item.rechecked =
+            item.verification == Verification::Failed && item.source_refs.first().is_some_and(|id| rechecked.contains(id.as_str()));
         if let Some(&prior) = previous.get(&item.brief_id) {
             (item.revision, item.published_at, item.archive_day) = stamp(prior);
             item.updated_at = prior.updated_at;
             let changed = &item != prior;
             item.revision = prior.revision.saturating_add(u32::from(changed));
-            when!(changed => item.updated_at = saved.unwrap_or(item.updated_at).max(item.updated_at));
+            when!(changed && !item.retained => item.updated_at = saved.unwrap_or(item.updated_at).max(item.updated_at));
             let correction = item.verification != prior.verification
                 && (prior.verification != Verification::Unknown || item.verification == Verification::Failed);
             let last = corrections.get(&item.brief_id);

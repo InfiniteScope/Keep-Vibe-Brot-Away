@@ -522,6 +522,7 @@ async fn rss_real_http_authorization_caching_isolation_and_offline_vault() {
     assert_eq!(feed.published.len(), 50);
     let mut snapshot = snap(vec![unit(1, "hidden.rs")]);
     snapshot.project_key = "abcdef0123456789".into();
+    snapshot.project.key = snapshot.project_key.clone();
     snapshot.work_units[0].project_id = format!("proj_{}", snapshot.project_key);
     let other = project_for(&service, &dir, &snapshot);
     let other_password = confirm(&other, Proposal::Rss).unwrap();

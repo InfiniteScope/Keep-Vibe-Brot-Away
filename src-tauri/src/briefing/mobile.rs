@@ -1,6 +1,7 @@
 //! Phone editions use checked facts, not the list of touched files. This view
 //! is rebuilt from cognition on startup. Never serialize user text into it.
 use super::*;
+use crate::project_state::checks::{CheckSet, OpenFailure, session_id};
 use model::{observations, units};
 use review::Kind;
 use workunit::CheckKey;
@@ -15,9 +16,11 @@ queries! { in Reading;
         Self { title, summary: summary.into(), impact: "", next_action: action.into(), evidence_summary: basis.into() };
 }
 
+fn edition_id(project: &str, unit: &str, key: &str) -> String {
+    format!("brief-{}", short_id(format!("{project}|{unit}|{key}"), 24))
+}
 fn entry(u: &WorkUnit, key: &str, when: i64, reading: Reading) -> Edition {
-    let hash = short_id(format!("{}|{}|{key}", u.project_id, u.id), 24);
-    let (id, unit, session) = (format!("brief-{hash}"), u.id.clone(), u.activity_key());
+    let (id, unit, session) = (edition_id(&u.project_id, &u.id, key), u.id.clone(), u.activity_key());
     let due = Time::from_timestamp(when, 0).unwrap();
     let category = match (key, u.mode) {
         ("report", WorkUnitMode::Learning) => "学习",
@@ -88,7 +91,7 @@ fn subject(names: impl ExactSizeIterator<Item = CheckKey>) -> String {
     }
 }
 
-fn failure(u: &WorkUnit, item: &BriefItem, checks: &[CheckKey], recurring: bool) -> Edition {
+fn failure(category: Topic, checks: &[CheckKey], recurring: bool) -> Reading {
     let (names, prior) = (checks.iter().copied(), if recurring { "同一命令此前已通过复查。" } else { "" });
     let title = match (checks.len(), recurring) {
         (_, true) => format!("{}再次失败", subject(names)),
@@ -97,14 +100,13 @@ fn failure(u: &WorkUnit, item: &BriefItem, checks: &[CheckKey], recurring: bool)
     };
     let mut kinds = checks.iter().map(|name| name.describe().map(|(_, c)| c));
     let kind = kinds.all_equal_value().ok().flatten();
-    let context = match (kind, item.category) {
+    let context = match (kind, category) {
         (Some(Check::CompileTests), _) => "这条命令只编译测试，用例还没运行。".into(),
         (_, Topic::Checks) => "执行记录没有标明哪一步出了错。".into(),
         (_, t) => format!("本轮改动涉及{}，还不能确定是否与报错有关。", t.guide().0),
     };
     let action = kind.map_or("查看执行记录里的第一处报错，修复后用同一条命令复查。", Check::advice);
-    let reading = Reading::selected(title, &format!("{prior}{context}"), action, "命令返回失败。简报未读取报告正文。");
-    entry(u, &item.brief_id, item.updated_at.timestamp(), reading)
+    Reading::selected(title, &format!("{prior}{context}"), action, "命令返回失败。简报未读取报告正文。")
 }
 
 // Checks may be retried hours later. Carry only open failures across digests
@@ -115,23 +117,38 @@ records! { runtime
     // fixed. Each alert owns only the remaining commands of its own occurrence.
     struct Group { index: usize, original: Vec<CheckKey>, open: Vec<CheckKey> }
     struct Session<'a> {
-    pending: BTreeSet<CheckKey>, cleared: BTreeSet<CheckKey>, groups: Vec<Group>,
+    pending: CheckSet, cleared: BTreeSet<CheckKey>, groups: Vec<Group>,
     missing: BTreeMap<(&'a str, review::Script), (usize, Option<&'a str>)>,
 } }
 
 impl<'a> Session<'a> {
+    fn resume(&mut self, key: &str, g: &OpenFailure, output: &mut Vec<Edition>) {
+        let Some(due) = Time::from_timestamp(g.at, 0) else { return };
+        self.pending.0.extend(g.open.iter().map(|a| (a.key, a.latest)));
+        let open = g.open.iter().map(|a| a.key).collect_vec();
+        let id = edition_id(&format!("proj_{key}"), &g.unit, &g.brief_id);
+        let mut alert = Edition {
+            id,
+            unit: g.unit.clone(),
+            due,
+            session: String::new(),
+            resolved: vec![],
+            category: "待确认",
+            reading: failure(Topic::Checks, &open, false),
+        };
+        if open.len() != g.original.len() {
+            alert = alert.rechecked(&g.original, &open);
+        }
+        alert.reading.evidence_summary = "已保留原失败摘要，原回合已移出近期记录。".into();
+        self.groups.push(Group { index: output.len(), original: g.original.clone(), open });
+        output.push(alert);
+    }
     // An open failure survives a quiet period. A pass followed by another failure
     // before the digest keeps the existing alert open, without a second interruption.
     fn new_failures(&mut self, unit: &WorkUnit, fixed: &mut BTreeSet<CheckKey>) -> Vec<CheckKey> {
-        let mut failures = vec![];
-        for (key, t) in unit.scoped_checks() {
-            match t.status {
-                TestStatus::Failed if self.pending.insert(key) && !fixed.remove(&key) => failures.push(key),
-                TestStatus::Passed if self.pending.remove(&key) => fixed.extend([key]),
-                _ => {}
-            }
-        }
-        failures
+        let (failed, passed) = self.pending.update(unit);
+        fixed.extend(passed);
+        failed.into_iter().filter(|k| !fixed.remove(k)).collect()
     }
 
     fn round(&mut self, round: &[&'a WorkUnit], items: &ByUnit, snapshot: &CognitionSnapshot, output: &mut Vec<Edition>) {
@@ -148,7 +165,8 @@ impl<'a> Session<'a> {
                 let mut failures = self.new_failures(u, &mut fixed);
                 for item in items.get(&u.id).into_iter().flatten() {
                     if !failures.is_empty() && item.verification == Verification::Failed {
-                        output.push(failure(u, item, &failures, failures.len() == 1 && self.cleared.contains(&failures[0])));
+                        let reading = failure(item.category, &failures, failures.len() == 1 && self.cleared.contains(&failures[0]));
+                        output.push(entry(u, &item.brief_id, item.updated_at.timestamp(), reading));
                         let (index, open) = (output.len() - 1, std::mem::take(&mut failures));
                         self.groups.push(Group { index, original: open.clone(), open });
                     }
@@ -202,10 +220,10 @@ impl<'a> Session<'a> {
         if !fixed.is_empty() {
             self.cleared.extend(&fixed);
             let title = format!("{}已通过", subject(fixed.iter().copied()));
-            let (detail, action) = if self.pending.is_empty() {
+            let (detail, action) = if self.pending.0.is_empty() {
                 (format!("此前的失败项都已完成复查{}。", labels(fixed.iter().copied(), "")), "合并前确认其余必需检查的结果。")
             } else {
-                let (message, step) = remaining(self.pending.iter().copied());
+                let (message, step) = remaining(self.pending.0.keys().copied());
                 (format!("{message}。"), step)
             };
             note(Kind::Test, title, detail, action);
@@ -259,15 +277,21 @@ fn removal(u: &WorkUnit, (key, purpose, check): review::Script) -> Edition {
 pub(super) fn build(snapshot: &CognitionSnapshot, items: &[BriefItem]) -> Vec<Edition> {
     let mut output = vec![];
     let index = items.iter().filter(|i| i.correction_of.is_none()).filter_map(|i| Some((i.source_refs.first()?, i))).into_group_map();
-    let sessions = units(snapshot).map(|(u, _)| u).into_group_map_by(|u| (u.activity_key(), u.mode == WorkUnitMode::Learning));
+    let mut sessions = units(snapshot).map(|(u, _)| u).into_group_map_by(|u| (session_id(u), u.mode == WorkUnitMode::Learning));
+    let mut prior = HashMap::<_, Session>::new();
+    for g in &snapshot.project.checks.groups {
+        let id = (g.session.clone(), false);
+        sessions.entry(id.clone()).or_default();
+        prior.entry(id).or_default().resume(&snapshot.project_key, g, &mut output);
+    }
     let same_round = |prev: &&WorkUnit, u: &&WorkUnit| {
         let start = u.active_since.unwrap_or(u.start_at);
         let start = if (1..=u.end_at).contains(&start) { start } else { u.end_at };
         start < prev.end_at + QUIET
     };
-    for (_, mut units) in sessions.into_iter().sorted_by(|a, b| a.0.cmp(&b.0)) {
+    for (id, mut units) in sessions.into_iter().sorted_by(|a, b| a.0.cmp(&b.0)) {
         units.sort_by_key(|u| (u.end_at, u.start_at));
-        let mut session = Session::default();
+        let mut session = prior.remove(&id).unwrap_or_default();
         units.chunk_by(same_round).for_each(|round| session.round(round, &index, snapshot, &mut output));
     }
     output.sort_by_key(|e| Reverse((e.due, e.urgent())));
@@ -302,11 +326,18 @@ impl Project {
                 for item in &e.resolved {
                     resolved.entry(&item.id).or_insert(item);
                 }
-                when!(plan.ready.len() < 50 => plan.ready.push(e));
+                plan.ready.push(e);
             }
         }
         // A corrected check can have a later timestamp than its round's digest.
         plan.ready.iter_mut().for_each(|item| *item = resolved.get(&item.id).copied().unwrap_or(item));
+        if plan.ready.len() > 50 {
+            // Keep unresolved checks ahead of routine reports for selection,
+            // then restore chronological order for existing feed readers.
+            plan.ready.sort_by_key(|e| !e.urgent());
+            plan.ready.truncate(50);
+            plan.ready.sort_by_key(|e| Reverse((e.due, e.urgent())));
+        }
         plan
     }
 }

@@ -24,7 +24,7 @@ impl Project {
         let item = |i: &BriefItem| {
             json!({
                 "id":i.brief_id, "revision":i.revision, "date":model::day(i.updated_at,zone), "updatedAt":i.updated_at,
-                "pending":i.pending(), "learning":i.learning, "verification":i.verification, "correctionOf":i.correction_of,
+                "pending":i.pending(), "learning":i.learning, "verification":i.verification, "rechecked":i.rechecked, "correctionOf":i.correction_of,
                 "sources":i.source_refs, "reading":i.reading(),
             })
         };

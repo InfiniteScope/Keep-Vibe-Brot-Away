@@ -7,15 +7,19 @@ use crate::prelude::*;
 use std::io::Write;
 
 pub const COGNITION_FILE: &str = "cognition.json";
-pub const COGNITION_SCHEMA_VERSION: u32 = 1;
+pub const COGNITION_SCHEMA_VERSION: u32 = 2;
 pub const LEGACY_WORK_UNITS_FILE: &str = "work-units.json";
 pub const LEGACY_INSIGHTS_FILE: &str = "insights.json";
 
 records! { projection #[derive(Debug, PartialEq)] pub struct CognitionSnapshot
-    from pub CognitionSnapshot::new(project_key: impl Into<String>, work_units: Vec<WorkUnit>, insights: Vec<Insight>) {} {
+    from pub CognitionSnapshot::new(project_key: impl Into<String>, work_units: Vec<WorkUnit>, insights: Vec<Insight>) {
+        let project_key=project_key.into();
+        let project=ProjectState::from_window(&project_key, &work_units);
+    } {
         pub schema_version: u32 = COGNITION_SCHEMA_VERSION, pub snapshot_id: String = uuid::Uuid::new_v4().to_string(),
-        pub project_key: String = project_key.into(), pub saved_at: i64 = Utc::now().timestamp_millis(),
+        pub project_key: String, pub saved_at: i64 = Utc::now().timestamp_millis(),
         pub work_units: Vec<WorkUnit>, pub insights: Vec<Insight>,
+        #[serde(default)] pub(crate) project: ProjectState,
     }
 }
 
@@ -42,6 +46,8 @@ pub enum CognitionStoreError {
     UnsupportedSchema { path: PathBuf, found: u32, supported: u32 },
     #[error("cognition project key mismatch in {path} (expected {expected}, found {found})")]
     ProjectKeyMismatch { path: PathBuf, expected: String, found: String },
+    #[error("invalid project state in {path}")]
+    InvalidState { path: PathBuf },
     /// 原子替换已经完成，但父目录同步失败。文件内容已是新快照，只是
     /// 断电后的目录项耐久性没有得到确认。
     #[error("cognition snapshot {path} was replaced, but parent directory sync failed: {source}")]
@@ -65,9 +71,34 @@ pub(crate) fn read_optional<T: serde::de::DeserializeOwned>(path: &Path) -> Stor
 }
 
 pub fn load(dir: &Path, key: &str) -> StoreResult<Option<CognitionSnapshot>> {
+    read_snapshot(dir, key, false)
+}
+
+/// Only startup may migrate. Read-only projections never race the project writer.
+pub(crate) fn restore(dir: &Path, key: &str) -> StoreResult<Option<CognitionSnapshot>> {
+    read_snapshot(dir, key, true)
+}
+
+fn read_snapshot(dir: &Path, key: &str, migrate: bool) -> StoreResult<Option<CognitionSnapshot>> {
     let path = dir.join(COGNITION_FILE);
-    let Some(snapshot) = read_optional(&path)? else { return Ok(None) };
+    let Some(mut snapshot): Option<CognitionSnapshot> = read_optional(&path)? else { return Ok(None) };
+    let upgrade = snapshot.schema_version == 1;
+    if upgrade {
+        snapshot.project = ProjectState::from_window(key, &snapshot.work_units);
+        snapshot.project.migrated = true;
+        snapshot.schema_version = COGNITION_SCHEMA_VERSION;
+    }
     validate_snapshot(&path, key, &snapshot)?;
+    if upgrade && migrate {
+        let original = fs::read(&path).map_err(|e| CognitionStoreError::io("backup", &path, e))?;
+        let backup = dir.join(format!("cognition.v1-{}.json", short_id(&original, 16)));
+        if !backup.try_exists().map_err(|e| CognitionStoreError::io("check backup", &backup, e))? {
+            write_atomic(&backup, &original)?;
+        }
+        let copy = fs::read(&backup).map_err(|e| CognitionStoreError::io("verify backup", &backup, e))?;
+        reject_if!(copy != original, CognitionStoreError::InvalidState { path: backup });
+        save(dir, key, &snapshot)?;
+    }
     Ok(Some(snapshot))
 }
 
@@ -105,6 +136,7 @@ fn validate_snapshot(path: &Path, key: &str, s: &CognitionSnapshot) -> StoreResu
     let supported = COGNITION_SCHEMA_VERSION;
     reject_if!(s.schema_version != supported, UnsupportedSchema { path: path.into(), found: s.schema_version, supported });
     reject_if!(s.project_key != key, ProjectKeyMismatch { path: path.into(), expected: key.into(), found: s.project_key.clone() });
+    reject_if!(!s.project.valid(key), InvalidState { path: path.into() });
     Ok(())
 }
 
@@ -240,6 +272,54 @@ mod tests {
         let path = save(dir.path(), "project-a", &expected).unwrap();
         assert_eq!(path, dir.path().join(COGNITION_FILE));
         assert_eq!(load(dir.path(), "project-a").unwrap(), Some(expected));
+    }
+
+    fn legacy_json() -> Vec<u8> {
+        let mut old = serde_json::to_value(snapshot("project-a", "old")).unwrap();
+        old["schemaVersion"] = json!(1);
+        old.as_object_mut().unwrap().remove("project");
+        serde_json::to_vec_pretty(&old).unwrap()
+    }
+
+    #[test]
+    fn preview_is_read_only_and_startup_upgrades_once_with_verified_backup() {
+        let dir = TestDir::new();
+        let path = dir.path().join(COGNITION_FILE);
+        let original = legacy_json();
+        let backup = dir.path().join(format!("cognition.v1-{}.json", short_id(&original, 16)));
+        fs::write(&path, &original).unwrap();
+        let preview = load(dir.path(), "project-a").unwrap().unwrap();
+        assert!(preview.project.migrated);
+        assert_eq!(preview.project.revision, 1);
+        assert!(!backup.exists());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(restore(dir.path(), "project-a").unwrap(), Some(preview.clone()));
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_ne!(fs::read(&path).unwrap(), original);
+        assert_eq!(restore(dir.path(), "project-a").unwrap(), Some(preview));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn mismatched_backup_and_corrupt_or_foreign_state_block_migration() {
+        let dir = TestDir::new();
+        let path = dir.path().join(COGNITION_FILE);
+        let old = legacy_json();
+        fs::write(&path, &old).unwrap();
+        let backup = dir.path().join(format!("cognition.v1-{}.json", short_id(&old, 16)));
+        fs::write(&backup, b"incomplete").unwrap();
+        assert!(matches!(restore(dir.path(), "project-a"), Err(CognitionStoreError::InvalidState { .. })));
+        assert_eq!(fs::read(&path).unwrap(), old);
+        assert_eq!(fs::read(&backup).unwrap(), b"incomplete");
+        let mut value = serde_json::to_value(snapshot("project-a", "first")).unwrap();
+        value["project"]["key"] = json!("project-b");
+        for _ in 0..2 {
+            let bytes = serde_json::to_vec(&value).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(matches!(restore(dir.path(), "project-a"), Err(CognitionStoreError::InvalidState { .. })));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            value.as_object_mut().unwrap().remove("project");
+        }
     }
 
     #[test]
