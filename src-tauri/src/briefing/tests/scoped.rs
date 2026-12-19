@@ -2,6 +2,43 @@
 use super::*;
 use crate::events::ExecutionEvidence;
 
+// Captured from kvba-adapters 571b51a, using a synthetic transcript and clock.
+// Replay the wire bytes, including the millisecond envelope and second-level
+// execution times. No adapter checkout or command execution is required.
+#[test]
+fn migrated_qoder_events_close_only_the_retried_directory() {
+    let key = project_key("C:/repo");
+    let mut live = ProjectLive::default();
+    let mut rounds = 0;
+    for line in include_str!("../../../../tests/fixtures/qoder-v1.jsonl").lines() {
+        let event = serde_json::from_str::<NormalizedEvent>(line).unwrap().sanitize().unwrap();
+        assert_eq!(event.schema, SCHEMA);
+        assert_eq!(event.emitter, "qoder-hook");
+        assert_eq!(project_key(&event.project_path), key);
+        live.events.push_back(event.clone());
+        if !workunit::is_completion_boundary(&event) {
+            continue;
+        }
+        let unit = workunit::aggregate_at_boundary(&live.events, &event.id).unwrap().work_unit;
+        assert_eq!(unit.executions.len(), 1);
+        assert_eq!(unit.executions[0].ended_at + 1, event.ts);
+        assert!(live.record(&unit, &[]));
+        rounds += 1;
+        let snapshot = live.snapshot(&key);
+        assert_eq!(snapshot.unresolved().groups.len(), usize::from(rounds < 3));
+        let mut book = Book::new(&key);
+        book.items = model::rebuild(&snapshot, &[], None);
+        book.mobile = super::super::mobile::build(&snapshot, &book.items);
+        let at = Time::from_timestamp(event.ts + workunit::QUIET + 1, 0).unwrap();
+        let xml = Project::default().plan(&book, at).xml("示例");
+        assert!(xml.contains(if rounds < 3 { "待确认" } else { "已复查" }), "round {rounds}");
+        for raw in ["C:/repo", "qa-qoder", "npm test", "transcript.jsonl", "Synthetic"] {
+            assert!(!xml.contains(raw));
+        }
+    }
+    assert_eq!(rounds, 3);
+}
+
 fn turn(n: i64, runs: &[(&str, &str, i32)]) -> WorkUnit {
     let when = WHEN + n * 3600;
     let end = NormalizedEvent {
