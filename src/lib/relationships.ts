@@ -25,19 +25,32 @@ export function sourceLines(evidence: Citation[]) {
   return runs.map(([a,b]) => a === b ? String(a) : a + "–" + b).join(", ");
 }
 
-// Only branches of the same diagram with the same path up to this point
-// can stand beside one another. Never connect across diagrams by label.
-export function branches(paths: ProjectRoute[], current: ProjectRoute, step: number) {
-  const found = new Map<string, {index: number; name: string; message: string}>();
-  if (step >= current.steps.length-1) return [];
+// Follow an explicit fork (same prefix) or join (same suffix). Older
+// snapshots can show their paths, but labels alone cannot link two nodes.
+export function branches(paths: ProjectRoute[], current: ProjectRoute, step: number, delta: 1 | -1) {
+  const found = new Map<string, {index: number; at: number; name: string; message: string}>();
+  const ids = current.nodeIds;
+  if (!ids?.[step + delta]) return [];
+  const incoming = delta < 0;
+  const first = incoming ? step : 0;
+  const last = incoming ? ids.length - 1 : step;
   paths.forEach((path, index) => {
-    if (path.group !== current.group || path.evidence[0]?.path !== current.evidence[0]?.path
-      || !path.steps[step+1] || !current.steps.slice(0, step+1).every((s,i) => s === path.steps[i])
-      || !current.messages.slice(0, step).every((s,i) => s === path.messages[i])) return;
-    const name = path.steps[step+1], message = path.messages[step];
-    if (name === current.steps[step+1] && message === current.messages[step]) return;
-    const key = JSON.stringify([message, name]);
-    if (!found.has(key)) found.set(key, {index, name, message});
+    if (!path.nodeIds || path === current || path.group !== current.group
+      || path.evidence[0]?.path !== current.evidence[0]?.path) return;
+    const shift = incoming ? path.steps.length - ids.length : 0;
+    const at = step + shift + delta;
+    if (!path.nodeIds[at]) return;
+    for (let i = first; i <= last; i++) {
+      if (ids[i] !== path.nodeIds[i + shift] || current.steps[i] !== path.steps[i + shift]
+        || (i < last && current.messages[i] !== path.messages[i + shift])) return;
+    }
+    const edge = incoming ? step - 1 : step;
+    const label = path.steps[at], message = path.messages[edge + shift];
+    if (path.nodeIds[at] === ids[step + delta] && message === current.messages[edge]) return;
+    const name = label === current.steps[step + delta] && message === current.messages[edge]
+      ? label + "（路径 " + (index + 1) + "）" : label;
+    const key = JSON.stringify([message, path.nodeIds[at]]);
+    if (!found.has(key)) found.set(key, {index, at, name, message});
   });
   return [...found.values()];
 }

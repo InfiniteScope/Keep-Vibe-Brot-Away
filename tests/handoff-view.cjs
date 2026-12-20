@@ -481,17 +481,17 @@ test("说明冲突不混入可用流程，保留分歧和原始行号", async t 
 function shipmentFixture() {
   const report = window.mock.report;
   const path = "docs/warehouse-operations.md";
-  const diagram = (steps,messages,lines,group=3) => ({
-    channel:"diagram", title:"次日送达", group, steps, messages,
+  const diagram = (steps,messages,lines,nodeIds,group=3) => ({
+    channel:"diagram", title:"次日送达", group, steps, messages, nodeIds,
     evidence:lines.map(line=>({kind:"document",path,line,label:"次日送达"})),
   });
   const sites = ["client/ship.ts", "app/" + "verylongdirectory".repeat(7) + "/archive.py"];
   report.name = "仓储调度";
   report.context = {
     routes:[
-      diagram(["接收包裹","重量核验","分拨中心","集运车"],["运单","通过","整车"],[3,4,5,8]),
-      diagram(["接收包裹","重量核验","退件窗口"],["运单","超重"],[3,4,7]),
-      diagram(["接收包裹","重量核验","上门取件"],["运单","预约"],[12,13],12),
+      diagram(["接收包裹","重量核验","分拨中心","集运车"],["运单","通过","整车"],[3,4,5,8],[1,2,3,4]),
+      diagram(["接收包裹","重量核验","退件窗口"],["运单","超重"],[3,4,7],[1,2,5]),
+      diagram(["接收包裹","重量核验","上门取件"],["运单","预约"],[12,13],[1,2,6],12),
       { channel:"http", title:"POST /consignments", group:0, steps:sites, messages:["POST /consignments"],
         evidence:sites.map((path,i)=>({kind:"implementation",path,line:i+27,label:"调用"})) },
     ],
@@ -542,6 +542,54 @@ for (const [width,scheme] of [[460,"light"],[320,"dark"]]) {
     assert.ok(await page.evaluate(() => window.mock.calls.every(c => c.name === "project_handoff")));
   });
 }
+
+test("可沿汇合点找到另一来源，图中同名的其他节点不串线", async t => {
+  const page = await open(t,320,"dark",shipmentFixture);
+  await page.evaluate(() => {
+    const flows = window.mock.report.context.routes;
+    const route = flows[0];
+    const incoming = { ...route, steps:["港口卸货","分拨中心","集运车"], nodeIds:[6,3,4],
+      messages:["海运提单","整车"], evidence:route.evidence.slice(2) };
+    flows.push(incoming,
+      { ...incoming, steps:["机场卸货","分拨中心","集运车"], nodeIds:[7,8,4], messages:["空运单","整车"] },
+      { ...route, steps:["接收包裹","重量核验","异地货柜"], nodeIds:[9,10,11], messages:["运单","其他"] });
+  });
+  await click(page,"刷新");
+  await contextTab(page,"业务流程").click();
+  const modal = reader(page), route = modal.locator(".route");
+  assert.match(await route.innerText(),/其他来源[\s\S]*港口卸货.*海运提单/);
+  assert.match(await route.innerText(),/分拨中心（路径 5）/);
+  assert.doesNotMatch(await route.innerText(),/机场卸货|异地货柜/);
+  await route.getByRole("button",{name:/港口卸货/}).click();
+  assert.equal(await modal.locator(".selected").innerText(),"港口卸货");
+  assert.deepEqual(await route.locator(".node").allInnerTexts(),["港口卸货","分拨中心","集运车"]);
+  await fits(page);
+  await capture(page,"incoming-dark");
+  await route.getByRole("button",{name:/重量核验/}).click();
+  assert.equal(await modal.locator(".selected").innerText(),"重量核验");
+  assert.equal(await route.locator(".node").first().innerText(),"接收包裹");
+  assert.ok(await page.evaluate(() => window.mock.calls.every(c => c.name === "project_handoff")));
+});
+
+test("没有节点编号的旧路径能阅读，不从显示名称推断分支", async t => {
+  const page=await open(t,460,"light",shipmentFixture);
+  await page.evaluate(()=>{
+    const c=window.mock.report.context;
+    for (const r of c.routes) delete r.nodeIds;
+    c.choices[0].evidence[0].label="背景";
+    c.choices[1].reason="";
+    c.choices[1].cost="等待增加";
+  });
+  await click(page,"刷新");
+  await contextTab(page,"业务流程").click();
+  const modal=reader(page);
+  assert.equal(await modal.locator(".branches").count(),0);
+  await modal.locator("select").selectOption("1");
+  assert.equal(await modal.locator(".node").last().innerText(),"退件窗口");
+  await modal.getByRole("button",{name:"设计取舍"}).click();
+  assert.match(await modal.locator(".tradeoff").first().innerText(),/背景[\s\S]+减少空驶/);
+  assert.match(await modal.locator(".tradeoff").nth(1).innerText(),/理由\s*没有读到明确说明[\s\S]+等待增加/);
+});
 
 test("旧记录显式标注，个人判断只保留有效项，切换项目关掉旧资料", async t => {
   const page=await open(t,390,"dark",shipmentFixture);

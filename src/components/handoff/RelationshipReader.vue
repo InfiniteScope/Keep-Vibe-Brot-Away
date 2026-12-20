@@ -47,7 +47,11 @@ const steps = computed(() => {
     const source = props.data.context?.notes?.find(n => n.subject === label && n.source.path === route.value.evidence[0]?.path)?.source;
     const note = source && !shown.has(source.line) ? source : undefined;
     if (note) shown.add(note.line);
-    return { label, note, message: route.value.messages[i], others: branches(routes.value, route.value, i), matches };
+    return {
+      label, note, message: route.value.messages[i], matches,
+      inputs: branches(routes.value, route.value, i, -1),
+      outputs: branches(routes.value, route.value, i, 1),
+    };
   }) ?? [];
 });
 const exit = () => dialog.value?.close();
@@ -83,7 +87,7 @@ defineExpose({
 });
 function follow(path: number, at: number) {
   selected.value = path;
-  void show("diagram", at + 1);
+  void show("diagram", at);
 }
 </script>
 
@@ -122,9 +126,15 @@ function follow(path: number, at: number) {
           <li v-for="(step, index) in steps" :key="index" :data-index="index" tabindex="-1">
             <p class="node" :class="{ selected: index === active }">{{ step.label }}</p>
             <p v-if="step.note" class="explanation">{{ step.note.label }} <span class="reading-meta" :title="step.note.path">第 {{ step.note.line }} 行</span></p>
-            <div v-if="step.others.length" class="branches">
+            <div v-if="step.inputs.length" class="branches">
+              <span class="reading-meta">其他来源</span>
+              <button v-for="other in step.inputs" :key="other.index" class="reading-link" @click="follow(other.index, other.at)">
+                {{ other.name }}<template v-if="other.message">（{{ other.message }}）</template>
+              </button>
+            </div>
+            <div v-if="step.outputs.length" class="branches">
               <span class="reading-meta">其他去向</span>
-              <button v-for="other in step.others" :key="other.index" class="reading-link" @click="follow(other.index, index)">
+              <button v-for="other in step.outputs" :key="other.index" class="reading-link" @click="follow(other.index, other.at)">
                 <template v-if="other.message">{{ other.message }} → </template>{{ other.name }}
               </button>
             </div>
@@ -147,10 +157,11 @@ function follow(path: number, at: number) {
           </div>
           <h3>{{ item.decision }}</h3>
           <dl>
-            <template v-if="item.reason"><dt>理由</dt><dd>{{ item.reason }}</dd></template>
+            <dt>{{ item.evidence.some(e => e.label === "背景") ? "背景" : "理由" }}</dt>
+            <dd v-if="item.reason">{{ item.reason }}</dd><dd v-else class="reading-note">{{ item.personal ? "尚未填写" : "没有读到明确说明" }}</dd>
             <template v-if="item.alternative"><dt>备选</dt><dd>{{ item.alternative }}</dd></template>
             <dt>代价</dt>
-            <dd v-if="item.cost">{{ item.cost }}</dd><dd v-else class="reading-note">没有读到明确说明</dd>
+            <dd v-if="item.cost">{{ item.cost }}</dd><dd v-else class="reading-note">{{ item.personal ? "尚未填写" : "没有读到明确说明" }}</dd>
           </dl>
           <p v-if="item.evidence.length" class="origin"><code dir="ltr">{{ item.evidence[0].path }}:{{ sourceLines(item.evidence) }}</code></p>
           <template v-for="(step, i) in steps" :key="i">

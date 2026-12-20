@@ -117,6 +117,7 @@ export interface ProjectRoute {
   title: string;
   channel: "diagram" | "http" | "ipc";
   group: number;
+  nodeIds?: number[];
   steps: string[];
   messages: string[];
   evidence: Citation[];
