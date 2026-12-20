@@ -99,8 +99,20 @@ pub(super) fn stated(cap: &mut Capability, path: &str, n: usize, line: &str) -> 
     found
 }
 
+/// When conflicting statements cannot be presented as a fact, quote each
+/// result at its actual source line. Check the whole value before shortening.
+pub(super) fn label_result(cap: &mut Capability) {
+    let Some(mut text) = entries::prose(&cap.output, 180) else { return };
+    let explicit = cap.evidence.iter().position(|e| e.kind == "document" && e.label == Field::Output.citation());
+    let Some(at) = explicit.or_else(|| cap.evidence.iter().position(|e| e.kind == "document")) else { return };
+    if text.chars().count() > 72 {
+        text = format!("{}…", truncate_chars(&text, 71));
+    }
+    cap.evidence[at].label = text;
+}
+
 /// Split complete sentences without breaking decimal quantities and file names.
-fn sentences(mut rest: &str) -> impl Iterator<Item = &str> {
+pub(super) fn sentences(mut rest: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         rest = rest.trim_start();
         if rest.is_empty() {
@@ -199,6 +211,13 @@ fn boundary(s: &str) -> bool {
         || negative(s)
 }
 
+pub(super) fn recovery(lower: &str) -> bool {
+    lower.starts_with("if ")
+        || lower.starts_with(['若', '如'])
+        || lower.starts_with("unless ")
+        || (lower.contains(['，', ',']) && negative(lower.split(['，', ',']).next().unwrap_or_default()))
+}
+
 /// Keep the documented clause itself. This preserves units, conditions and
 /// distinctions such as generating a preview instead of publishing a result.
 pub(super) fn infer(cap: &mut Capability) {
@@ -212,11 +231,7 @@ pub(super) fn infer(cap: &mut Capability) {
         }
         // A failed precondition changes the meaning of the entire sentence.
         // Do not report the recovery path as the normal output.
-        if lower.starts_with("if ")
-            || lower.starts_with(['若', '如'])
-            || lower.starts_with("unless ")
-            || (lower.contains(['，', ',']) && negative(lower.split(['，', ',']).next().unwrap_or_default()))
-        {
+        if recovery(&lower) {
             continue;
         }
         let sentence = sentence.strip_prefix("Otherwise ").unwrap_or(sentence);
@@ -230,7 +245,9 @@ pub(super) fn infer(cap: &mut Capability) {
                 "输入", "粘贴", "上传", "选择", "指定", "提供", "读取", "接收", "导入", "upload ", "select ", "choose ", "provide ", "enter ",
                 "paste ", "import ", "accepts ", "read ", "reads ",
             ]);
-            if input && cap.input.is_empty() {
+            // Quoted menu options and controls are not necessarily user data.
+            let option = ["选择", "select ", "choose "].iter().any(|v| s.starts_with(v)) && s.contains(['「', '『', '“', '"', '‘', '\'']);
+            if input && !option && cap.input.is_empty() {
                 cap.input = clause.to_owned();
             }
             if cap.output.is_empty()
@@ -245,6 +262,7 @@ pub(super) fn infer(cap: &mut Capability) {
                     "列出",
                     "保存为",
                     "导出为",
+                    "导出 ",
                     "generate ",
                     "create ",
                     "write ",

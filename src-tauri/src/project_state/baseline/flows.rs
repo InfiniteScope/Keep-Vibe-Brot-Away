@@ -109,33 +109,86 @@ fn clues(files: &[Source]) -> BTreeMap<String, Vec<(&Source, usize, &'static str
     result
 }
 
-/// A quoted label alone may refer to a setting, a screen or an unrelated
-/// action. Require an activation verb and a shared word or Chinese bigram.
-fn activation(name: &str, text: &str, known: impl Fn(&str) -> bool) -> Option<String> {
-    for (open, close) in [('「', '」'), ('“', '”'), ('"', '"')] {
-        let mut rest = text;
-        while let Some((before, after)) = rest.split_once(open) {
-            let Some((label, tail)) = after.split_once(close) else { break };
-            rest = tail;
-            let lead = before.rsplit(['。', '，', ',', '.', ';', '；']).next().unwrap_or_default().trim().to_ascii_lowercase();
-            let literal = ["点击", "单击", "点", "按下", "选择", "click", "press", "select", "tap", "click the", "click on"];
-            if !(literal.contains(&lead.as_str()) || (lead.starts_with('点') && lead.ends_with('的') && lead.chars().count() <= 14)) {
+/// Only direct imperatives identify a control or a message, never a mention
+/// in a heading, a setting description, or an example.
+fn instruction(clause: &str) -> Option<(&str, bool)> {
+    let i = clause.find(['「', '『', '“', '"', '‘', '\''])?;
+    let (lead, value) = clause.split_at(i);
+    let lead = lead.trim().to_ascii_lowercase();
+    let verb = lead.strip_prefix("then ").or_else(|| lead.strip_prefix('再')).unwrap_or(&lead);
+    let message = matches!(verb, "发" | "发送" | "send" | "reply with");
+    if !(message
+        || matches!(verb, "点击" | "单击" | "点" | "按下" | "click" | "press" | "tap" | "click the" | "click on")
+        || (verb.starts_with('点') && verb.ends_with('的') && verb.chars().count() <= 14))
+    {
+        return None;
+    }
+    let open = value.chars().next()?;
+    let close = match open {
+        '「' => '」',
+        '『' => '』',
+        '“' => '”',
+        '‘' => '’',
+        other => other,
+    };
+    let label = value[open.len_utf8()..].strip_suffix(close)?;
+    (!label.contains(close) && (2..=40).contains(&key(label).chars().count())).then_some((label, message))
+}
+
+// Sharing a word or Chinese bigram is necessary to corroborate the action
+// with a differently named button. A message cannot prove a button exists.
+fn related(name: &str, label: &str) -> bool {
+    key(name) == key(label)
+        || label.split_whitespace().any(|w| w.len() >= 4 && w.is_ascii() && name.split_whitespace().any(|n| n.eq_ignore_ascii_case(w)))
+        || label.chars().tuple_windows().any(|(a, b)| !a.is_ascii() && !b.is_ascii() && name.contains(&format!("{a}{b}")))
+}
+
+/// Prefer the direct action preceding the result over any preparatory click.
+/// Keep contiguous messages together without constructing a synthetic command.
+fn activation(cap: &Capability, known: impl Fn(&str) -> bool) -> Option<(String, Option<String>)> {
+    let mut best = None;
+    let mut lines = claims::sentences(&cap.purpose).peekable();
+    while let Some(sentence) = lines.next() {
+        if claims::recovery(&sentence.to_ascii_lowercase()) || claims::is_field(sentence) {
+            continue;
+        }
+        let phrase = sentence.trim_end_matches(['。', '.', '!', '！', ';', '；']);
+        let mut start = 0;
+        let mut chain = None;
+        for part in phrase.split_inclusive(['，', ',']) {
+            let offset = start;
+            start += part.len();
+            let piece = part.trim_end_matches(['，', ',']).trim();
+            let Some((label, message)) = instruction(piece) else {
+                chain = None;
+                continue;
+            };
+            let matches = !message && related(&cap.name, label);
+            let rest = phrase[start..].trim_start();
+            let paired = !cap.output.is_empty()
+                && (if rest.is_empty() {
+                    lines.peek().is_some_and(|s| s.contains(&cap.output) && (cap.input.is_empty() || !s.contains(&cap.input)))
+                } else {
+                    rest.starts_with(cap.output.trim_end_matches(['。', '.', '!', '！', ';', '；']))
+                });
+            if !(matches || message || paired) {
                 continue;
             }
-            let anchor = key(label);
-            if anchor.chars().count() >= 2
-                && known(&anchor)
-                && (key(name).contains(&anchor)
-                    || label
-                        .split_whitespace()
-                        .any(|word| word.len() >= 4 && word.is_ascii() && name.split_whitespace().any(|n| n.eq_ignore_ascii_case(word)))
-                    || label.chars().tuple_windows().any(|(a, b)| !a.is_ascii() && !b.is_ascii() && name.contains(&format!("{a}{b}"))))
-            {
-                return Some(anchor);
+            let anchor = (matches && known(&key(label))).then(|| key(label));
+            let score = (paired, message, anchor.is_some());
+            let from = if message {
+                *chain.get_or_insert(offset)
+            } else {
+                chain = None;
+                offset
+            };
+            let step = phrase[from..start].trim_end_matches(['，', ',']).trim();
+            if step.chars().count() <= 96 && best.as_ref().is_none_or(|(rank, _, _)| score >= *rank) {
+                best = Some((score, step, anchor));
             }
         }
     }
-    None
+    best.map(|(_, step, anchor)| (step.to_owned(), anchor))
 }
 
 fn actions(doc: &Source) -> impl Iterator<Item = Capability> + '_ {
@@ -177,22 +230,23 @@ fn actions(doc: &Source) -> impl Iterator<Item = Capability> + '_ {
     items.into_iter()
 }
 
-fn reconcile(kept: &mut Capability, other: &Capability) {
+fn reconcile(kept: &mut Capability, mut other: Capability) {
     let normalized = |s: &str| s.trim().trim_end_matches(['。', '.', ';', '；']).to_ascii_lowercase();
-    if kept.facets.contains_key("conflict")
-        || kept.output.is_empty()
-        || other.output.is_empty()
-        || normalized(&kept.output) == normalized(&other.output)
+    if !kept.facets.contains_key("conflict")
+        && (kept.output.is_empty() || other.output.is_empty() || normalized(&kept.output) == normalized(&other.output))
     {
         return;
     }
     // A wording difference may be meaningful. Neither statement wins on
     // filename ordering. Retain both citations but no free-standing assertion.
+    claims::label_result(kept);
+    claims::label_result(&mut other);
     kept.facet("conflict", "同一操作有不同的结果说明，请对照原文核实适用条件。");
     kept.purpose.clear();
     kept.input.clear();
     kept.output.clear();
     kept.boundary.clear();
+    kept.facets.remove("trigger");
     for e in other.evidence.iter().filter(|e| e.kind == "document") {
         kept.cite("document", &e.path, e.line, &e.label);
     }
@@ -204,14 +258,18 @@ pub(super) fn describe(inventory: &mut Inventory, files: &[Source]) {
     for doc in files.iter().filter(|f| documents::current(&f.path, &f.text)) {
         for mut cap in actions(doc) {
             if let Some(kept) = flows.get_mut(&cap.id) {
-                reconcile(kept, &cap);
+                reconcile(kept, cap);
                 continue;
             }
             if flows.len() >= 32 {
                 continue;
             }
             let name = key(&cap.name);
-            for term in std::iter::once(name).chain(activation(&cap.name, &cap.purpose, |term| anchors.contains_key(term))) {
+            let control = activation(&cap, |term| anchors.contains_key(term)).and_then(|(step, anchor)| {
+                cap.facets.insert("trigger".into(), step);
+                anchor
+            });
+            for term in std::iter::once(name).chain(control) {
                 for (file, at, label) in anchors.get(&term).into_iter().flatten() {
                     let kind = if file.test() { "test" } else { "implementation" };
                     if cap.evidence.iter().filter(|c| c.kind == kind).count() >= 2 {

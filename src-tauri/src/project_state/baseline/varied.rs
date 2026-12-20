@@ -267,13 +267,70 @@ fn a_later_explicit_activation_can_identify_an_entry_when_the_first_is_absent() 
 }
 
 #[test]
+fn explicit_controls_and_consecutive_messages_do_not_replace_input_or_prove_implementation() {
+    let doc = "# Workshop\n## Workflows\n\
+        - **审批采购单**：看完「明细」，点『通过第 N 单』。其余采购单都会保留。\n\
+        - **查询货物**：登录后，发送「仓库」，再发「货架 3」。仅限本地账户。\n\
+        - **Deliver charts**: Click \"Preferences\". Choose a date, press “Publish”. The server returns a public link.\n\
+        - **Request tickets**: Send \"Queue\", then send \"Ticket 2\". You receive a pass.";
+    let report =
+        inspect(&[("README.md", doc), ("src/Actions.vue", "<button>Preferences</button>\n<button>仓库</button>\n<button>Ticket 2</button>")]);
+    let get = |name| report.capabilities.values().find(|c| c.name == name).unwrap();
+    for (name, trigger) in [
+        ("审批采购单", "点『通过第 N 单』"),
+        ("查询货物", "发送「仓库」，再发「货架 3」"),
+        ("Deliver charts", "press “Publish”"),
+        ("Request tickets", "Send \"Queue\", then send \"Ticket 2\""),
+    ] {
+        let c = get(name);
+        assert_eq!(c.facets.get("trigger").map(String::as_str), Some(trigger), "{c:?}");
+        assert!(c.purpose.contains(trigger) && c.evidence.iter().all(|e| e.kind == "document"));
+    }
+    assert!(get("查询货物").input.is_empty() && get("查询货物").output.is_empty());
+    assert_eq!(get("Deliver charts").input, "Choose a date");
+    assert_eq!(get("Request tickets").output, "You receive a pass.");
+}
+
+#[test]
+fn menus_recovery_steps_and_mentions_are_not_data_or_triggers() {
+    let doc = "# Workshop\n## Workflows\n\
+        - **Save notes**: Select \"Settings\". If validation fails, click \"Save notes\".\n\
+        - **图形存档**：选择「地区设置」。若加载失败，点「重新存档」。\n\
+        - **Visit stores**: Open the \"Stores\" page. Do not press \"Visit stores\".\n\
+        - **Arrange pictures**: Click \"Settings\". Choose \"Compact\" from the menu.";
+    let report = inspect(&[("README.md", doc)]);
+    let flows = report.capabilities.values().filter(|c| c.id.starts_with("flow-")).collect_vec();
+    assert_eq!(flows.len(), 4);
+    for c in flows {
+        assert!(!c.facets.contains_key("trigger") && c.input.is_empty(), "{c:?}");
+    }
+}
+
+#[test]
 fn disagreeing_current_guides_keep_both_citations_but_do_not_choose_a_result() {
     let report = inspect(&[
-        ("README.md", "# Clubs\n## Features\n- **Export attendees**: Select an event and download a spreadsheet."),
+        ("README.md", "# Clubs\n## Features\n- **Export attendees**: Click \"Export\", download a spreadsheet."),
         ("docs/guide.md", "## Usage\n- **Export attendees**: Select an event and download a PDF."),
     ]);
     let cap = report.capabilities.values().find(|c| c.name == "Export attendees").unwrap();
     assert!(cap.facets.contains_key("conflict"));
+    assert!(!cap.facets.contains_key("trigger"));
     assert_eq!(cap.evidence.iter().map(|c| (c.path.as_str(), c.line)).collect_vec(), [("README.md", Some(3)), ("docs/guide.md", Some(2))]);
+    assert_eq!(cap.evidence.iter().map(|c| c.label.as_str()).collect_vec(), ["download a spreadsheet.", "download a PDF."]);
     assert!(cap.input.is_empty() && cap.output.is_empty() && cap.purpose.is_empty() && cap.boundary.is_empty());
+}
+
+#[test]
+fn comparison_quotes_the_result_line_instead_of_its_heading_and_keeps_later_sources() {
+    let report = inspect(&[
+        ("README.md", "# 社区\n## 功能\n- **报表下载**：选择月份，导出 CSV。"),
+        ("docs/export.md", "## 功能\n- **报表下载**\n输入：月份\n结果：导出 ZIP。"),
+        ("docs/reports.md", "## 功能\n- **报表下载**：选择月份，导出 PDF。"),
+    ]);
+    let cap = report.capabilities.values().find(|c| c.name == "报表下载").unwrap();
+    assert!(cap.facets.contains_key("conflict"));
+    for (file, line, value) in [("README.md", 3, "导出 CSV。"), ("docs/export.md", 4, "导出 ZIP。"), ("docs/reports.md", 2, "导出 PDF。")]
+    {
+        assert!(cap.evidence.iter().any(|e| e.path == file && e.line == Some(line) && e.label == value), "{cap:?}");
+    }
 }
