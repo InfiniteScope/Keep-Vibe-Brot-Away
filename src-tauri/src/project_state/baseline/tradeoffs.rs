@@ -63,7 +63,7 @@ fn approved(s: &str) -> bool {
 }
 
 fn status_key(s: &str) -> bool {
-    matches!(s, "status" | "state" | "document status" | "状态" | "文档状态" | "决策状态")
+    matches!(s, "status" | "state" | "document status" | "decision status" | "状态" | "文档状态" | "决策状态")
 }
 
 // Only the document's own metadata can establish acceptance. Do not search
@@ -117,12 +117,26 @@ fn status(text: &str) -> Option<usize> {
     found.filter(|_| !pending)
 }
 
+// Quoted notices can revoke a decision, but must never confer acceptance.
+// Also recognize vertical Markdown metadata such as | Status | Draft |.
+fn veto(raw: &str) -> bool {
+    let raw = raw.trim_start();
+    let pair = if let Some(quote) = raw.strip_prefix('>') {
+        quote.split_once([':', '：', '='])
+    } else if let Some(row) = raw.strip_prefix('|') {
+        row.split_once('|')
+    } else {
+        None
+    };
+    pair.is_some_and(|(key, value)| status_key(&normalized(key)) && ignored(&normalized(value)))
+}
+
 fn current(path: &str, text: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     // General workflow detection excludes all RFCs. Lift only this one
     // exclusion here; a parent archive or a historical notice still vetoes it.
     let path = lower.split('/').filter(|d| !matches!(*d, "rfc" | "rfcs")).map(|d| if d == "rfc.md" { "record.md" } else { d }).join("/");
-    !ignored(&lower) && text.len() <= PER_FILE && documents::current(&path, text)
+    !ignored(&lower) && text.len() <= PER_FILE && documents::current(&path, text) && !text.lines().any(veto)
 }
 
 pub(super) fn accepted(path: &str, text: &str) -> bool {
@@ -225,12 +239,9 @@ fn put(row: &mut Tradeoff, path: &str, n: usize, f: Field, s: &str) {
         *slot = s;
         cite(row, path, n, label)
     } else if f == Choice && *slot != s {
-        // Two conflicting choices under one heading cannot share a rationale.
-        row.decision.clear();
-        row.evidence.clear();
-        row.reason.clear();
-        row.cost.clear();
-        row.alternative.clear();
+        // Keep the conflict until this topic ends. A third choice cannot
+        // revive the topic or inherit a reason from either earlier choice.
+        cite(row, path, n, label);
     }
 }
 
@@ -286,7 +297,7 @@ fn action(row: &mut Tradeoff, path: &str, n: usize, s: &str, explicit: bool) {
 }
 
 fn finish(mut row: Tradeoff, path: &str, accepted_at: Option<usize>, out: &mut Vec<Tradeoff>) {
-    if row.decision.is_empty() || row.reason.is_empty() && row.cost.is_empty() {
+    if row.evidence.iter().filter(|e| e.label == "选择").count() != 1 || row.reason.is_empty() && row.cost.is_empty() {
         return;
     }
     if row.title.is_empty() {
@@ -302,7 +313,7 @@ fn finish(mut row: Tradeoff, path: &str, accepted_at: Option<usize>, out: &mut V
 fn table(fields: &mut Vec<Option<Field>>, raw: &str, path: &str, n: usize, at: Option<usize>, out: &mut Vec<Tradeoff>) {
     let cells = raw.trim_matches('|').split('|').map(str::trim).collect_vec();
     if fields.is_empty() {
-        let header = cells.iter().map(|c| field(c)).collect_vec();
+        let header = cells.iter().map(|c| field(c.trim_matches('\x60'))).collect_vec();
         if header.contains(&Some(Choice)) && header.iter().any(|f| matches!(f, Some(Reason | Cost | Impact))) {
             *fields = header;
         }
@@ -411,6 +422,7 @@ fn extract(file: &Source, at: Option<usize>, out: &mut Vec<Tradeoff>) {
     let mut heading = None;
     let mut ignored_depth = 7;
     let mut columns = vec![];
+    let mut previous_row = 0;
     let before = out.len();
     for (n, raw) in prose_lines(&file.text).take(512) {
         if raw.starts_with('#') {
@@ -439,6 +451,10 @@ fn extract(file: &Source, at: Option<usize>, out: &mut Vec<Tradeoff>) {
             continue;
         }
         if raw.starts_with('|') {
+            if previous_row + 1 != n {
+                columns.clear();
+            }
+            previous_row = n;
             if columns.is_empty() {
                 finish(std::mem::take(&mut row), path, at, out);
             }
@@ -473,12 +489,18 @@ fn extract(file: &Source, at: Option<usize>, out: &mut Vec<Tradeoff>) {
             }
             match key {
                 Some(Choice) => action(&mut row, path, n, value, true),
+                Some(Reason | Cost | Impact) if row.decision.is_empty() => {}
+                Some(Topic) => {
+                    finish(std::mem::take(&mut row), path, at, out);
+                    put(&mut row, path, n, Topic, value);
+                }
                 Some(f) => put(&mut row, path, n, f, value),
                 None => {
                     let mut solo = Tradeoff::default();
                     action(&mut solo, path, n, value, false);
-                    // Keep adjacent, explicitly labelled costs with this choice.
-                    if !solo.decision.is_empty() {
+                    // Unlabelled prose separates an earlier choice from any
+                    // subsequent labels, even if it has no motive of its own.
+                    if !solo.decision.is_empty() || !row.decision.is_empty() {
                         finish(std::mem::replace(&mut row, solo), path, at, out);
                     }
                 }

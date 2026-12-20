@@ -176,3 +176,45 @@ fn no_joining_unrelated_sentences_no_commands_or_plans_disguised_as_reasons() {
         assert!(from("docs/policy.md", text).is_empty(), "{text}");
     }
 }
+
+#[test]
+fn conflicting_choices_cannot_reopen_the_same_topic() {
+    let doc = "# Publications\nDecision: Print journals.\nDecision: Mail a PDF.\nDecision: Publish online.\nReason: Lower postage.";
+    assert!(from("docs/design.md", doc).is_empty());
+}
+
+#[test]
+fn a_label_cannot_jump_over_an_unrelated_choice_or_a_new_topic() {
+    let docs = [
+        "Reason: Keep fish cold.\n\nDecision: Display invoices in euros.",
+        "Decision: Log parking tickets.\nWe use biometric scanners.\nCost: Fingerprints require consent.",
+        "Topic: Cold storage.\nReason: Keep fish cold.\nTopic: Billing.\nDecision: Display invoices in euros.",
+    ];
+    let bad = docs.iter().filter(|d| !from("README.md", d).is_empty()).collect_vec();
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+#[test]
+fn markdown_status_vetoes_a_draft_even_after_an_acceptance_marker() {
+    let docs = [
+        "Status: Accepted\n## Data policy\n__Status__: Draft",
+        "Status: Accepted\n## Data policy\n> **Status:** Draft",
+        "Status: Accepted\n## Data policy\n| Status | Draft |",
+    ];
+    let bad = docs
+        .iter()
+        .filter(|d| !from("docs/adr/privacy.md", &format!("{d}\nDecision: Publish entries.\nReason: Visibility.")).is_empty())
+        .collect_vec();
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+#[test]
+fn tables_never_share_headings_or_bypass_draft_status() {
+    let docs = [
+        "## Distribution\n| Choice | Reason | Decision status |\n|---|---|---|\n| Mail a paper copy | Offline use | Draft |",
+        "## Distribution\n| Choice | Reason | `Status` |\n|---|---|---|\n| Mail a paper copy | Offline use | Draft |",
+        "## Distribution\n| Choice | Reason |\n|---|---|\n| Mail a paper copy | Offline use |\n\n| Season | Color |\n|---|---|\n| Spring | Green |",
+    ];
+    let rows = docs.iter().flat_map(|d| from("docs/policy.md", d)).map(|r| r.decision).collect_vec();
+    assert_eq!(rows, ["Mail a paper copy"]);
+}
