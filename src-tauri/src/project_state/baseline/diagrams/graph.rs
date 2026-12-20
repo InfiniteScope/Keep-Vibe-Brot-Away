@@ -34,6 +34,15 @@ pub(super) struct Graph {
 }
 
 impl Graph {
+    // Text diagrams have no explicit node identifiers. Repeated labels on
+    // separate lines denote separate occurrences, except for an explicit
+    // continuation, indentation or arrow referencing an earlier occurrence.
+    pub(super) fn occurrence(&mut self, label: String, line: usize, position: usize) -> String {
+        let id = format!("@{line}-{position}");
+        self.names.insert(id.clone(), (label, line));
+        id
+    }
+
     pub(super) fn connect(&mut self, from: &str, to: &str, message: &str, start: usize, line: usize) {
         if self.links.len() < 64 && from != to {
             self.links.push(Link { from: from.into(), to: to.into(), message: message.into(), start, line });
@@ -140,14 +149,22 @@ impl Graph {
             self.walk(&mut budget, vec![edge], &mut traces);
         }
         let resolve = |key: &String| self.names.get(key).map_or_else(|| name(key), |(label, _)| Some(label.clone()));
+        let mut ids = BTreeMap::new();
         for trace in traces {
             if out.len() >= MAX_ROUTES || out.len() >= offset + 8 {
                 break;
             }
             let keys = std::iter::once(&trace[0].from).chain(trace.iter().map(|e| &e.to)).collect_vec();
             let Some(steps) = keys.iter().map(|s| resolve(s)).collect::<Option<Vec<_>>>() else { continue };
+            let node_ids = keys
+                .iter()
+                .map(|&key| {
+                    let next = ids.len() + 1;
+                    *ids.entry(key).or_insert(next)
+                })
+                .collect_vec();
             let messages = trace.iter().map(|e| e.message.clone()).collect_vec();
-            if out.iter().any(|r| r.steps == steps && r.messages == messages && r.group == group && r.evidence[0].path == path) {
+            if out[offset..].iter().any(|r| r.node_ids == node_ids && r.messages == messages) {
                 continue;
             }
             let positions = trace
@@ -159,7 +176,7 @@ impl Graph {
                 .into_iter()
                 .map(|line| Citation { kind: "document".into(), path: path.into(), line: Some(line), label: title.into() })
                 .collect();
-            out.push(Route { title: title.into(), channel: "diagram".into(), group, steps, messages, evidence });
+            out.push(Route { title: title.into(), channel: "diagram".into(), group, steps, node_ids, messages, evidence });
         }
     }
 

@@ -24,6 +24,98 @@ fn edge<'a>(routes: &'a [Value], from: &str, to: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {from} → {to}: {routes:?}"))
 }
 
+fn node_ids(route: &Value) -> Vec<u64> {
+    let ids = route["nodeIds"].as_array().expect("diagram must provide node identities");
+    assert_eq!(ids.len(), route["steps"].as_array().unwrap().len());
+    ids.iter().map(|id| id.as_u64().filter(|v| *v > 0).unwrap()).collect()
+}
+
+async fn independent_paths(doc: &str, expected: [[&str; 3]; 2]) {
+    let view = first_read(&[("README.md", doc)]).await;
+    let routes = rows(&view, "routes");
+    let [one, two] = expected.map(|path| {
+        let route = routes.iter().find(|r| r["steps"] == json!(path)).unwrap_or_else(|| panic!("missing {path:?}: {routes:?}"));
+        node_ids(route)
+    });
+    assert_eq!(routes.len(), 2, "unrelated operations were joined: {routes:?}");
+    assert_ne!(one[1], two[1], "same display name must not allow switching between unrelated paths");
+}
+
+#[tokio::test]
+async fn separate_text_lines_do_not_exchange_outputs_at_a_common_step_name() {
+    let doc = "# 服务终端\n## 数据流\n```text\n门店收银 → 校验 → 打印小票\n机场值机 → 校验 → 签发登机牌\n```";
+    independent_paths(doc, [["门店收银", "校验", "打印小票"], ["机场值机", "校验", "签发登机牌"]]).await;
+}
+
+#[tokio::test]
+async fn distinct_mermaid_nodes_can_share_a_display_name() {
+    let doc = r#"# Reception
+## Data flow
+```mermaid
+flowchart LR
+  A[Clinic] --> B[Check]
+  B --> C[Lab order]
+  D[Hotel] --> E[Check]
+  E --> F[Room key]
+```"#;
+    independent_paths(doc, [["Clinic", "Check", "Lab order"], ["Hotel", "Check", "Room key"]]).await;
+}
+
+#[tokio::test]
+async fn repeated_dispatches_from_one_node_keep_their_own_destinations_and_conditions() {
+    let doc = r#"# Transit
+## Data flow
+```mermaid
+flowchart LR
+  A[Bus depot] --> B[Dispatcher]
+  B -->|weekday| C[City route]
+  B -->|night| D[Night route]
+  B -->|weekend| E[Park route]
+```"#;
+    let view = first_read(&[("README.md", doc)]).await;
+    let routes = rows(&view, "routes");
+    let mut senders = BTreeSet::new();
+    let mut destinations = BTreeSet::new();
+    for (condition, destination, line) in [("weekday", "City route", 6), ("night", "Night route", 7), ("weekend", "Park route", 8)] {
+        let route = edge(routes, "Dispatcher", destination);
+        assert_eq!(route["steps"], json!(["Bus depot", "Dispatcher", destination]));
+        let ids = node_ids(route);
+        senders.insert((ids[0], ids[1]));
+        destinations.insert(ids[2]);
+        // Messages are indexed by the sending step. The first edge is unlabelled.
+        assert_eq!(route["messages"], json!(["", condition]));
+        assert!(cites(route, "README.md", line..=line), "{route}");
+    }
+    assert_eq!(senders.len(), 1);
+    assert_eq!(destinations.len(), 3);
+}
+
+#[tokio::test]
+async fn older_routes_keep_their_steps_until_a_fresh_scan_can_supply_identities() {
+    let doc = "# 温室\n## 数据流\n```text\n温度计 → 控制站 → 通风窗\n```";
+    let (_dir, path) = checkout(&[("README.md", doc)]).await;
+    let mut snapshot = CognitionSnapshot::new(KEY, vec![], vec![]);
+    let page = read(&mut snapshot, &path).await;
+    let route = &rows(&page, "routes")[0];
+    let point = snapshot.point(NOW);
+    snapshot.acknowledge(&VecDeque::from([point.clone()]), point.version, NOW + 1).unwrap();
+    let mut legacy = json!(snapshot);
+    let stored = &mut legacy["project"]["timeline"]["inventory"]["context"]["routes"][0];
+    assert!(stored.as_object_mut().unwrap().remove("nodeIds").is_some());
+    let profile = tempfile::tempdir().unwrap();
+    fs::write(profile.path().join(store::COGNITION_FILE), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let mut restored = store::restore(profile.path(), KEY).unwrap().unwrap();
+    let saved = restored.handoff(Period::Checkpoint, false, true, NOW + 2);
+    let previous = &rows(&saved, "routes")[0];
+    assert_eq!(previous["steps"], route["steps"]);
+    assert_eq!(previous["evidence"], route["evidence"]);
+    assert!(previous.get("nodeIds").is_none());
+    let refreshed = read(&mut restored, &path).await;
+    assert_eq!(node_ids(&rows(&refreshed, "routes")[0]), node_ids(route));
+    assert_eq!(refreshed["acknowledgedVersion"], point.version);
+    assert_eq!(refreshed["changes"], json!([]));
+}
+
 #[tokio::test]
 async fn a_library_pickup_and_a_waiting_list_are_alternative_outcomes() {
     let guide = r#"# Library
@@ -265,6 +357,13 @@ async fn broken_lineage_is_rejected_before_loading_saved_routes() {
     let mut t = s.project.timeline;
     assert!(t.valid(version));
     let inv = t.inventory.as_mut().unwrap();
+    let ids = inv.context.routes[0].node_ids.clone();
+    for invalid in [vec![1, 2], vec![1, 0, 3], vec![1, 2, 129], vec![1, 2, 1]] {
+        inv.context.routes[0].node_ids = invalid;
+        assert!(!inv.context_valid());
+    }
+    inv.context.routes[0].node_ids = ids;
+    assert!(inv.context_valid());
     let r = &mut inv.context.routes[0];
     r.messages.pop();
     assert!(!inv.context_valid());
@@ -272,6 +371,34 @@ async fn broken_lineage_is_rejected_before_loading_saved_routes() {
     r.messages.push(String::new());
     r.evidence[0].path = "src/missing.rs".into();
     assert!(!t.valid(version));
+}
+
+#[tokio::test]
+async fn a_second_input_shares_only_the_explicit_join_and_its_downstream_nodes() {
+    let guide = "# Aquarium\n## Data flow\n~~~text\nFish tank → Sample\n   └─ Control room ← Rain gauge\n        └─ Warning light\n~~~";
+    let view = first_read(&[("README.md", guide)]).await;
+    let paths = rows(&view, "routes");
+    assert_eq!(paths.len(), 2);
+    let main = edge(paths, "Sample", "Control room");
+    let extra = edge(paths, "Rain gauge", "Control room");
+    assert_eq!(main["steps"], json!(["Fish tank", "Sample", "Control room", "Warning light"]));
+    assert_eq!(extra["steps"], json!(["Rain gauge", "Control room", "Warning light"]));
+    assert_eq!(node_ids(main)[2..], node_ids(extra)[1..]);
+    assert!(cites(extra, "README.md", 5..=5) && !cites(extra, "README.md", 4..=4));
+}
+
+#[tokio::test]
+async fn net_changes_do_not_merge_unrelated_steps_with_the_same_label() {
+    let doc = "# Warehouse\n## Flow\n~~~text\nParcel → Inspection → Shipping\nInvoice → Inspection → Accounting\n~~~";
+    let (dir, path) = checkout(&[("README.md", doc)]).await;
+    let mut s = CognitionSnapshot::new(KEY, vec![], vec![]);
+    read(&mut s, &path).await;
+    let point = s.point(NOW);
+    s.acknowledge(&VecDeque::from([point.clone()]), point.version, NOW + 1).unwrap();
+    fs::write(dir.path().join("README.md"), doc.replace("Shipping", "Pickup")).unwrap();
+    let fresh = read(&mut s, &path).await;
+    assert!(fresh["changes"].as_array().unwrap().iter().all(|c| !c["title"].as_str().unwrap().contains("Inspection")));
+    assert_eq!(rows(&fresh, "routes").len(), 2);
 }
 
 #[tokio::test]

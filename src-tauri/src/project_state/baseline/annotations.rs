@@ -61,15 +61,28 @@ fn prose(sentence: &str) -> Option<String> {
 
 pub(super) fn collect(files: &[Source], routes: &[Route]) -> Vec<Note> {
     let mut subjects = vec![];
+    let mut named = BTreeMap::new();
     for r in routes {
         if r.channel == "diagram" {
-            for name in &r.steps {
-                subjects.push(Subject { name, document: Some(&r.evidence[0].path), terms: terms(name) });
+            for (name, id) in r.steps.iter().zip(&r.node_ids) {
+                let key = (&r.evidence[0].path, name);
+                let node = Some((r.group, *id));
+                let seen = named.entry(key).or_insert(node);
+                if *seen != node {
+                    *seen = None;
+                }
             }
         } else if let Some(id) = r.title.strip_prefix("invoke(").and_then(|s| s.strip_suffix(')'))
             && explicit_name(id)
         {
             subjects.push(Subject { name: &r.title, document: None, terms: vec![id] });
+        }
+    }
+    // When several nodes in one document have the same label, a glossary
+    // sentence with no diagram identifier cannot choose between them.
+    for ((path, name), node) in named {
+        if node.is_some() {
+            subjects.push(Subject { name, document: Some(path), terms: terms(name) });
         }
     }
     let subjects = subjects.into_iter().unique_by(|s| (s.document, s.name)).take(96).collect_vec();
@@ -223,6 +236,13 @@ pub(super) fn collect(files: &[Source], routes: &[Route]) -> Vec<Note> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn duplicate_nodes_cannot_borrow_one_anothers_explanations() {
+        let files = [Source { path: "README.md".into(), text: "# Data flow\n~~~text\nGoods → Checking → Packing\nLoans → Checking → Payments\n~~~\nChecking sends a label to the wrapping machine.\nPacking receives the label.".into() }];
+        let rows = collect(&files, &diagrams::collect(&files));
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].subject, "Packing");
+    }
     #[test]
     fn explanations_stay_with_their_document_and_require_a_whole_symbol() {
         let files=[

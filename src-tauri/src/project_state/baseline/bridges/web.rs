@@ -57,11 +57,24 @@ fn ipc<'a>(mut args: &[&'a str]) -> Option<Key<'a>> {
     Some((IPC, literal(value).filter(|v| command(v))?))
 }
 
+// A direct call alone cannot resolve a local parameter, alias or destructured
+// binding. Allow the verified import itself, but decline ambiguous files.
+fn ambiguous(words: &[&str], name: &str, imported: bool) -> bool {
+    words
+        .iter()
+        .enumerate()
+        .filter(|&(i, word)| {
+            let prev = i.checked_sub(1).map(|j| words[j]);
+            *word == name && prev != Some(".") && (prev == Some("function") || !matches!(words.get(i + 1), Some(&"(" | &"<")))
+        })
+        .nth(usize::from(imported))
+        .is_some()
+}
+
 pub(super) fn inspect<'a>(path: &'a str, py: bool, code: &lex::Code<'a>, index: &mut Index<'a>) {
     let w = &code.words;
     // A shadowed fetch can carry a base URL or use different method semantics.
-    let local_fetch =
-        w.windows(2).any(|pair| matches!(pair, ["const" | "let" | "var" | "function" | "import", "fetch"] | ["fetch", "=" | ":"]));
+    let local_fetch = !py && ambiguous(w, "fetch", false);
     if !py && w.windows(3).any(|row| matches!(row,["it"|"test"|"describe","(",name] if literal(name).is_some())) {
         return;
     }
@@ -73,7 +86,11 @@ pub(super) fn inspect<'a>(path: &'a str, py: bool, code: &lex::Code<'a>, index: 
             match tail {
                 ["from", "fastapi", "import", "FastAPI", ..] => framework = Some("FastAPI"),
                 [id, "=", "FastAPI", "(", ")", ..] if framework.is_some() => app = Some(*id),
-                ["@", id, ".", verb, "(", arg, ")", "def" | "async", ..] if app == Some(*id) => {
+                ["@", id, ".", verb, "(", arg, options @ ..]
+                    if app == Some(*id)
+                        && matches!(options.first(), Some(&")" | &","))
+                        && options.windows(2).take(48).any(|row| matches!(row, [")", "def" | "async"])) =>
+                {
                     if let (Some(m), Some(url)) = (method(verb), literal(arg).filter(|v| route(v))) {
                         index.receive((m, url), site);
                     }
@@ -95,6 +112,7 @@ pub(super) fn inspect<'a>(path: &'a str, py: bool, code: &lex::Code<'a>, index: 
                             _ => {}
                         }
                     }
+                    invoke = invoke.filter(|name| !ambiguous(w, name, true));
                 }
             }
             ["import", id, "from", src, ..] if literal(src) == Some("express") => framework = Some(*id),

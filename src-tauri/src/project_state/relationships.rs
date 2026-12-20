@@ -22,7 +22,7 @@ pub(super) fn valid(items: &Baseline) -> bool {
 struct Fact<'a> {
     title: &'a str,
     subject: &'static str,
-    block: usize,
+    origin: (usize, Option<usize>),
     values: BTreeSet<String>,
     sources: Vec<&'a Citation>,
 }
@@ -33,21 +33,16 @@ fn facts(data: &ProjectContext) -> BTreeMap<String, Fact<'_>> {
     for route in &data.routes {
         let Some(file) = route.evidence.first() else { continue };
         let diagram = route.channel == "diagram";
-        for (edge, message) in route.steps.windows(2).zip(&route.messages) {
+        for (i, (edge, message)) in route.steps.windows(2).zip(&route.messages).enumerate() {
+            let origin = (route.group, route.node_ids.get(i).copied());
             let value = if diagram && !message.is_empty() { format!("{} → {}", message, edge[1]) } else { edge[1].clone() };
             let (id, title, subject) = if diagram {
                 (digest(("route", &file.path, &route.title, &edge[0])), edge[0].as_str(), "下游")
             } else {
                 (digest((&route.channel, &edge[0], message)), message.as_str(), "处理端")
             };
-            let fact = result.entry(id.clone()).or_insert_with(|| Fact {
-                title,
-                subject,
-                block: route.group,
-                values: BTreeSet::new(),
-                sources: vec![],
-            });
-            if fact.block != route.group {
+            let fact = result.entry(id.clone()).or_insert_with(|| Fact { title, subject, origin, values: BTreeSet::new(), sources: vec![] });
+            if fact.origin != origin {
                 ambiguous.insert(id);
                 continue;
             }
@@ -61,13 +56,14 @@ fn facts(data: &ProjectContext) -> BTreeMap<String, Fact<'_>> {
     }
     for choice in &data.choices {
         let Some(file) = choice.evidence.first() else { continue };
-        for (label, value) in [("选择", &choice.decision), ("理由", &choice.reason), ("代价", &choice.cost), ("备选方案", &choice.alternative)]
+        for (label, value) in
+            [("选择", &choice.decision), (choice.reason_label(), &choice.reason), ("代价", &choice.cost), ("备选方案", &choice.alternative)]
         {
             let id = digest(("choice", &file.path, &choice.title, label));
             let item = Fact {
                 title: &choice.title,
                 subject: label,
-                block: 0,
+                origin: (0, None),
                 values: (!value.is_empty()).then(|| value.clone()).into_iter().collect(),
                 sources: choice.evidence.iter().collect(),
             };

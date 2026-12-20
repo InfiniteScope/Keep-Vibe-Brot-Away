@@ -25,6 +25,8 @@ records! { derive(Debug, Default, PartialEq, Eq)
     /// A static pair of declarations cannot establish a runtime dependency.
     pub(crate) struct Route {
         pub title:String, pub channel:String, pub group:usize, pub steps:Vec<String>,
+        // Local to one diagram. A display name is not a node identity.
+        #[serde(default,skip_serializing_if="Vec::is_empty")] pub node_ids:Vec<usize>,
         pub messages:Vec<String>, pub evidence:Vec<Citation>,
     }
 
@@ -77,6 +79,25 @@ impl ProjectContext {
     fn is_empty(&self) -> bool {
         self.routes.is_empty() && self.choices.is_empty() && self.notes.is_empty()
     }
+
+    fn consistent_nodes(&self) -> bool {
+        let mut names = BTreeMap::new();
+        for route in &self.routes {
+            for (id, name) in route.node_ids.iter().zip(&route.steps) {
+                let key = (&route.evidence[0].path, route.group, id);
+                if names.insert(key, name).is_some_and(|old| old != name) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Tradeoff {
+    pub(super) fn reason_label(&self) -> &'static str {
+        if self.evidence.iter().any(|e| e.label == "背景") { "背景" } else { "理由" }
+    }
 }
 
 impl Inventory {
@@ -111,9 +132,16 @@ impl Inventory {
                     && r.steps.iter().all(|s| !s.is_empty() && clean(s))
                     && r.messages.iter().all(|s| clean(s))
                     && match r.channel.as_str() {
-                        "diagram" => r.group > 0 && cited(&r.evidence, "document") && r.evidence.iter().all(|e| e.path == r.evidence[0].path),
+                        "diagram" => {
+                            r.group > 0
+                                && (r.node_ids.is_empty()
+                                    || r.node_ids.len() == r.steps.len() && r.node_ids.iter().all(|id| (1..=128).contains(id)))
+                                && cited(&r.evidence, "document")
+                                && r.evidence.iter().all(|e| e.path == r.evidence[0].path)
+                        }
                         "ipc" | "http" => {
                             r.group == 0
+                                && r.node_ids.is_empty()
                                 && r.steps.len() == 2
                                 && r.steps[0] != r.steps[1]
                                 && r.evidence.len() >= 2
@@ -123,6 +151,7 @@ impl Inventory {
                         _ => false,
                     }
             })
+            && self.context.consistent_nodes()
             && self.context.choices.iter().all(|d| {
                 !d.decision.is_empty()
                     && (!d.cost.is_empty() || !d.reason.is_empty())

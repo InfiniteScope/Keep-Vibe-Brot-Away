@@ -10,6 +10,7 @@ fn pair(routes: Vec<Route>, channel: &str, title: &str, sites: [(&str, usize); 2
     assert_eq!((route.channel.as_str(), route.title.as_str()), (channel, title));
     assert_eq!(route.steps, sites.map(|(p, _)| p));
     assert_eq!(route.messages, [title]);
+    assert!(route.node_ids.is_empty());
     assert!(route.evidence.iter().all(|e| e.kind == "implementation" && !e.label.is_empty()));
     assert_eq!(route.evidence.len(), if channel == "ipc" { 3 } else { 2 });
     if channel == "ipc" {
@@ -89,6 +90,39 @@ fn names_in_imports_strings_examples_and_unregistered_commands_do_not_make_edges
 const SERVER: &str = "from fastapi import FastAPI\napp = FastAPI()\n@app.post('/v1/orders')\nasync def add_order(): pass";
 const JS: &str = "import express from 'express';\nconst app=express();\napp.post('/v1/orders', createOrder);";
 const SEND: &str = "const data = await fetch('/v1/orders', { method: 'POST', body });";
+
+#[test]
+fn locally_bound_clients_cannot_prove_a_transport() {
+    let mut unexpected = Vec::new();
+    for src in [
+        "function book(fetch) { return fetch('/v1/orders', {method:'POST'}); }",
+        "const book = ({ fetch }) => fetch('/v1/orders', {method:'POST'});",
+        "import { request as fetch } from 'client'; fetch('/v1/orders',{method:'POST'});",
+        "function demo(invoke) { invoke('reserve_slot'); }",
+        "function demo() { const invoke = local; invoke('reserve_slot'); }",
+        "const demo = (invoke: Function) => invoke('reserve_slot');",
+    ] {
+        let doc = format!("{IPC_IMPORT}\n{src}");
+        if !routes(&[("client.ts", &doc), ("backend.py", SERVER), ("orders.rs", COMMAND), ("main.rs", REGISTER)]).is_empty() {
+            unexpected.push(src);
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+#[test]
+fn comments_and_indistinguishable_receivers_cannot_supply_an_edge() {
+    for src in [format!("/* example\n{SEND}\n*/"), format!("// 示例 {SEND}")] {
+        assert!(routes(&[("client.ts", &src), ("server.py", SERVER)]).is_empty());
+    }
+    let client = format!("{IPC_IMPORT}\ninvoke('reserve_slot')");
+    let commented = format!("<!-- <script>\n{client}\n</script> -->\n<script>export default {{}}</script>");
+    assert!(routes(&[("screen.vue", &commented), ("orders.rs", COMMAND), ("main.rs", REGISTER)]).is_empty());
+    assert!(routes(&[("client.ts", &client), ("orders.rs", COMMAND), ("one.rs", REGISTER), ("two.rs", REGISTER)]).is_empty());
+    assert!(routes(&[("client.ts", SEND), ("a/server.py", SERVER), ("b/server.py", SERVER)]).is_empty());
+    let alternate = SERVER.replace("'/v1/orders')", "'/v1/orders', status_code=201)");
+    assert!(routes(&[("client.ts", SEND), ("a/server.py", SERVER), ("b/server.py", &alternate)]).is_empty());
+}
 
 #[test]
 fn a_same_origin_request_has_one_matching_method_and_static_path() {

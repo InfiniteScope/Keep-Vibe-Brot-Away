@@ -56,6 +56,7 @@ impl<'a> Index<'a> {
                     title: title.clone(),
                     channel: channel.into(),
                     group: 0,
+                    node_ids: vec![],
                     steps: vec![source.0.into(), target.0.into()],
                     messages: vec![title],
                     evidence,

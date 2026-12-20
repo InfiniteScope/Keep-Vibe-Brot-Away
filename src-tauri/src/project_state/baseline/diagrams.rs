@@ -224,6 +224,7 @@ fn plain<'a>(graph: &mut Graph, lines: impl Iterator<Item = (usize, &'a str)>) {
             parents.clear();
             continue;
         };
+        let nodes = nodes.into_iter().enumerate().map(|(i, s)| graph.occurrence(s, n, i)).collect_vec();
         if (branch.is_some() || down)
             && let Some((from, start)) = parent
         {

@@ -169,7 +169,7 @@ impl Sources {
         }
         for d in &inv.context.choices {
             let mut fields = vec![if d.accepted { "已采纳的设计记录" } else { "文档说明" }.to_owned()];
-            for (key, value) in [("选择", &d.decision), ("理由", &d.reason), ("代价", &d.cost), ("备选", &d.alternative)] {
+            for (key, value) in [("选择", &d.decision), (d.reason_label(), &d.reason), ("代价", &d.cost), ("备选", &d.alternative)] {
                 if !value.is_empty() {
                     fields.push(format!("{key}「{value}」"));
                 }
