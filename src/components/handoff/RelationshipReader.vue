@@ -1,0 +1,142 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { when, type Handoff } from "../../lib/handoff";
+import { availableChoices, branches, sharedTerms, sourceLines, type Topic } from "../../lib/relationships";
+import Citations from "./Citations.vue";
+
+const props = defineProps<{ data: Handoff; current: boolean }>();
+const dialog = ref<HTMLDialogElement>();
+const scroll = ref<HTMLElement>();
+const topic = ref<Topic>("diagram");
+const selected = ref(0);
+const active = ref<number>();
+const routes = computed(() => props.data.context?.routes.filter(r => r.channel === "diagram") ?? []);
+const calls = computed(() => props.data.context?.routes.filter(r => r.channel !== "diagram") ?? []);
+const choices = computed(() => availableChoices(props.data.decisions, props.data.context?.choices ?? []));
+const tabs = computed(() => [
+  { key: "diagram", name: "业务流程", count: routes.value.length },
+  { key: "choice", name: "设计取舍", count: choices.value.length },
+  { key: "code", name: "接口调用", count: calls.value.length },
+].filter(t => t.count) as { key: Topic; name: string; count: number }[]);
+const route = computed(() => routes.value[selected.value]);
+const steps = computed(() => {
+  const seen = new Set<number>();
+  return route.value?.steps.map((label, i) => {
+    const matches = choices.value.flatMap((choice, index) => {
+      const term = sharedTerms(label, choice);
+      if (!term || seen.has(index)) return [];
+      seen.add(index);
+      return [{ index, term }];
+    });
+    return { label, message: route.value.messages[i], others: branches(routes.value, route.value, i), matches };
+  }) ?? [];
+});
+const exit = () => dialog.value?.close();
+onBeforeUnmount(exit);
+watch(() => props.data, () => { exit(); selected.value = 0; });
+
+async function show(key: Topic, focus?: number) {
+  topic.value = key;
+  active.value = focus;
+  await nextTick();
+  if (!dialog.value?.open) dialog.value?.showModal();
+  if (scroll.value) scroll.value.scrollTop = 0;
+  if (focus !== undefined) {
+    const item = scroll.value?.querySelector<HTMLElement>('[data-index="' + focus + '"]');
+    item?.focus({ preventScroll: true });
+    item?.scrollIntoView({ block: "nearest" });
+  }
+}
+function follow(path: number, at: number) {
+  selected.value = path;
+  void show("diagram", at + 1);
+}
+</script>
+
+<template>
+  <nav v-if="tabs.length" class="context-index reading-options" aria-label="项目关系">
+    <button v-for="tab in tabs" :key="tab.key" class="reading-link" aria-haspopup="dialog" @click="show(tab.key)">
+      {{ tab.name }} <span>{{ tab.count }}</span>
+    </button>
+  </nav>
+  <dialog v-if="tabs.length" ref="dialog" aria-label="项目关系与设计依据" class="relationship-reader">
+    <header class="reader-bar">
+      <div role="group" aria-label="阅读内容">
+        <button v-for="tab in tabs" :key="tab.key" :aria-pressed="topic === tab.key" @click="show(tab.key)">
+          {{ tab.name }}
+        </button>
+      </div>
+      <button class="reading-link" autofocus @click="exit">关闭</button>
+    </header>
+    <p v-if="!current" class="reader-warning caution">上次保存的内容，尚未核对当前仓库。</p>
+    <div ref="scroll" class="reader-scroll" tabindex="0">
+      <template v-if="topic === 'diagram' && route">
+        <label v-if="routes.length > 1" class="route-switch">
+          <span>查看路径</span>
+          <select v-model.number="selected" @change="active = undefined">
+            <option v-for="(path, i) in routes" :key="i" :value="i">
+              {{ i + 1 }}. {{ path.steps[0] }} → {{ path.steps[path.steps.length - 1] }}
+            </option>
+          </select>
+        </label>
+        <p class="reading-note">{{ route.title }} · 文档所述，实际执行需另行核对。</p>
+        <ol class="route">
+          <li v-for="(step, index) in steps" :key="index" :data-index="index" tabindex="-1">
+            <p class="node" :class="{ selected: index === active }">{{ step.label }}</p>
+            <div v-if="step.others.length" class="branches">
+              <span class="reading-meta">其他去向</span>
+              <button v-for="other in step.others" :key="other.index" class="reading-link" @click="follow(other.index, index)">
+                <template v-if="other.message">{{ other.message }} → </template>{{ other.name }}
+              </button>
+            </div>
+            <button v-for="match in step.matches" :key="match.index" class="reading-link cross-link" @click="show('choice', match.index)">
+              取舍中也提到 {{ match.term }}
+            </button>
+            <p v-if="step.message" class="message">{{ step.message }}</p>
+          </li>
+        </ol>
+        <p class="origin"><span>文档依据</span><code dir="ltr">{{ route.evidence[0]?.path }}:{{ sourceLines(route.evidence) }}</code></p>
+      </template>
+
+      <template v-else-if="topic === 'choice'">
+        <p class="reading-note">个人记录与项目文档分开标注。已采纳的方案仍需核对实现。</p>
+        <article v-for="(item, index) in choices" :key="index" class="tradeoff" :data-index="index" tabindex="-1">
+          <div class="reading-meta">
+            <span v-if="item.personal">我的{{ item.personal.kind === "constraint" ? "约束" : "决策" }} · {{ when(item.personal.at) }}</span>
+            <span v-else>{{ item.accepted ? "已采纳的设计记录" : "项目文档" }}</span>
+          </div>
+          <h3>{{ item.decision }}</h3>
+          <dl>
+            <template v-if="item.reason"><dt>理由</dt><dd>{{ item.reason }}</dd></template>
+            <template v-if="item.alternative"><dt>备选</dt><dd>{{ item.alternative }}</dd></template>
+            <dt>代价</dt>
+            <dd v-if="item.cost">{{ item.cost }}</dd><dd v-else class="reading-note">没有读到明确说明</dd>
+          </dl>
+          <p v-if="item.evidence.length" class="origin"><code dir="ltr">{{ item.evidence[0].path }}:{{ sourceLines(item.evidence) }}</code></p>
+          <template v-for="(step, i) in steps" :key="i">
+            <button v-if="step.matches.some(m => m.index === index)" class="reading-link cross-link" @click="show('diagram', i)">
+              回看流程中的 {{ step.label }}
+            </button>
+          </template>
+        </article>
+      </template>
+
+      <template v-else-if="topic === 'code'">
+        <p class="reading-note">按命令名或请求方法与路径匹配。代码里找到了两端，尚不能确认运行时是否送达。</p>
+        <article v-for="(call, i) in calls" :key="i" class="call">
+          <div class="reading-meta">{{ call.channel === 'ipc' ? '桌面命令' : 'HTTP 请求' }}</div>
+          <h3><code dir="ltr">{{ call.title }}</code></h3>
+          <dl>
+            <template v-for="(step, j) in call.steps" :key="j">
+              <dt>{{ j ? "处理" : "发起" }}</dt>
+              <dd><code dir="ltr">{{ step }}:{{ call.evidence[j]?.line }}</code></dd>
+            </template>
+          </dl>
+          <Citations v-if="call.evidence.length > 2" :items="call.evidence.slice(2)" />
+        </article>
+      </template>
+    </div>
+  </dialog>
+</template>
+
+<style scoped src="./relationships.css"></style>

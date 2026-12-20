@@ -138,7 +138,7 @@ async function capture(page, name) {
 }
 
 async function fits(page) {
-  const over = await page.evaluate(() => [...document.querySelectorAll(".handoff, .reading-scroll, .reading-body, dialog, .receipt, fieldset")]
+  const over = await page.evaluate(() => [...document.querySelectorAll(".handoff, .reading-scroll, .reading-body, dialog, .receipt, fieldset, .reader-scroll")]
     .filter(el => el.offsetWidth && el.scrollWidth > el.clientWidth+1).map(el => el.className || el.tagName));
   assert.deepEqual(over, []);
 }
@@ -478,6 +478,86 @@ test("说明冲突不混入可用流程，保留分歧和原始行号", async t 
   await capture(page, "disputed");
 });
 
+function shipmentFixture() {
+  const report = window.mock.report;
+  const path = "docs/warehouse-operations.md";
+  const diagram = (steps,messages,lines,group=3) => ({
+    channel:"diagram", title:"次日送达", group, steps, messages,
+    evidence:lines.map(line=>({kind:"document",path,line,label:"次日送达"})),
+  });
+  const sites = ["client/ship.ts", "app/" + "verylongdirectory".repeat(7) + "/archive.py"];
+  report.name = "仓储调度";
+  report.context = {
+    routes:[
+      diagram(["接收包裹","重量核验","分拨中心","集运车"],["运单","通过","整车"],[3,4,5,8]),
+      diagram(["接收包裹","重量核验","退件窗口"],["运单","超重"],[3,4,7]),
+      diagram(["接收包裹","重量核验","上门取件"],["运单","预约"],[12,13],12),
+      { channel:"http", title:"POST /consignments", group:0, steps:sites, messages:["POST /consignments"],
+        evidence:sites.map((path,i)=>({kind:"implementation",path,line:i+27,label:"调用"})) },
+    ],
+    choices:[
+      { title:"货运策略", decision:"分拨中心采用整车发运", reason:"减少空驶", cost:"散件等待更久", alternative:"即时发车",
+        accepted:true, evidence:[{kind:"document",path:"docs/adr/002.md",line:16,label:"选择"}] },
+      { title:"退货规则", decision:"保留退件窗口", reason:"处理超重包裹", cost:"",alternative:"", accepted:false,
+        evidence:[{kind:"document",path:"docs/policies.md",line:31,label:"机制"}] },
+    ],
+  };
+}
+const contextTab = (page, title) => page.locator(".context-index").getByRole("button", {name:new RegExp(title)});
+const reader = page => page.locator(".relationship-reader[open]");
+for (const [width,scheme] of [[460,"light"],[320,"dark"]]) {
+  test("流程能切换分支、按证据回查取舍和调用 · " + width + "px", async t => {
+    const page = await open(t,width,scheme,shipmentFixture);
+    const launch = contextTab(page,"业务流程");
+    await launch.click();
+    const modal=reader(page);
+    const path = modal.locator(".route");
+    assert.deepEqual(await path.locator(".node").allInnerTexts(),["接收包裹","重量核验","分拨中心","集运车"]);
+    assert.match(await path.innerText(),/超重.*退件窗口/);
+    assert.doesNotMatch(await path.innerText(),/上门取件|预约/);
+    assert.match(await modal.locator(".origin").innerText(),/warehouse-operations.md:3–5, 8/);
+    await fits(page);
+    await capture(page,"branch-" + scheme);
+    await path.getByRole("button",{name:/取舍中也提到 分拨中心/}).click();
+    assert.match(await modal.locator(".tradeoff").first().innerText(),/整车发运[\s\S]*减少空驶[\s\S]*即时发车[\s\S]*散件等待更久[\s\S]*002.md:16/);
+    assert.match(await modal.locator(".tradeoff").last().innerText(),/没有读到明确说明/);
+    await modal.getByRole("button",{name:/回看流程中的 分拨中心/}).click();
+    assert.equal(await modal.locator(".selected").innerText(),"分拨中心");
+    await path.getByRole("button",{name:/退件窗口/}).click();
+    assert.deepEqual(await path.locator(".node").allInnerTexts(),["接收包裹","重量核验","退件窗口"]);
+    assert.match(await path.innerText(),/取舍中也提到 退件窗口/);
+    await modal.getByRole("button",{name:"接口调用"}).click();
+    const code = await modal.innerText();
+    assert.match(code,/POST \/consignments[\s\S]*ship.ts:27[\s\S]*archive.py:28/);
+    assert.match(code,/尚不能确认/);
+    await fits(page);
+    await page.keyboard.press("Escape");
+    await modal.waitFor({state:"hidden"});
+    assert.ok(await launch.evaluate(el => el.matches(":focus")));
+    assert.ok(await page.evaluate(() => window.mock.calls.every(c => c.name === "project_handoff")));
+  });
+}
+
+test("旧记录显式标注，个人判断只保留有效项，切换项目关掉旧资料", async t => {
+  const page=await open(t,390,"dark",shipmentFixture);
+  await page.evaluate(()=>{
+    const row=window.mock.report;
+    row.linked=false;
+    const d={kind:"decision",active:true,at:row.updatedAt,text:"跨区调拨要二次核对",reason:"地址可能有误",cost:"调拨更慢",stale:false};
+    row.decisions=[d,{...d,text:"已撤旧计划",active:false},{...d,text:"失效的方案",stale:true}];
+  });
+  await click(page,"刷新");
+  await contextTab(page,"设计取舍").click();
+  const view=reader(page);
+  assert.match(await view.innerText(),/尚未核对当前仓库/);
+  assert.match(await view.locator(".tradeoff").first().innerText(),/我的决策[\s\S]+跨区调拨/);
+  assert.doesNotMatch(await view.innerText(),/已撤旧计划|失效的方案/);
+  await page.evaluate(()=>{ window.mock.two.name="分馆"; window.choose("two"); });
+  await page.getByRole("heading",{name:"分馆"}).waitFor();
+  assert.equal(await page.locator(".relationship-reader").count(),0);
+  assert.equal(await page.locator(".context-index").count(),0);
+});
+
 if (process.env.KVBA_UI_CHECKOUT) {
   const data = JSON.parse(require("node:fs").readFileSync(process.env.KVBA_UI_CHECKOUT,"utf8"));
   for (const [width, scheme] of [[460,"light"],[320,"dark"]]) {
@@ -491,6 +571,18 @@ if (process.env.KVBA_UI_CHECKOUT) {
       const top = await page.locator(".next-step h3").boundingBox();
       const footer = await page.locator(".receipt").boundingBox();
       assert.ok(top.y + top.height < footer.y, "首屏应看见下一步");
+      if (data.context) {
+        for (const [tab, selector, shot] of [["业务流程",".route .node","route"],["设计取舍",".tradeoff","choice"],["接口调用",".call","code"]]) {
+          const launch = contextTab(page,tab);
+          if (!(await launch.count())) continue;
+          await launch.click();
+          const modal = reader(page);
+          await modal.locator(selector).first().waitFor();
+          await fits(page);
+          await capture(page,shot + "-" + scheme);
+          await modal.getByRole("button",{name:"关闭"}).click();
+        }
+      }
       await page.locator(".workflow-index").click();
       await fits(page);
       await capture(page,"workflows-" + scheme);

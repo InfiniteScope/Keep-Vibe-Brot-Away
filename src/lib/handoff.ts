@@ -113,7 +113,32 @@ export interface Reading {
 
 export const isWorkflow = (cap: Capability) => cap.id.startsWith("flow-");
 
+export interface ProjectRoute {
+  title: string;
+  channel: "diagram" | "http" | "ipc";
+  group: number;
+  steps: string[];
+  messages: string[];
+  evidence: Citation[];
+}
+
+export interface Tradeoff {
+  title: string;
+  decision: string;
+  reason: string;
+  cost: string;
+  alternative: string;
+  accepted: boolean;
+  evidence: Citation[];
+}
+
+export interface ProjectContext {
+  routes: ProjectRoute[];
+  choices: Tradeoff[];
+}
+
 export interface Handoff {
+  context?: ProjectContext;
   reading?: Reading;
   history?: WorkHistory | null;
   projectKey: string;

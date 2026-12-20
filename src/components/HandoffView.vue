@@ -6,6 +6,7 @@ import Citations from "./handoff/Citations.vue";
 import DecisionEditor from "./handoff/DecisionEditor.vue";
 import DecisionLog from "./handoff/DecisionLog.vue";
 import MoreRows from "./handoff/MoreRows.vue";
+import RelationshipReader from "./handoff/RelationshipReader.vue";
 import ReviewChecks from "./handoff/ReviewChecks.vue";
 import SemanticBrief from "./handoff/SemanticBrief.vue";
 
@@ -160,6 +161,7 @@ function jump(target?: HTMLElement) {
                 {{ featured }}
               </button>
             </p>
+            <RelationshipReader :data="data" :current="!!current" />
             <p v-if="data.reading?.net" class="reading-point">
               <b>{{ period === "month" ? "这段时间" : "确认后" }}</b>{{ data.reading.net }}
             </p>
