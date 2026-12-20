@@ -87,6 +87,8 @@ export interface Decision extends DecisionInput {
 export interface WorkHistory {
   count: number;
   note: string;
+  brief?: string;
+  highlights?: { text: string; commits: string[] }[];
   groups: {
     title: string;
     detail: string;
@@ -94,10 +96,25 @@ export interface WorkHistory {
   }[];
 }
 
-const supporting = new Set(["overview", "build", "test", "desktop", "web", "cli"]);
-export const isWorkflow = (cap: Capability) => !supporting.has(cap.id);
+export type Destination = "checks" | "decisions" | "changes" | "capabilities" | "coverage";
+export interface Reading {
+  current: boolean;
+  checks: number;
+  disputed?: boolean;
+  flow: string | null;
+  target: Destination;
+  recent: string;
+  net: string;
+  rationale:
+    | { source: "commit"; text: string; commit: string }
+    | { source: "user"; id: string; text: string; reason: string; cost: string }
+    | null;
+}
+
+export const isWorkflow = (cap: Capability) => cap.id.startsWith("flow-");
 
 export interface Handoff {
+  reading?: Reading;
   history?: WorkHistory | null;
   projectKey: string;
   version: number;

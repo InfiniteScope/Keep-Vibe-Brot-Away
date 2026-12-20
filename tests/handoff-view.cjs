@@ -41,7 +41,7 @@ function mockDesktop() {
     { kind: "test", path: "src-tauri/src/briefing/qq/tests/boundaries.rs", line: 48, label: "换绑后旧编号失效" },
   ];
   const cap = {
-    id: "qq", name: "QQ 私聊读取", purpose: "绑定好友可以私信查看最近简报和详情。",
+    id: "flow-qq", name: "QQ 私聊读取", purpose: "绑定好友可以私信查看最近简报和详情。",
     input: "好友指令", output: "简报目录或详情", boundary: "需要电脑和机器人在线。", next: "试一次改绑。",
     evidence, facets: { digits: "已定位全角编号处理" }, dependencies: ["NapCat", "OneBot"], needsReview: true,
   };
@@ -50,7 +50,7 @@ function mockDesktop() {
     name: "KVBA", purpose: "跟踪编程助手改了什么，哪些结果还待确认。", linked: true, head: "b4dca29a8378698b48ff2", dirty: true,
     next: "改绑后，核对旧好友的排队请求和目录编号是否失效。",
     coverage: ["实际收件尚未验证。"], comparison: { label: "与第 10 版比较", since: at - 86400, complete: true },
-    capabilities: [cap, { ...cap, id: "qq-old", name: "手机简报", purpose: "手机可读取项目里的精选变化。", needsReview: false }],
+    capabilities: [cap, { ...cap, id: "flow-qq-old", name: "手机简报", purpose: "手机可读取项目里的精选变化。", needsReview: false }],
     changes: [{ kind: "added", title: "新增配对倒计时", detail: "配对码显示剩余时间。", evidence }],
     observations: Array.from({length: 9}, (_,i) => ({
       id: "o" + i, at, title: "操作记录 " + (i+1), detail: "需要额外核对。", scope: "工作区",
@@ -78,6 +78,18 @@ function mockDesktop() {
         row.version++;
         throw "项目已变化，请刷新后重试。";
       }
+      if (name === "preview_handoff_analysis") {
+        return { ready: !mock.unconfigured, provider: "示例模型（本机模拟）", token: args.includeDocs ? "with-docs" : "basic",
+          input: JSON.stringify([{ id: 1, kind: "workflow", text: "生成巡查图" },
+            ...(args.includeDocs ? [{ id: 2, kind: "passage", text: "仅支持单日行程。" }] : [])]) };
+      }
+      if (name === "analyze_handoff") {
+        const refs = [{ id: 1, text: "生成巡查图", origin: "docs/trails.md:51" }];
+        return { sections: [
+          {kind: "current", text: "选取路线后得到巡查图。", refs},
+          {kind: "verify", text: "对照一条已知路线和终点。", refs},
+        ] };
+      }
       if (name === "record_project_decision") {
         if (row.version !== args.version) throw "版本不匹配";
         const { entry } = args;
@@ -101,7 +113,7 @@ function mockDesktop() {
   };
 }
 
-async function open(t, width = 460, scheme = "light", setup) {
+async function open(t, width = 460, scheme = "light", setup, args) {
   const page = await browser.newPage({viewport: { width, height: 600 }, colorScheme: scheme});
   page.setDefaultTimeout(5000);
   const errors = [];
@@ -109,7 +121,7 @@ async function open(t, width = 460, scheme = "light", setup) {
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
   await page.setContent('<body class="label-settings"><div id="app" class="stack" style="height:calc(100vh - 106px);margin-top:106px"></div></body>');
   await page.evaluate(mockDesktop);
-  if (setup) await page.evaluate(setup);
+  if (setup) await page.evaluate(setup, args);
   await page.addStyleTag({content: css});
   await page.addScriptTag({content: js});
   assert.deepEqual(errors, []);
@@ -188,6 +200,8 @@ test("首次接手区分提交和净变化，切换项目时清除展开的历�
   await page.getByText("导入观测表", {exact:true}).first().waitFor();
   assert.equal(await page.getByText("把观测资料整理成潮位日报。", {exact:true}).count(), 1);
   assert.ok(!await page.getByText("构建项目", {exact:true}).isVisible());
+  assert.ok(!await page.getByText("潮位数据", {exact:true}).isVisible());
+  await page.getByText("最近工作依据（1 次提交）", {exact:true}).click();
   await page.getByText("潮位数据", {exact:true}).click();
   await page.getByText("支持整月导出", {exact:true}).waitFor();
   await page.getByText("ab34cd56", {exact:true}).waitFor();
@@ -208,7 +222,7 @@ test("写入冲突保留草稿，刷新后显式重试，替代关系可追溯",
   await form.getByLabel("内容").fill("只允许已绑定好友");
   await form.getByLabel("理由").fill("限制读取范围");
   await form.getByLabel("代价").fill("需要配对");
-  await form.getByLabel("适用能力").selectOption("qq");
+  await form.getByLabel("适用能力").selectOption("flow-qq");
   await page.evaluate(() => window.mock.conflict = true);
   await click(form, "保存决策");
   await form.getByText("草稿已保留。").waitFor();
@@ -220,12 +234,12 @@ test("写入冲突保留草稿，刷新后显式重试，替代关系可追溯",
   await click(form, "刷新当前版本");
   await form.getByText("已刷新", {exact:false}).waitFor();
   assert.equal(await form.getByLabel("内容").inputValue(),"只允许已绑定好友");
-  assert.equal(await form.getByLabel("适用能力").inputValue(),"qq");
+  assert.equal(await form.getByLabel("适用能力").inputValue(),"flow-qq");
   await click(form,"保存决策");
   await form.waitFor({state:"hidden"});
   const call = await last(page);
   assert.equal(call.args.version,13);
-  assert.deepEqual(call.args.entry, {kind:"decision",text:"只允许已绑定好友",reason:"限制读取范围",cost:"需要配对",capabilityId:"qq",subject:null,supersedes:null});
+  assert.deepEqual(call.args.entry, {kind:"decision",text:"只允许已绑定好友",reason:"限制读取范围",cost:"需要配对",capabilityId:"flow-qq",subject:null,supersedes:null});
   await click(page,"更新记录");
   await form.getByLabel("内容").fill("重新核对绑定好友");
   await click(form,"保存决策");
@@ -272,19 +286,19 @@ test("关联、接受和合并均需说明理由，分别绑定来源", async t 
   assert.equal((await last(page)).args.entry.subject,"f1");
   await page.getByText("通过记录（", {exact:false}).click();
   await click(page,"关联能力");
-  await form.getByLabel("适用能力").selectOption("qq");
+  await form.getByLabel("适用能力").selectOption("flow-qq");
   await form.getByLabel("理由").fill("校验好友过滤");
   await click(form, "确认关联检查");
   await form.waitFor({state:"hidden"});
   assert.equal((await last(page)).args.entry.subject,"p1");
-  await page.getByText("输入与输出", {exact:true}).first().click();
+  await page.getByText("更多信息", {exact:true}).first().click();
   await click(page, "合并线索");
-  await form.getByLabel("要合并的线索").selectOption("qq-old");
+  await form.getByLabel("要合并的线索").selectOption("flow-qq-old");
   await form.getByLabel("理由").fill("重命名");
   await click(form, "确认合并线索");
   await form.waitFor({state:"hidden"});
-  assert.equal((await last(page)).args.entry.subject,"qq-old");
-  assert.equal((await last(page)).args.entry.capabilityId,"qq");
+  assert.equal((await last(page)).args.entry.subject,"flow-qq-old");
+  assert.equal((await last(page)).args.entry.capabilityId,"flow-qq");
 });
 
 test("断开时仅展示历史通过记录，旧草稿不能再关联到能力", async t => {
@@ -292,7 +306,7 @@ test("断开时仅展示历史通过记录，旧草稿不能再关联到能力",
   await page.getByText("通过记录（", {exact:false}).click();
   await click(page, "关联能力");
   const form = page.getByRole("dialog");
-  await form.getByLabel("适用能力").selectOption("qq");
+  await form.getByLabel("适用能力").selectOption("flow-qq");
   await form.getByLabel("理由").fill("已经检查好友范围");
   await page.evaluate(() => {
     window.mock.conflict = true;
@@ -370,3 +384,117 @@ test("刷新后旧风险已解决，保留原文供参考但禁止转给其他�
   assert.equal(await form.getByLabel("理由").inputValue(), "A 项仅在本机使用");
   assert.equal((await last(page)).name, "project_handoff");
 });
+
+const preview = async page => {
+  await page.locator(".analysis-control summary").click();
+  await click(page, "本地预览");
+  await page.locator(".analysis-control pre").waitFor();
+};
+
+test("模型解读须先预览和明确发送，资料与来源逐段显示，本机未决项仍保留", async t => {
+  const page = await open(t, 320, "dark");
+  await preview(page);
+  assert.deepEqual(await last(page), { name: "preview_handoff_analysis",
+    args: {projectKey: "one", version: 12, includeDocs: false} });
+  assert.doesNotMatch(await page.locator("pre").innerText(), /单日行程/);
+  await click(page, "取消");
+  await page.getByRole("checkbox", {name: /另附/}).check();
+  await click(page, "本地预览");
+  await page.getByText(/仅支持单日行程/).waitFor();
+  await fits(page);
+  await capture(page, "preview");
+  assert.ok(await page.evaluate(() => window.mock.calls.every(c => !["analyze_handoff","acknowledge_handoff","record_project_decision"].includes(c.name))));
+  await click(page, "发送并解读");
+  await page.getByText("选取路线后得到巡查图。").waitFor();
+  assert.deepEqual(await last(page), { name:"analyze_handoff",
+    args: {projectKey:"one", version:12, includeDocs:true, token:"with-docs"} });
+  await button(page, "1 项待确认").waitFor();
+  await page.locator(".interpretation summary").first().click();
+  await page.getByText("docs/trails.md:51").first().waitFor();
+  await fits(page);
+  await click(page, "本地摘要");
+  await page.locator(".purpose").waitFor();
+  await click(page, "模型解读");
+  await click(page, "清除解读");
+  assert.equal(await page.locator(".interpretation").count(), 0);
+  assert.equal(await page.evaluate(() => window.mock.calls.filter(c => c.name === "analyze_handoff").length), 1);
+});
+
+test("模型未配置时可离线检查预览但不能提交，旧快照不提供解读", async t => {
+  const page = await open(t, 460, "light", () => { window.mock.unconfigured = true; });
+  await preview(page);
+  await page.getByText(/填写模型名称/).waitFor();
+  assert.equal(await button(page, "发送并解读").count(), 0);
+  await page.evaluate(() => { window.mock.report.reading = { current: false, target: "coverage" }; });
+  await click(page, "刷新");
+  await page.getByText(/尚未核对当前仓库/).waitFor();
+  assert.equal(await page.locator(".analysis-control").count(), 0);
+  assert.equal(await page.locator(".workflow-index").count(), 0);
+  assert.equal(await page.evaluate(() => window.mock.calls.some(c => c.name === "analyze_handoff")), false);
+});
+
+test("刷新、切换项目或弃用旧版本后，迟来的解读都不会覆盖当前项目", async t => {
+  const page = await open(t);
+  for (const task of ["refresh", "switch"]) {
+    await preview(page);
+    await page.evaluate(() => { window.mock.pause = "analyze_handoff"; window.mock.resume = null; });
+    await click(page, "发送并解读");
+    await page.waitForFunction(() => window.mock.resume);
+    if (task === "refresh") {
+      await page.evaluate(() => window.mock.report.version++);
+      await click(page, "刷新");
+      await button(page, "已了解第 13 版").waitFor();
+    } else {
+      await page.evaluate(() => window.choose("two"));
+      await page.getByText("独立仓库", {exact:true}).waitFor();
+    }
+    await page.evaluate(() => { window.mock.resume(); return new Promise(resolve => requestAnimationFrame(() => resolve())); });
+    assert.doesNotMatch(await page.locator(".handoff").textContent(), /巡查图|正在请求解读/);
+  }
+});
+
+test("说明冲突不混入可用流程，保留分歧和原始行号", async t => {
+  const page = await open(t, 460, "light", () => {
+    const {report} = window.mock;
+    report.pending = [];
+    report.next = "核对两份导出说明。";
+    report.reading = { current:true, target:"capabilities", flow:"flow-conflict", checks:0 };
+    const cap = report.capabilities[0];
+    report.capabilities = [cap, { ...cap, name:"导出账单", id:"flow-conflict", purpose:"不可擅自采用", output:"错误结果",
+      facets:{conflict:"两处分别写着 CSV、ZIP。"}, evidence:[
+        {kind:"document", path:"docs/accounts.md", line:31, label:"导出 CSV"},
+        {kind:"document", path:"README.md", line:45, label:"导出 ZIP"},
+      ] }];
+  });
+  assert.doesNotMatch(await page.locator(".workflow-index").innerText(), /导出账单/);
+  await click(page,"核对操作依据");
+  const first = page.locator(".reading-section").first().locator("article").first();
+  assert.match(await first.innerText(), /导出账单.*|说明有分歧/);
+  assert.doesNotMatch(await first.innerText(), /错误结果|不可擅自采用/);
+  await first.locator(".citations summary").click();
+  assert.match(await first.innerText(), /accounts.md:31/);
+  assert.match(await first.innerText(), /README.md:45/);
+  await fits(page);
+  await capture(page, "disputed");
+});
+
+if (process.env.KVBA_UI_CHECKOUT) {
+  const data = JSON.parse(require("node:fs").readFileSync(process.env.KVBA_UI_CHECKOUT,"utf8"));
+  for (const [width, scheme] of [[460,"light"],[320,"dark"]]) {
+    test("本机隔离的实际项目投影 · " + width + "px", async t => {
+      const page = await open(t, width, scheme, view => {
+        Object.assign(window.mock.report, view, {projectKey:"one"});
+      }, data);
+      await page.getByRole("heading",{name:data.name, exact:true}).waitFor();
+      await fits(page);
+      await capture(page,"checkout-" + scheme);
+      const top = await page.locator(".next-step h3").boundingBox();
+      const footer = await page.locator(".receipt").boundingBox();
+      assert.ok(top.y + top.height < footer.y, "首屏应看见下一步");
+      await page.locator(".workflow-index").click();
+      await fits(page);
+      await capture(page,"workflows-" + scheme);
+      assert.ok(await page.evaluate(() => window.mock.calls.every(c => c.name === "project_handoff")));
+    });
+  }
+}

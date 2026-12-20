@@ -21,7 +21,9 @@ const matches = computed(() => {
 <template>
   <section class="reading-section">
     <h3>仍待确认</h3>
-    <p v-if="!issues.length" class="reading-note">现有记录中没有未决项。</p>
+    <p v-if="!issues.length" class="reading-note">{{ data.passed.some(p => !p.stale)
+      ? "没有记录到未解决的问题。已通过的检查只适用于当时的执行范围。"
+      : "尚未记录到未解决的问题，也没有适用于当前版本的检查结果。" }}</p>
     <MoreRows :items="issues" :limit="3" label="未决事项" v-slot="{ item }">
       <article :key="item.id" class="reading-entry">
         <div class="reading-row">

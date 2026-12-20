@@ -30,10 +30,17 @@
 .handoff .reading-link:disabled { cursor: default; }
 .handoff summary { width: fit-content; padding-block: 4px; }
 .handoff .reading-link:enabled:hover, .handoff summary:hover { text-decoration: underline; text-underline-offset: 3px; }
-.handoff .purpose { margin-top: 7px; }
-.handoff .workflow-index { display: block; text-align: left; overflow-wrap: anywhere; }
-.handoff .recent-work { margin: 8px 0 2px; border-top: 1px solid var(--divider); padding-top: 8px; }
-.handoff .recent-work h3 { font-size: 14px; }
+.handoff .purpose { margin-block: 7px 3px; line-height: 1.65; }
+.handoff .flow-list { display: flex; align-items: baseline; gap: 9px; }
+.handoff .flow-list span { flex: none; }
+.handoff .workflow-index { text-align: left; overflow-wrap: anywhere; line-height: 1.6; }
+.handoff .reading-point { margin-top: 6px; }
+.handoff .reading-point b, .handoff .reason b { font-family: var(--heading); margin-inline-end: 8px; }
+.handoff .inline-evidence { min-height: 22px; margin-inline-start: 6px; }
+.handoff .reason { margin-top: 6px; }
+.handoff .reason p { margin-bottom: 3px; }
+.handoff .recent-work { margin: 0 0 1px; }
+.handoff .recent-work[open] { padding-bottom: 7px; }
 .handoff .work-topic summary span { margin-inline-start: 7px; color: var(--ink); font-weight: 400; }
 .handoff .work-topic article { padding-inline-start: 10px; margin-bottom: 8px; border-inline-start: 2px solid var(--divider); }
 .handoff .work-topic article > code { display: block; font-size: 12px; color: var(--muted); unicode-bidi: isolate; }
@@ -46,7 +53,12 @@
   clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 81%, 0 100%);
 }
 .handoff .next-step h3 { font-size: 14px; color: var(--primary); margin-bottom: 3px; }
-.handoff .next-step p { font-size: 15px; line-height: 1.65; font-weight: 600; }
+.handoff .next-step p { font-size: 14px; line-height: 1.6; font-weight: 500; }
+.handoff .expected {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 10px;
+  font-size: 13px; line-height: 1.55; margin: 4px 0 2px;
+}
+.handoff .expected dt { color: var(--muted); }
 .handoff .next-step .reading-options { column-gap: 20px; }
 .handoff .coverage summary { color: var(--muted); font-weight: 500; }
 .handoff .coverage ul { padding-inline-start: 16px; }

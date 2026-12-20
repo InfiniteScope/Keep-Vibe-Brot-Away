@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, shallowRef, watch } from "vue";
-import { handoff, isWorkflow, when, type Decision, type DecisionInput, type Handoff, type Period } from "../lib/handoff";
+import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from "vue";
+import { handoff, isWorkflow, when, type Destination, type Decision, type DecisionInput, type Handoff, type Period } from "../lib/handoff";
 import Capabilities from "./handoff/Capabilities.vue";
 import Citations from "./handoff/Citations.vue";
 import DecisionEditor from "./handoff/DecisionEditor.vue";
@@ -16,7 +16,41 @@ const labels = { added: "新增", removed: "移除", changed: "变化", resolved
 const draft = shallowRef<DecisionInput>();
 const error = ref(""), feedback = ref("");
 const changes = ref<HTMLElement>(), checks = ref<HTMLElement>(), abilities = ref<HTMLElement>();
-const workflows = computed(() => data.value?.capabilities.filter(isWorkflow) ?? []);
+const coverage = ref<HTMLDetailsElement>(), decisions = ref<HTMLElement>(), history = ref<HTMLDetailsElement>();
+const workflows = computed(() => data.value?.capabilities.filter(cap => isWorkflow(cap) && !cap.facets.conflict) ?? []);
+const current = computed(() => data.value?.linked && data.value.reading?.current !== false);
+const why = computed(() => data.value?.reading?.rationale);
+const example = computed(() => {
+  const reading = data.value?.reading;
+  if (reading?.target !== "capabilities" || !reading.current) return;
+  return workflows.value.find(cap => cap.id === reading.flow && cap.output && (cap.facets.trigger || cap.input));
+});
+const featured = computed(() => {
+  const flows = workflows.value;
+  const selected = flows.slice(0, 2);
+  const names = selected.map(cap => cap.name).join("、");
+  return flows.length > selected.length ? names + "等 " + flows.length + " 项" : names;
+});
+const whyInSummary = computed(() => {
+  const reason = why.value;
+  if (reason?.source !== "commit" || data.value?.reading?.net) return false;
+  const body = reason.text.replace(/^[^:：]{1,52}[:：]\s*/, "");
+  return !!body && data.value?.reading?.recent.includes(body);
+});
+const expanded = ref(false);
+const longPurpose = computed(() => Array.from(data.value?.purpose ?? "").length > 100);
+const intro = computed(() => {
+  const value = data.value?.purpose ?? "";
+  return longPurpose.value && !expanded.value ? Array.from(value).slice(0, 78).join("") + "…" : value;
+});
+const actions: Record<Destination, string> = {
+  checks: "查看检查记录", decisions: "查看决策", changes: "查看净变化", capabilities: "核对操作依据", coverage: "查看读取范围",
+};
+function openTarget(target: Destination | "history") {
+  const section = { capabilities: abilities, decisions, checks, changes, coverage, history }[target].value;
+  if (section instanceof HTMLDetailsElement) section.open = true;
+  void nextTick(() => jump(section));
+}
 type Request = "read" | "acknowledge" | "record";
 const busy = ref<Request>();
 const disabled = computed(() => !!busy.value || !data.value?.saved);
@@ -41,6 +75,11 @@ async function request(task: Request, selected = period.value, entry?: DecisionI
     if (ticket !== generation) return;
     if (fresh.projectKey !== key || (shown && fresh.version < shown.version)) {
       throw new Error("项目或版本已变化，请刷新后重试。");
+    }
+    if (shown?.version !== fresh.version) {
+      expanded.value = false;
+      if (history.value) history.value.open = false;
+      if (coverage.value) coverage.value.open = false;
     }
     data.value = fresh;
     period.value = selected;
@@ -109,17 +148,72 @@ function jump(target?: HTMLElement) {
               <span v-if="data.dirty" class="caution">有未提交改动</span>
               <span v-if="!data.linked">仅本机记录</span>
             </div>
-            <p v-if="data.purpose" class="purpose">{{ data.purpose }}</p>
-            <button v-if="workflows.length" class="reading-link workflow-index" @click="jump(abilities)">
-              {{ workflows.slice(0, 3).map(cap => cap.name).join(" · ") }}{{ workflows.length > 3 ? " 等" : "" }} ›
-            </button>
           </header>
-          <section v-if="data.history?.groups.length" class="recent-work" aria-label="最近工作">
-            <div class="reading-row">
-              <h3>最近工作</h3>
-              <span class="reading-meta">{{ data.history.count }} 次提交 · 验证结果另列</span>
-            </div>
-            <MoreRows :items="data.history.groups" :limit="2" label="工作主题" v-slot="{ item: group }">
+          <p v-if="!data.saved" class="warning" role="alert">当前结果仅本次可见。请刷新并确认保存成功后再记录决策或阅读位置。</p>
+          <p v-if="!current" class="caution reading-note">以下是上次保存的内容。尚未核对当前仓库。</p>
+          <SemanticBrief :data="data" :disabled="disabled">
+            <p v-if="data.purpose" class="purpose">{{ intro }}<button v-if="longPurpose" :aria-expanded="expanded"
+              class="reading-link inline-evidence" @click="expanded = !expanded">{{ expanded ? "收起说明" : "完整说明" }}</button></p>
+            <p v-if="current && workflows.length" class="flow-list">
+              <span class="reading-meta">操作说明</span>
+              <button class="reading-link workflow-index" @click="openTarget('capabilities')">
+                {{ featured }}
+              </button>
+            </p>
+            <p v-if="data.reading?.net" class="reading-point">
+              <b>{{ period === "month" ? "这段时间" : "确认后" }}</b>{{ data.reading.net }}
+            </p>
+            <p v-else-if="data.reading?.recent" class="reading-point">
+              <b>最近工作</b>{{ data.reading.recent }}
+              <button v-if="data.history?.groups.length" class="reading-link inline-evidence" @click="openTarget('history')">
+                {{ whyInSummary && why?.source === "commit" ? "理由见 " + why.commit.slice(0, 8) : "查提交" }}
+              </button>
+            </p>
+            <template #priority="{ interpreted }">
+              <section v-if="!interpreted || outstanding || data.reading?.disputed || data.reading?.target === 'decisions'" class="next-step">
+                <div class="reading-row">
+                  <h3>{{ outstanding ? "先处理" : "下一步" }}</h3>
+                  <span v-if="data.reading && current" class="reading-meta">
+                    {{ data.reading.checks ? "本版有 " + data.reading.checks + " 条通过记录" : "本版暂无检查通过记录" }}
+                  </span>
+                </div>
+                <template v-if="example">
+                  <p>对照一条「{{ example.name }}」的实际记录</p>
+                  <dl class="expected">
+                    <dt>{{ example.facets.trigger ? "操作" : "输入" }}</dt><dd>{{ example.facets.trigger || example.input }}</dd>
+                    <dt>文档预期</dt><dd>{{ example.output }}</dd>
+                  </dl>
+                </template>
+                <p v-else>{{ data.next }}</p>
+                <div class="reading-options">
+                  <button v-if="outstanding" class="reading-link" @click="jump(checks)">{{ outstanding }} 项待确认</button>
+                  <button v-else-if="data.reading && data.reading.target !== 'changes'" class="reading-link" @click="openTarget(data.reading.target)">
+                    {{ actions[data.reading.target] }}
+                  </button>
+                  <button v-if="data.changes.length" class="reading-link" @click="jump(changes)">查看 {{ data.changes.length }} 项变化</button>
+                </div>
+              </section>
+              <p v-if="!interpreted && data.reading?.net && data.reading.recent" class="reading-point">
+                <b>最近工作</b>{{ data.reading.recent }}
+                <button v-if="data.history?.groups.length" class="reading-link inline-evidence" @click="openTarget('history')">查提交</button>
+              </p>
+              <details v-if="why?.source === 'user'" class="reason" :key="why.id" :open="why.text.length + why.reason.length + why.cost.length < 106">
+                <summary>你的选择及理由</summary>
+                <p v-if="why.text !== data.purpose">{{ why.text }}</p>
+                <p><b>理由</b>{{ why.reason }}</p>
+                <p v-if="why.cost"><b>代价</b>{{ why.cost }}</p>
+                <button class="reading-link" @click="openTarget('decisions')">查看决策记录</button>
+              </details>
+              <p v-else-if="!interpreted && why?.source === 'commit' && !whyInSummary" class="reading-point">
+                <b>提交中提到的理由</b>{{ why.text }}
+                <button class="reading-link inline-evidence" @click="openTarget('history')">{{ why.commit.slice(0, 8) }}</button>
+              </p>
+            </template>
+          </SemanticBrief>
+          <details v-if="data.history?.groups.length" ref="history" tabindex="-1" class="recent-work">
+            <summary>最近工作依据（{{ data.history.count }} 次提交）</summary>
+            <p class="reading-note">提交记录可能已被后续更改。实际差异见「净变化」，检查结果另列。</p>
+            <MoreRows :key="data.version" :items="data.history.groups" :limit="2" label="工作主题" v-slot="{ item: group }">
               <details :key="group.title + group.commits[0]?.id" class="work-topic">
                 <summary><strong>{{ group.title }}</strong><span v-if="group.detail && group.detail !== group.title">{{ group.detail }}</span></summary>
                 <article v-for="commit in group.commits" :key="commit.id">
@@ -127,29 +221,18 @@ function jump(target?: HTMLElement) {
                     <code :title="commit.id">{{ commit.id.slice(0, 8) }}</code>
                     <time v-if="commit.at">{{ when(commit.at) }}</time>
                   </div>
-                  <p>{{ commit.subject }}</p>
+                  <p>{{ commit.subject || "本条提交标题不可用" }}</p>
                   <code v-for="file in commit.paths" :key="file" dir="ltr">{{ file }}</code>
                 </article>
               </details>
             </MoreRows>
-            <p class="reading-meta">提交可能被后续修改或撤回，当前差异请看「净变化」。</p>
-          </section>
-          <p v-if="data.history?.note" class="reading-meta">{{ data.history.note }}</p>
-          <section class="next-step">
-            <h3>下一步</h3>
-            <p>{{ data.next || "核对能力范围，再确认本次阅读位置。" }}</p>
-            <div class="reading-options">
-              <button v-if="data.changes.length" class="reading-link" @click="jump(changes)">查看 {{ data.changes.length }} 项变化</button>
-              <button v-if="outstanding" class="reading-link" @click="jump(checks)">{{ outstanding }} 项待确认</button>
-            </div>
-          </section>
-          <p v-if="!data.saved" class="warning" role="alert">当前结果仅本次可见。请刷新并确认保存成功后再记录决策或阅读位置。</p>
-          <details class="coverage" v-if="data.coverage.length">
+            <p class="reading-meta">{{ data.history.note }}</p>
+          </details>
+          <p v-else-if="data.history?.note" class="reading-meta">{{ data.history.note }}</p>
+          <details ref="coverage" tabindex="-1" class="coverage" v-if="data.coverage.length">
             <summary>本次覆盖范围与缺口（{{ data.coverage.length }}）</summary>
             <ul><li v-for="(note, i) in data.coverage" :key="i">{{ note }}</li></ul>
           </details>
-
-          <SemanticBrief :key="data.projectKey + ':' + data.version" :data="data" />
           <div ref="abilities" tabindex="-1">
             <Capabilities :data="data" :disabled="disabled" @merge="edit('merge', null, $event)" />
           </div>
@@ -173,8 +256,10 @@ function jump(target?: HTMLElement) {
               </article>
             </MoreRows>
           </section>
-          <DecisionLog :data="data" :disabled="disabled" @create="edit('decision')"
-            @update="edit($event.kind, null, $event.capabilityId, $event)" @withdraw="edit('withdraw', null, null, $event)" />
+          <div ref="decisions" tabindex="-1">
+            <DecisionLog :data="data" :disabled="disabled" @create="edit('decision')"
+              @update="edit($event.kind, null, $event.capabilityId, $event)" @withdraw="edit('withdraw', null, null, $event)" />
+          </div>
           <div ref="checks" tabindex="-1">
             <ReviewChecks :data="data" :disabled="disabled" @accept="edit('accept', $event)" @link="edit('link', $event)" />
           </div>

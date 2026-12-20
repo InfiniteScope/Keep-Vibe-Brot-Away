@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Citation } from "../../lib/handoff";
 
-defineProps<{ items: Citation[] }>();
+defineProps<{ items: Citation[]; workflow?: boolean }>();
 const labels: Record<string, string> = {
   document: "文档声明", manifest: "清单声明", implementation: "实现位置", test: "测试定义",
   workspace: "工作区", commit: "提交记录", execution: "实际执行",
@@ -13,7 +13,7 @@ const labels: Record<string, string> = {
     <summary>查看依据（{{ items.length }}）</summary>
     <ul>
       <li v-for="(source, index) in items" :key="index">
-        <span>{{ labels[source.kind] ?? "本地依据" }}</span>{{ source.label }}
+        <span>{{ workflow && source.kind === "implementation" ? "入口位置" : labels[source.kind] ?? "本地依据" }}</span>{{ source.label }}
         <code v-if="source.path" dir="ltr">{{ source.path }}{{ source.line ? ":" + source.line : "" }}</code>
       </li>
     </ul>
