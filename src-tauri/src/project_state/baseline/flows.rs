@@ -255,7 +255,7 @@ fn reconcile(kept: &mut Capability, mut other: Capability) {
 pub(super) fn describe(inventory: &mut Inventory, files: &[Source]) {
     let anchors = clues(files);
     let mut flows = BTreeMap::new();
-    for doc in files.iter().filter(|f| documents::current(&f.path, &f.text)) {
+    for doc in files.iter().filter(|f| !tradeoffs::record_path(&f.path) && documents::current(&f.path, &f.text)) {
         for mut cap in actions(doc) {
             if let Some(kept) = flows.get_mut(&cap.id) {
                 reconcile(kept, cap);

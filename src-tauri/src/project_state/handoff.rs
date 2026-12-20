@@ -115,6 +115,12 @@ impl store::CognitionSnapshot {
         let mut file_cues = vec![];
         let mut explained = BTreeSet::new();
         let t = &self.project.timeline;
+        if let (Some(old), Some(inv)) = (&base.context, &t.inventory) {
+            for (title, detail, evidence) in relationships::differences(old, &inv.context) {
+                explained.extend(evidence.iter().map(|c| c.path.clone()));
+                changes.push(Change { kind: "changed", title, detail, evidence });
+            }
+        }
         for (id, new) in &now.capabilities {
             let old = base.capabilities.get(id);
             if old.is_some_and(|o| o.digest == new.digest && o.name == new.name) {
@@ -358,6 +364,7 @@ impl store::CognitionSnapshot {
             json!({"projectKey":self.project_key,"version":self.project.revision,"saved":saved,"updatedAt":t.updated,
             "acknowledgedVersion":t.acknowledged.as_ref().map(|p|p.version),"acknowledgedAt":t.acknowledged_at,
             "name":name,"purpose":purpose,"head":inv.and_then(|i|i.head.as_ref()),"dirty":inv.is_some_and(|i|i.dirty),
+            "context":inv.map(|i|&i.context).cloned().unwrap_or_default(),
             "linked":linked,"coverage":coverage,"next":action,"reading":reading,
             "comparison":{"label":comparison.label,"since":comparison.base.map(|p|p.at),"complete":comparison.complete},
             "capabilities":capabilities,"changes":changes,"decisions":decisions,"pending":pending,

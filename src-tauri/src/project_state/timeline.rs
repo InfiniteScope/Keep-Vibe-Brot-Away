@@ -17,6 +17,9 @@ records! { derive(Debug,PartialEq,Eq)
         pub version:u64, pub at:i64, pub segment:u64, pub partial:bool,
         pub capabilities:BTreeMap<String,Summary>,pub files:BTreeMap<String,String>,
         pub pending:BTreeMap<String,Pending>, pub decisions:BTreeSet<String>,
+        // None is an old or unobserved baseline, not a project with no routes.
+        #[serde(default, skip_serializing_if="Option::is_none")]
+        pub context:Option<relationships::Baseline>,
     }
 
     pub(crate) struct Pending {
@@ -63,7 +66,12 @@ impl Inventory {
 impl Timeline {
     pub(crate) fn valid(&self, version: u64) -> bool {
         let valid_point = |c: &Checkpoint| {
-            c.version <= version && c.segment <= self.segment && c.at >= 0 && c.at <= 253402214399 && c.files.keys().all(|p| review::visible(p))
+            c.version <= version
+                && c.segment <= self.segment
+                && c.at >= 0
+                && c.at <= 253402214399
+                && c.files.keys().all(|p| review::visible(p))
+                && c.context.as_ref().is_none_or(relationships::valid)
         };
         self.acknowledged.as_ref().is_none_or(valid_point)
             && self.acknowledged.is_some() == self.acknowledged_at.is_some()
@@ -74,7 +82,8 @@ impl Timeline {
             && self.expired_accepts.is_subset(&self.decisions.iter().filter(|d| d.entry.kind == Kind::Accept).map(|d| d.id.clone()).collect())
             && self.risks.iter().all(|(id, r)| r.id == *id && review::visible(&r.path))
             && self.inventory.as_ref().is_none_or(|i| {
-                i.capabilities.iter().all(|(id, c)| id == &c.id && c.evidence.iter().all(|e| review::visible(&e.path)))
+                i.context_valid()
+                    && i.capabilities.iter().all(|(id, c)| id == &c.id && c.evidence.iter().all(|e| review::visible(&e.path)))
                     && i.files.keys().all(|p| review::visible(p))
             })
             && decisions::valid_history(&self.decisions, version)
@@ -208,6 +217,7 @@ impl store::CognitionSnapshot {
             capabilities,
             files: i.map(|v| v.files.clone()).unwrap_or_default(),
             pending,
+            context: i.map(|v| relationships::summarize(&v.context)),
             decisions: t.active().map(|d| d.id.clone()).collect(),
         }
     }

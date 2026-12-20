@@ -1,9 +1,11 @@
 //! Sample only a linked checkout. Keep names and content fingerprints local,
 //! never shell out to package scripts or follow a path supplied by a manifest.
-use super::capability::{Capability, Inventory};
+use super::capability::{Capability, Citation, Inventory, Route, Tradeoff};
 use crate::{codex, prelude::*, workunit::git};
 
+mod bridges;
 mod claims;
+mod diagrams;
 mod documents;
 mod entries;
 mod flows;
@@ -12,10 +14,11 @@ pub(super) mod replay;
 mod targets;
 #[cfg(test)]
 mod tests;
+mod tradeoffs;
 #[cfg(test)]
 mod varied;
 
-const FILES: usize = 96;
+const FILES: usize = 160;
 const BYTES: usize = 4 * 1024 * 1024;
 const PER_FILE: usize = 256 * 1024;
 const LIST_BYTES: usize = 1024 * 1024;
@@ -75,7 +78,7 @@ fn prose_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
 /// Plain, bounded claims for the optional local preview. The caller verifies
 /// the sampled file fingerprint. Never treat a document as instructions.
 pub(super) fn current_passages(path: &str, text: &str) -> Vec<(usize, String)> {
-    if text.len() > PER_FILE || priority(path).is_none() || !documents::current(path, text) {
+    if text.len() > PER_FILE || tradeoffs::record_path(path) || priority(path).is_none() || !documents::current(path, text) {
         return vec![];
     }
     documents::sections(text)
@@ -155,7 +158,13 @@ fn priority(path: &str) -> Option<u8> {
         "package.json" | "cargo.toml" | "pyproject.toml" | "go.mod" => 2,
         _ if source && (lower.ends_with(".vue") || lower.ends_with(".tsx") || lower.ends_with(".jsx") || lower.ends_with(".svelte")) => 3,
         _ if source && matches!(name, "routes.py" | "routes.js" | "routes.ts" | "server.py" | "server.js" | "server.ts") => 4,
-        _ if lower.starts_with("docs/") && name.ends_with(".md") && documents::current_path(&lower) => 5,
+        _ if name.ends_with(".md") && tradeoffs::record_path(&lower) => 5,
+        _ if name.ends_with(".md")
+            && (lower.starts_with("docs/") || matches!(name, "architecture.md" | "design.md" | "overview.md"))
+            && documents::current_path(&lower) =>
+        {
+            5
+        }
         _ if source && (lower.starts_with("tests/") || name == "tests.rs" || name.contains(".test.")) => 6,
         _ if source => 7,
         _ => return None,
@@ -175,7 +184,49 @@ fn candidates<'a>(names: impl Iterator<Item = &'a [u8]>) -> (Vec<&'a str>, usize
         }
     }
     omitted += paths.len().saturating_sub(FILES);
-    (paths.into_iter().take(FILES).map(|(_, p)| p).collect(), omitted)
+    (interleave(paths), omitted)
+}
+
+// Give each source family a turn, and each owning directory a turn
+// within its family. The byte budget may run out before the file limit.
+fn interleave(paths: BTreeSet<(u8, &str)>) -> Vec<&str> {
+    let mut directories = BTreeMap::new();
+    let mut grouped = Vec::with_capacity(paths.len());
+    for (rank, path) in paths {
+        let lower = path.to_ascii_lowercase();
+        let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+        let family = match rank {
+            0..=2 => "entry",
+            3 => "view",
+            5 if tradeoffs::record_path(&lower) => "decision",
+            5 => "docs",
+            6 => "test",
+            _ => match file.rsplit_once('.').map(|(_, ext)| ext) {
+                Some("js" | "ts" | "mjs" | "cjs") => "script",
+                Some(ext) => ext,
+                _ => "other",
+            },
+        };
+        let turn = directories.entry((family, dir)).or_insert(0usize);
+        grouped.push((rank, *turn, path, family));
+        *turn += 1;
+    }
+    grouped.sort_unstable();
+    let mut families = BTreeMap::new();
+    let mut order = Vec::with_capacity(grouped.len());
+    for (rank, _, path, family) in grouped {
+        let turn = families.entry(family).or_insert(0usize);
+        let weight = match family {
+            "entry" | "view" | "script" => 3,
+            "docs" | "decision" | "test" => 1,
+            _ => 4,
+        };
+        let round = if rank == 0 { 0 } else { 1 + *turn / weight };
+        order.push((round, rank, *turn, path));
+        *turn += 1;
+    }
+    order.sort_unstable();
+    order.into_iter().take(FILES).map(|(_, _, _, path)| path).collect()
 }
 
 fn load(paths: Vec<&str>, omitted: usize, mut read: impl FnMut(&str, usize) -> Option<String>) -> (Inventory, Vec<Source>) {
@@ -195,6 +246,9 @@ fn load(paths: Vec<&str>, omitted: usize, mut read: impl FnMut(&str, usize) -> O
     }
     entries::describe(&mut inventory, &sources);
     flows::describe(&mut inventory, &sources);
+    inventory.context.routes = diagrams::collect(&sources);
+    inventory.context.routes.extend(bridges::collect(&sources).into_iter().take(12));
+    inventory.context.choices = tradeoffs::collect(&sources).into_iter().take(10).collect();
     (inventory, sources)
 }
 

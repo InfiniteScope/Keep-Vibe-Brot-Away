@@ -8,6 +8,25 @@ records! { derive(Debug, Default, PartialEq, Eq)
         pub name: String, pub purpose: String,
         pub capabilities: BTreeMap<String, Capability>,
         pub files: BTreeMap<String, String>, pub omitted: usize,
+        #[serde(default,skip_serializing_if="ProjectContext::is_empty")]
+        pub context: ProjectContext,
+    }
+
+    pub(crate) struct ProjectContext {
+        pub routes:Vec<Route>, pub choices:Vec<Tradeoff>,
+    }
+
+    /// Each message belongs only to the transition between adjacent steps.
+    /// A static pair of declarations cannot establish a runtime dependency.
+    pub(crate) struct Route {
+        pub title:String, pub channel:String, pub group:usize, pub steps:Vec<String>,
+        pub messages:Vec<String>, pub evidence:Vec<Citation>,
+    }
+
+    /// Decisions documented by the project. These never become user decisions.
+    pub(crate) struct Tradeoff {
+        pub title:String, pub decision:String, pub reason:String, pub cost:String,
+        pub alternative:String, pub accepted:bool, pub evidence:Vec<Citation>,
     }
 
     pub(crate) struct Capability {
@@ -46,5 +65,54 @@ impl Inventory {
         if !capability.evidence.is_empty() {
             self.capabilities.insert(capability.id.clone(), capability);
         }
+    }
+}
+
+impl ProjectContext {
+    fn is_empty(&self) -> bool {
+        self.routes.is_empty() && self.choices.is_empty()
+    }
+}
+
+impl Inventory {
+    // Never accept a dangling cue or a link to a file outside the sample.
+    pub(super) fn context_valid(&self) -> bool {
+        let clean =
+            |s: &str| s.len() <= 1024 && !s.chars().any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'));
+        let cited = |list: &[Citation], kind: &str| {
+            (1..=40).contains(&list.len())
+                && list.iter().all(|c| {
+                    c.kind == kind && self.files.contains_key(&c.path) && c.line.is_some_and(|n| n > 0 && n <= 256 * 1024) && clean(&c.label)
+                })
+        };
+        self.context.routes.len() <= 24
+            && self.context.choices.len() <= 10
+            && self.context.routes.iter().all(|r| {
+                !r.title.is_empty()
+                    && clean(&r.title)
+                    && (2..=13).contains(&r.steps.len())
+                    && r.steps.len() == r.messages.len() + 1
+                    && r.steps.iter().all(|s| !s.is_empty() && clean(s))
+                    && r.messages.iter().all(|s| clean(s))
+                    && match r.channel.as_str() {
+                        "diagram" => r.group > 0 && cited(&r.evidence, "document") && r.evidence.iter().all(|e| e.path == r.evidence[0].path),
+                        "ipc" | "http" => {
+                            r.group == 0
+                                && r.steps.len() == 2
+                                && r.steps[0] != r.steps[1]
+                                && r.evidence.len() >= 2
+                                && cited(&r.evidence, "implementation")
+                                && r.steps.iter().zip(&r.evidence).all(|(path, e)| path == &e.path)
+                        }
+                        _ => false,
+                    }
+            })
+            && self.context.choices.iter().all(|d| {
+                !d.decision.is_empty()
+                    && (!d.cost.is_empty() || !d.reason.is_empty())
+                    && [&d.title, &d.decision, &d.cost, &d.alternative, &d.reason].into_iter().all(|s| clean(s))
+                    && cited(&d.evidence, "document")
+                    && d.evidence.iter().all(|e| e.path == d.evidence[0].path)
+            })
     }
 }

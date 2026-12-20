@@ -278,3 +278,28 @@ fn stated_inputs_and_outputs_are_cited_without_private_values_or_examples() {
     assert!(cap.evidence.iter().any(|c| c.line == Some(8)));
     assert!(!serde_json::to_string(&i).unwrap().contains("privatevalue"));
 }
+
+#[test]
+fn a_large_view_layer_or_test_tree_cannot_starve_other_modules() {
+    let mut paths = (0..FILES * 2)
+        .flat_map(|n| {
+            [format!("ui/screens/page{n}.vue"), format!("src/a/{n}.ts"), format!("tests/integration/{n}.ts"), format!("api/a/{n}.py")]
+        })
+        .collect_vec();
+    let required = [
+        "README.md",
+        "docs/adr/001-queue.md",
+        "src/z/client.ts",
+        "api/z/delivery.py",
+        "ui/z/Parcel.vue",
+        "docs/architecture.md",
+        "src/server.ts",
+    ];
+    paths.extend(required.iter().map(|s| s.to_string()));
+    let (picked, missing) = candidates(paths.iter().map(|s| s.as_bytes()));
+    assert_eq!(picked.len(), FILES);
+    assert_eq!(missing + picked.len(), paths.len());
+    assert!(required.iter().all(|p| picked[..24].contains(p)), "{:?}", &picked[..24]);
+    let (reversed, _) = candidates(paths.iter().rev().map(|s| s.as_bytes()));
+    assert_eq!(picked, reversed);
+}

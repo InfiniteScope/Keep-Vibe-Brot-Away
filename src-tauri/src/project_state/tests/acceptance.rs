@@ -2,7 +2,7 @@
 //! profile, a running webview, a configured model or any project commands.
 use super::*;
 
-async fn checkout(files: &[(&str, &str)]) -> (tempfile::TempDir, String) {
+pub(super) async fn checkout(files: &[(&str, &str)]) -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().to_str().unwrap().trim_start_matches(r"\\?\").to_owned();
     assert!(workunit::git::git_command(&path, &["init", "--quiet", "--template="]).status().await.unwrap().success());
@@ -14,7 +14,7 @@ async fn checkout(files: &[(&str, &str)]) -> (tempfile::TempDir, String) {
     (dir, path)
 }
 
-async fn read(s: &mut CognitionSnapshot, path: &str) -> Value {
+pub(super) async fn read(s: &mut CognitionSnapshot, path: &str) -> Value {
     if s.update_inventory(path, false).await {
         s.changed(NOW);
     }
@@ -24,7 +24,7 @@ async fn read(s: &mut CognitionSnapshot, path: &str) -> Value {
     view
 }
 
-async fn first_read(files: &[(&str, &str)]) -> Value {
+pub(super) async fn first_read(files: &[(&str, &str)]) -> Value {
     let (_dir, path) = checkout(files).await;
     let view = read(&mut CognitionSnapshot::new(KEY, vec![], vec![]), &path).await;
     assert_eq!(view["acknowledgedVersion"], Value::Null);

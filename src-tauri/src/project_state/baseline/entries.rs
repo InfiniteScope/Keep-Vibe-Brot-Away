@@ -67,7 +67,7 @@ pub(super) fn description(s: &str) -> Option<String> {
 fn overview(inventory: &mut Inventory, files: &[Source]) {
     let mut cap = Capability { id: "overview".into(), name: "项目用途".into(), ..Default::default() };
     let mut has_fields = false;
-    let readme = files.iter().find(|f| !f.path.contains('/') && documents::current(&f.path, &f.text));
+    let readme = files.iter().find(|f| !f.path.contains('/') && !tradeoffs::record_path(&f.path) && documents::current(&f.path, &f.text));
     if let Some(f) = readme {
         let mut heading = false;
         for (n, s) in prose_lines(&f.text).take_while(|(n, _)| *n <= 64) {
