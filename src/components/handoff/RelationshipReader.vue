@@ -2,7 +2,6 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { when, type Handoff } from "../../lib/handoff";
 import { availableChoices, branches, sharedTerms, sourceLines, type Topic } from "../../lib/relationships";
-import Citations from "./Citations.vue";
 
 const props = defineProps<{ data: Handoff; current: boolean }>();
 const dialog = ref<HTMLDialogElement>();
@@ -28,7 +27,8 @@ const steps = computed(() => {
       seen.add(index);
       return [{ index, term }];
     });
-    return { label, message: route.value.messages[i], others: branches(routes.value, route.value, i), matches };
+    const note = props.data.context?.notes?.find(n => n.subject === label && n.source.path === route.value.evidence[0]?.path)?.source;
+    return { label, note, message: route.value.messages[i], others: branches(routes.value, route.value, i), matches };
   }) ?? [];
 });
 const exit = () => dialog.value?.close();
@@ -83,6 +83,7 @@ function follow(path: number, at: number) {
         <ol class="route">
           <li v-for="(step, index) in steps" :key="index" :data-index="index" tabindex="-1">
             <p class="node" :class="{ selected: index === active }">{{ step.label }}</p>
+            <p v-if="step.note" class="explanation">{{ step.note.label }} <span class="reading-meta" :title="step.note.path">第 {{ step.note.line }} 行</span></p>
             <div v-if="step.others.length" class="branches">
               <span class="reading-meta">其他去向</span>
               <button v-for="other in step.others" :key="other.index" class="reading-link" @click="follow(other.index, index)">
@@ -132,7 +133,13 @@ function follow(path: number, at: number) {
               <dd><code dir="ltr">{{ step }}:{{ call.evidence[j]?.line }}</code></dd>
             </template>
           </dl>
-          <Citations v-if="call.evidence.length > 2" :items="call.evidence.slice(2)" />
+          <template v-for="note in data.context?.notes?.filter(n => n.subject === call.title)" :key="note.subject">
+            <p class="explanation">{{ note.source.label }}</p>
+            <p class="origin"><code dir="ltr">{{ note.source.path }}:{{ note.source.line }}</code></p>
+          </template>
+          <p v-for="registration in call.evidence.slice(2)" :key="registration.path" class="origin">
+            <span>{{ registration.label }}</span><code dir="ltr">{{ registration.path }}:{{ registration.line }}</code>
+          </p>
         </article>
       </template>
     </div>

@@ -1,8 +1,9 @@
 //! Sample only a linked checkout. Keep names and content fingerprints local,
 //! never shell out to package scripts or follow a path supplied by a manifest.
-use super::capability::{Capability, Citation, Inventory, Route, Tradeoff};
+use super::capability::{Capability, Citation, Inventory, Note, Route, Tradeoff};
 use crate::{codex, prelude::*, workunit::git};
 
+mod annotations;
 mod bridges;
 mod claims;
 mod diagrams;
@@ -249,6 +250,7 @@ fn load(paths: Vec<&str>, omitted: usize, mut read: impl FnMut(&str, usize) -> O
     inventory.context.routes = diagrams::collect(&sources);
     inventory.context.routes.extend(bridges::collect(&sources).into_iter().take(12));
     inventory.context.choices = tradeoffs::collect(&sources).into_iter().take(10).collect();
+    inventory.context.notes = annotations::collect(&sources, &inventory.context.routes);
     (inventory, sources)
 }
 

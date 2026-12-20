@@ -3,6 +3,7 @@
 use super::*;
 
 mod graph;
+mod table;
 use graph::{Graph, name};
 
 #[cfg(test)]
@@ -27,6 +28,7 @@ fn skip_heading(heading: &str) -> bool {
                 | "previous"
                 | "history"
                 | "example"
+                | "drafts"
                 | "examples"
                 | "sample"
                 | "samples"
@@ -72,6 +74,7 @@ pub(super) fn collect(files: &[Source]) -> Vec<Route> {
         let mut sections = [(false, false, ""); 7];
         let mut active = sections[0];
         let mut code = None;
+        let mut table = table::Transfers::default();
         let mut comment = false;
         let mut block = Vec::new();
         for (index, line) in file.text.lines().take(2400).enumerate() {
@@ -86,6 +89,18 @@ pub(super) fn collect(files: &[Source]) -> Vec<Route> {
                 }
                 continue;
             }
+            if !comment
+                && !active.0
+                && raw.starts_with('|')
+                && raw.ends_with('|')
+                && raw.len() <= LINE_LIMIT
+                && !line.starts_with("    ")
+                && !line.starts_with('\t')
+            {
+                table.row(raw, index + 1);
+                continue;
+            }
+            table.finish(file, active.2, &mut routes);
             if comment || raw.contains("<!--") {
                 comment = !raw.contains("-->");
                 continue;
@@ -126,6 +141,7 @@ pub(super) fn collect(files: &[Source]) -> Vec<Route> {
                 collect_block(file, active.2, "text", &[(index + 1, documents::item(raw).unwrap_or(raw))], &mut routes);
             }
         }
+        table.finish(file, active.2, &mut routes);
         if routes.len() >= MAX_ROUTES {
             break;
         }

@@ -165,7 +165,7 @@ fn field(key: &str) -> Option<Field> {
     })
 }
 
-fn clean(raw: &str) -> Option<String> {
+pub(super) fn clean(raw: &str) -> Option<String> {
     let s = entries::prose(raw, 160)?;
     let lower = s.to_ascii_lowercase();
     if ignored(&lower)
@@ -339,7 +339,7 @@ fn statement(raw: &str) -> Option<String> {
     clean(&format!("{start}{name}{end}"))
 }
 
-fn instruction(s: &str) -> bool {
+pub(super) fn instruction(s: &str) -> bool {
     s.starts_with(['请', '你', '先', '再'])
         || contains_any(
             s,

@@ -135,6 +135,7 @@ export interface Tradeoff {
 export interface ProjectContext {
   routes: ProjectRoute[];
   choices: Tradeoff[];
+  notes?: { subject: string; source: Citation }[];
 }
 
 export interface Handoff {

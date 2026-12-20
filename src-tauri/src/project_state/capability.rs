@@ -14,6 +14,11 @@ records! { derive(Debug, Default, PartialEq, Eq)
 
     pub(crate) struct ProjectContext {
         pub routes:Vec<Route>, pub choices:Vec<Tradeoff>,
+        #[serde(default,skip_serializing_if="Vec::is_empty")] pub notes:Vec<Note>,
+    }
+
+    pub(crate) struct Note {
+        pub subject:String, pub source:Citation,
     }
 
     /// Each message belongs only to the transition between adjacent steps.
@@ -70,7 +75,7 @@ impl Inventory {
 
 impl ProjectContext {
     fn is_empty(&self) -> bool {
-        self.routes.is_empty() && self.choices.is_empty()
+        self.routes.is_empty() && self.choices.is_empty() && self.notes.is_empty()
     }
 }
 
@@ -85,7 +90,18 @@ impl Inventory {
                     c.kind == kind && self.files.contains_key(&c.path) && c.line.is_some_and(|n| n > 0 && n <= 256 * 1024) && clean(&c.label)
                 })
         };
-        self.context.routes.len() <= 24
+        self.context.notes.len() <= 32
+            && self.context.notes.iter().all(|n| {
+                cited(std::slice::from_ref(&n.source), "document")
+                    && self.context.routes.iter().any(|r| {
+                        if r.channel == "diagram" {
+                            r.evidence.first().is_some_and(|e| e.path == n.source.path) && r.steps.contains(&n.subject)
+                        } else {
+                            r.title == n.subject
+                        }
+                    })
+            })
+            && self.context.routes.len() <= 24
             && self.context.choices.len() <= 10
             && self.context.routes.iter().all(|r| {
                 !r.title.is_empty()

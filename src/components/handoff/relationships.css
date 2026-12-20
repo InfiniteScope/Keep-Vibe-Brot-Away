@@ -45,6 +45,9 @@ select {
 .branches { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; }
 .branches button, .cross-link { text-align: left; overflow-wrap: anywhere; }
 .cross-link { display: block; }
+.explanation { font-size: 13px; color: var(--muted); margin-top: 3px; }
+.explanation span { white-space: nowrap; }
+.call .explanation { margin-top: 7px; }
 .origin { font-size: 12px; margin-top: 8px; color: var(--muted); }
 .origin span { margin-right: 8px; }
 code { font-family: "Cascadia Mono", Consolas, monospace; unicode-bidi: isolate; user-select: all; }
