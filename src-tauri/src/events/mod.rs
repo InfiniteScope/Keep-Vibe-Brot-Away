@@ -2,6 +2,8 @@
 
 use crate::prelude::*;
 
+pub(crate) mod recovery;
+
 pub const SCHEMA: &str = "kvba.event.v1";
 
 pub const MAX_DIFF_CHARS: usize = 6000;
@@ -26,6 +28,7 @@ pub const EVENT_TYPES: &[&str] =
     &["tool.completed", "tool.started", "turn.started", "turn.aborted", "turn.ended", "message.updated", "session.ended"];
 
 pub const MAX_COMMAND_CHARS: usize = 2000;
+pub const MAX_CWD_CHARS: usize = 512;
 pub const MAX_OUTPUT_CHARS: usize = 2000;
 pub const MAX_OUTPUT_REF_CHARS: usize = 1024;
 
@@ -89,16 +92,21 @@ impl NormalizedEvent {
         // Truncate only when necessary, always on UTF-8 boundaries.
         let NormalizedEvent { excerpt, tool_name, emitter, session_id, .. } = &mut self;
         let limits = [(&mut excerpt.diff_head, MAX_DIFF_CHARS), (&mut excerpt.intent, MAX_INTENT_CHARS)];
-        for (value, limit) in limits.into_iter().chain([(tool_name, 64), (emitter, 48), (session_id, 96)]) {
+        for (value, limit) in limits.into_iter().chain([(tool_name, 64), (emitter, 48)]) {
             value.truncate(value.char_indices().nth(limit).map_or(value.len(), |(i, _)| i));
         }
+        compact_identifier(session_id);
         self.excerpt.files.truncate(MAX_FILES);
 
         if let Some(mut exec) = self.execution.take() {
             // Never promote an untrusted execution via an older, conflicting excerpt.
             self.excerpt.exit_code = None;
+            let synthetic = (exec.id.trim().is_empty() && self.id.trim().is_empty()).then(|| {
+                let directory = crate::state::normalize_project_path(&exec.cwd);
+                short_id(serde_json::to_vec(&(directory, exec.command.trim())).unwrap(), 32)
+            });
             exec.command = truncate_chars(exec.command.trim(), MAX_COMMAND_CHARS);
-            exec.cwd = exec.cwd.trim().chars().take(512).collect();
+            exec.cwd = exec.cwd.trim().chars().take(MAX_CWD_CHARS).collect();
             exec.output_ref = exec.output_ref.chars().take(MAX_OUTPUT_REF_CHARS).collect();
             exec.output_excerpt = truncate_chars(&exec.output_excerpt, MAX_OUTPUT_CHARS);
             exec.started_at = normalize_seconds(exec.started_at);
@@ -117,10 +125,14 @@ impl NormalizedEvent {
                 exec.exit_code = None;
             }
             if exec.id.trim().is_empty() {
-                exec.id = format!("exec-{}", if self.id.is_empty() { hash_event(&self) } else { self.id.clone() });
-            } else {
-                exec.id = exec.id.chars().take(96).collect();
+                exec.id = if let Some(scope) = synthetic {
+                    let key = (hash_event(&self), scope, exec.started_at, exec.ended_at, &exec.result_source, exec.exit_code);
+                    format!("exec-{}", short_id(serde_json::to_vec(&key).unwrap(), 32))
+                } else {
+                    format!("exec-{}", self.id)
+                };
             }
+            compact_identifier(&mut exec.id);
             // 没有命令文本不算一次命令执行
             if !exec.command.is_empty() {
                 self.execution = Some(exec);
@@ -130,6 +142,13 @@ impl NormalizedEvent {
         // id:缺失时用 blake3 确定性生成
         when!(self.id.trim().is_empty() => self.id = hash_event(&self));
         Ok(self)
+    }
+}
+
+/// Bound opaque IDs without collapsing two sessions with a long shared prefix.
+fn compact_identifier(value: &mut String) {
+    if value.chars().nth(96).is_some() {
+        *value = format!("{}#{}", truncate_chars(value, 63), short_id(value.as_bytes(), 32));
     }
 }
 
@@ -159,6 +178,11 @@ pub fn content_fingerprint(e: &NormalizedEvent) -> String {
     let NormalizedEvent { project_path, event_type, tool_name, emitter, ts, session_id, excerpt, .. } = e;
     let (files, family) = (excerpt.files.iter().map(|f| base_name(f)).sorted_unstable().dedup().join(","), agent_family(emitter));
     let identity = if session_id.is_empty() { family.to_owned() } else { format!("{family}|{session_id}") };
+    if emitter == "qoder-hook" && event_type == "turn.ended" && !e.id.is_empty() {
+        // A stable Stop id distinguishes two turns in one second and also
+        // keeps a late retransmission of the same Stop idempotent.
+        return short_id(serde_json::to_vec(&(project_path, event_type, tool_name, &identity, &e.id)).unwrap(), 16);
+    }
     let boundary = match event_type.as_str() {
         "turn.ended" if emitter == "opencode-plugin" => e.id.as_str(),
         "turn.ended" | "session.ended" if session_id.is_empty() => emitter,
@@ -197,21 +221,48 @@ fn normalize_seconds(ts: i64) -> i64 {
 /// 事件存储:内存窗口 + JSONL 滚动落盘(无实例状态,全部为关联函数)
 pub struct EventStore;
 
+// The content cache deliberately expires after five seconds. A stable
+// execution or turn ID is stronger evidence, even after an application restart.
+fn replayed(live: &ProjectLive, ev: &NormalizedEvent) -> bool {
+    let boundary = ev.emitter == crate::codex::EMITTER
+        || (matches!(ev.emitter.as_str(), "qoder-hook" | "opencode-plugin") && ev.event_type == "turn.ended");
+    let execution = ev.execution.as_ref().filter(|e| ev.event_type == "tool.completed" && !e.id.is_empty());
+    if !boundary && execution.is_none() {
+        return false;
+    }
+    let session = ev.activity_key();
+    live.events.iter().rev().any(|e| {
+        let hit = boundary && e.emitter == ev.emitter && e.id == ev.id
+            || execution.is_some_and(|x| e.event_type == "tool.completed" && e.execution.as_ref().is_some_and(|y| y.id == x.id));
+        hit && e.activity_key() == session
+    }) || live.work_units.iter().rev().any(|u| {
+        let hit = boundary && u.agent == ev.emitter && u.events.contains(&ev.id)
+            || execution.is_some_and(|x| u.executions.iter().any(|y| y.id == x.id));
+        hit && u.activity_key() == session
+    })
+}
+
 impl EventStore {
     /// 摄入事件:清洗 → 内容判重 → 入内存窗口 → 滚动落盘。
     /// 返回 `None` 表示与 5s 内已摄入的事件内容重复(被静默丢弃,调用方仍应 ACK 200)。
     pub fn ingest(state: &Arc<AppState>, ev: NormalizedEvent) -> anyhow::Result<Option<NormalizedEvent>> {
+        Self::ingest_if_current(state, ev, None)
+    }
+
+    pub(crate) fn ingest_if_current(
+        state: &Arc<AppState>, ev: NormalizedEvent, expected: Option<crate::codex::Connection>,
+    ) -> anyhow::Result<Option<NormalizedEvent>> {
         let ev = ev.sanitize().map_err(anyhow::Error::msg)?;
         let (key, fp) = (project_key(&ev.project_path), content_fingerprint(&ev));
         {
             let mut core = state.core.lock();
+            return_if!(expected.is_some_and(|link| link != core.connection), Ok(None));
             // When local Codex observation is enabled, a legacy notify hook
             // cannot bypass the project filter or duplicate a completion.
             let (selected, local) = (core.settings.codex_project.as_deref(), ev.emitter == crate::codex::EMITTER);
             return_if!(!local && selected.is_some() && agent_family(&ev.emitter) == "codex", Ok(None));
             return_if!(local && selected != Some(&ev.project_path), Ok(None));
-            let same = |old: &NormalizedEvent| old.emitter == ev.emitter && old.id == ev.id;
-            return_if!(local && core.projects.get(&key).is_some_and(|p| p.events.iter().any(same)), Ok(None));
+            return_if!(core.projects.get(&key).is_some_and(|p| replayed(p, &ev)), Ok(None));
             if seen_or_record(&mut core.recent_event_fp, ev.ts, &fp) {
                 log::debug!("忽略重复事件(指纹={fp}):emitter={}", ev.emitter);
                 return Ok(None);
@@ -219,16 +270,24 @@ impl EventStore {
             core.active_project = Some(key.clone());
             core.last_event_in = Some(now_ts());
             core.events_ingested += 1;
+            let link = local.then_some(core.connection);
             let live = core.projects.entry(key.clone()).or_default();
 
             state.briefings.activity(&key, &ev.activity_key(), ev.active_since(), ev.ts);
-            push_recent(&mut live.events, ev.clone(), ROLLING_LIMIT);
-            when!(crate::workunit::is_completion_boundary(&ev) => crate::workflow::schedule_boundary(state, live, &ev));
+            recovery::append(live, ev.clone());
+            if local {
+                review::Opening::update(state, live, &ev);
+            }
+            when!(crate::workunit::is_completion_boundary(&ev) => crate::workflow::schedule_boundary(state, live, &ev,link));
         }
 
         // 落盘失败不影响内存窗口(下次摄入会整体重写)
         let dir = state.ensure_project_dir(&ev.project_path);
-        when!(let Some(live) = state.core.lock().projects.get(&key) => _ = write_log(&dir.join("events.log"), &live.events));
+        if let Some(live) = state.core.lock().projects.get(&key)
+            && let Err(e) = recovery::write(&dir.join("events.log"), live)
+        {
+            log::warn!("项目 {key} 的事件日志未能保存。{e}");
+        }
         emit(&state.app, "activity:changed", &());
         Ok(Some(ev))
     }
@@ -286,6 +345,64 @@ mod tests {
         let mut other_agent = first.clone();
         other_agent.emitter = "opencode-plugin".into();
         assert_ne!(content_fingerprint(&first), content_fingerprint(&other_agent));
+    }
+
+    #[test]
+    fn a_retransmitted_success_or_stop_cannot_close_a_new_turn_after_the_dedup_window() {
+        let call = |id: &str, ts: i64, exit: i32| {
+            let mut e = ev("qoder-hook", id, "bash", "npm test", &[], ts);
+            e.execution = Some(ExecutionEvidence {
+                id: id.into(),
+                command: "npm test".into(),
+                cwd: "C:/repo/app".into(),
+                exit_code: Some(exit),
+                result_source: "transcript".into(),
+                ..Default::default()
+            });
+            e.sanitize().unwrap()
+        };
+        let passed = call("a", 1000, 0);
+        let mut stop = ev("qoder-hook", "stop-a", "Stop", "回合结束", &[], 1001);
+        stop.event_type = "turn.ended".into();
+        let mut live = ProjectLive::default();
+        live.events.extend([passed.clone(), stop.clone()]);
+        let unit = workunit::aggregate_at_boundary(&live.events, &stop.id).unwrap().work_unit;
+        let failed = call("b", 1010, 1);
+        assert!(!replayed(&live, &failed));
+        live.events.push_back(failed.clone());
+        let mut retry = passed.clone();
+        retry.ts = 1011;
+        retry.id = "new-wrapper-id".into();
+        assert!(replayed(&live, &retry));
+        // The raw event log is shorter than the stored evidence in busy projects.
+        live.work_units.push_back(unit);
+        live.events.clear();
+        live.events.push_back(failed);
+        assert!(replayed(&live, &retry));
+        stop.ts = 1012;
+        assert!(replayed(&live, &stop));
+        stop.id = "stop-b".into();
+        assert!(!replayed(&live, &stop));
+        retry.session_id = "independent".into();
+        assert!(!replayed(&live, &retry));
+        live.events.push_back(stop);
+        let result = workunit::aggregate_at_boundary(&live.events, "stop-b").unwrap();
+        assert_eq!(result.work_unit.checks().next().unwrap().status, TestStatus::Failed);
+    }
+
+    #[test]
+    fn qoder_stop_keeps_same_second_turns_separate_but_merges_retransmissions() {
+        let mut stop = ev("qoder-hook", "turn-a", "Stop", "本轮结束", &[], 1000);
+        stop.event_type = "turn.ended".into();
+        stop.session_id = "session".into();
+        let mut next = stop.clone();
+        next.id = "turn-b".into();
+        assert_ne!(content_fingerprint(&stop), content_fingerprint(&next));
+        let mut retry = stop.clone();
+        retry.ts += 1;
+        assert_eq!(content_fingerprint(&stop), content_fingerprint(&retry));
+        retry.session_id = "other".into();
+        assert_ne!(content_fingerprint(&stop), content_fingerprint(&retry));
     }
 
     #[test]

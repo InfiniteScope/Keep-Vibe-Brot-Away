@@ -1,0 +1,16 @@
+[package]
+name = "kvba-codex-local"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Local, metadata-only Codex rollout observer for KVBA"
+
+[dependencies]
+blake3 = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+uuid = "1"
+
+[dev-dependencies]
+tempfile = "3"

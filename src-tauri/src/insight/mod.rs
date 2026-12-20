@@ -80,6 +80,9 @@ impl WorkUnit {
     fn local_review(&self) -> Option<Insight> {
         let first = self.change_set.review.as_ref()?.page.items.first()?;
         let refs = first.sources.iter().map(|s| Evidence::new(EvidenceKind::File, &s.path, &s.detail));
+        if let Some(focus) = first.focus() {
+            return assess!(self, Explain, 0.9, refs.collect(); &focus.question, &focus.risk, &focus.check);
+        }
         assess!(self, Explain, 0.9, refs.collect(); &first.title, &first.impact, &first.check)
     }
 
@@ -113,9 +116,7 @@ impl WorkUnit {
         let source = |path: &str| is_source_file(path) && !is_test_file(path);
         let count = self.files(source).count();
         return_if!(count == 0, None);
-        let tests = crate::workunit::latest_checks(self.tests.iter())
-            .filter(|t| check(&t.name).is_none_or(|(_, kind)| kind == Check::Test))
-            .collect_vec();
+        let tests = self.checks().filter(|t| check(&t.name).is_none_or(|(_, kind)| kind == Check::Test)).collect_vec();
         if tests.is_empty() {
             return assess!(self, TestGap, 0.9, self.evidence(self.files(source), 5);
                 format!("检测到 {count} 个源文件变更，本轮未捕获测试命令。"), "目前无法判断是否运行过测试。",
@@ -218,7 +219,7 @@ mod tests {
             start_at: 1,
             active_since: None,
             end_at: 2,
-            events: vec!["event-1".into()],
+            events: vec!["event-1".into(), "event-test".into()],
             change_set: ChangeSet {
                 files: files.iter().map(|path| FileChange { path: path.to_string(), additions: 3, deletions: 1, hunks: 0 }).collect(),
                 scope: ChangeScope::WorktreeAtTurnEnd,

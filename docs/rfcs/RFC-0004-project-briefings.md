@@ -5,6 +5,8 @@
 - 承接：[RFC-0003：跨 Agent 项目认知层](RFC-0003-workunit-cognition-ledger.md)
 - 实现边界：[当前架构](../architecture.md) · [当前状态](../status.md)
 
+> 下文保留最初的渠道选型。2026-12-19 的桌面版通过本机 NapCat 和 OneBot v11 接入 QQ。实际操作见[QQ 私聊](../briefings.md#qq-私聊)。
+
 ## 1. 决策摘要
 
 用户离开 IDE 后，应该能在手机上用几分钟回答三个问题：**项目变了什么？哪些结论还没验证？下次打开项目先做什么？**

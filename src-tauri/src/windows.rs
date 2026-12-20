@@ -154,6 +154,8 @@ window_commands! {
         let _ = w.show();
         let _ = w.set_focus();
         when!(section.as_deref() == Some("codex") => _ = app.emit_to("settings", "settings:codex", ()));
+        when!(section.as_deref() == Some("handoff") => _ = app.emit_to("settings", "settings:handoff", ()));
+        when!(section.as_deref() == Some("qqbot") => _ = app.emit_to("settings", "settings:qqbot", ()));
     };
 }
 

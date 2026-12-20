@@ -72,6 +72,49 @@ fn interval(n: u64) -> String {
     format!("{n} 秒")
 }
 
+// Old snapshots store the threshold on a local source. Reconstruct only
+// bounded integers and known units. Never copy identifiers or source text.
+pub(super) fn focus(sources: &[Source]) -> Option<Focus> {
+    let [declaration, use_site] = sources else { return None };
+    return_if!(declaration.path != use_site.path || use_site.detail != "使用该值计算时间范围", None);
+    let (key, value) = declaration.detail.split_once(" · ")?;
+    return_if!(!key.ends_with("_SECS") || !key.bytes().all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit()), None);
+    let (number, unit) = value.split_once(' ')?;
+    let n = number.parse::<u64>().ok()?.checked_mul(match unit {
+        "小时" => 3600,
+        "分钟" => 60,
+        "秒" => 1,
+        _ => return None,
+    })?;
+    return_if!(!(1..=31_536_000).contains(&n) || interval(n) != value, None);
+    let (subject, question, risk, test) = if key.contains("DEDUP") {
+        (
+            "去重时间",
+            "重复消息会被吞掉还是再记一次",
+            "若边界算错，可能丢掉一次有效操作，或给同一条消息发两次通知。",
+            "分别重放同一事件，核对合并和新增的分界",
+        )
+    } else if key.contains("COOLDOWN") {
+        ("冷却时间", "再次操作会被拦住吗", "界面已允许点击时，后台仍可能判定处于冷却期。", "分别触发同一操作，对照按钮状态和后台是否接受")
+    } else if key.contains("TTL") {
+        (
+            "有效期",
+            "旧记录还读得出来吗",
+            "清理和读取若使用不同的到期条件，过期内容可能仍可见。",
+            "分别读取同一条测试记录，核对过期后即使还没清理也无法读到",
+        )
+    } else {
+        return None;
+    };
+    Some(Focus::new(
+        8,
+        format!("刚好过了 {}，{question}？", interval(n)),
+        format!("{subject}设为 {n} 秒，代码已引用这个值。"),
+        risk,
+        &format!("用测试时钟在第 {}、{n}、{} 秒{test}。", n - 1, n + 1),
+    ))
+}
+
 pub(super) fn timing(file: &Pair, out: &mut Vec<Item>, old: Tokens, new: Tokens) {
     return_if!(!file.new.contains("_SECS"));
     let (old, new) = (limits(old), limits(new));

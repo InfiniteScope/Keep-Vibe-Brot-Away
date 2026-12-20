@@ -25,6 +25,6 @@ export const api = {
   panelOpen: (mode: "active" | "popup" | "practice") => invoke<void>("panel_open", { mode }),
   panelClose: read("panel_close"), quitApp: read("quit_app"),
   capsuleHide: read("capsule_hide"), capsuleShow: read("capsule_show"),
-  settingsOpen: (section?: "codex") => invoke<void>("settings_open", { section }),
+  settingsOpen: (section?: "codex" | "handoff") => invoke<void>("settings_open", { section }),
   capsuleSetState: (capsuleState: "idle" | "active" | "popup") => invoke<void>("capsule_set_state", { capsuleState }),
 };

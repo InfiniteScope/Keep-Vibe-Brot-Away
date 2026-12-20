@@ -1,8 +1,10 @@
 //! Phone editions use checked facts, not the list of touched files. This view
 //! is rebuilt from cognition on startup. Never serialize user text into it.
 use super::*;
+use crate::project_state::checks::{CheckSet, OpenFailure, alert_keys, same_round, session_id};
 use model::{observations, units};
 use review::Kind;
+use workunit::CheckKey;
 
 records! {value pub(super) struct Edition {
     pub id: String, pub unit: String, pub due: Time, pub category: &'static str,
@@ -14,9 +16,11 @@ queries! { in Reading;
         Self { title, summary: summary.into(), impact: "", next_action: action.into(), evidence_summary: basis.into() };
 }
 
+fn edition_id(project: &str, unit: &str, key: &str) -> String {
+    format!("brief-{}", short_id(format!("{project}|{unit}|{key}"), 24))
+}
 fn entry(u: &WorkUnit, key: &str, when: i64, reading: Reading) -> Edition {
-    let hash = short_id(format!("{}|{}|{key}", u.project_id, u.id), 24);
-    let (id, unit, session) = (format!("brief-{hash}"), u.id.clone(), u.activity_key());
+    let (id, unit, session) = (edition_id(&u.project_id, &u.id, key), u.id.clone(), session_id(u));
     let due = Time::from_timestamp(when, 0).unwrap();
     let category = match (key, u.mode) {
         ("report", WorkUnitMode::Learning) => "学习",
@@ -34,7 +38,7 @@ impl Edition {
 
     // Keep the original GUID and read state. The update is released with the
     // digest, so a successful retry does not cause a second interruption.
-    fn rechecked(&self, names: &[&str], left: &[&str]) -> Self {
+    fn rechecked(&self, names: &[CheckKey], left: &[CheckKey]) -> Self {
         let n = names.len();
         let (category, reading) = if left.is_empty() {
             let title = format!("原提醒中的 {n} 项检查已复查通过");
@@ -66,72 +70,86 @@ fn alert(u: &WorkUnit, item: &BriefItem, snapshot: &CognitionSnapshot) -> Option
     Some(entry(u, &format!("priority:{}", item.brief_id), item.updated_at.timestamp(), Reading::selected(title, why, action, basis)))
 }
 
-fn labels<'a>(checks: impl Iterator<Item = &'a str>, separator: &str) -> String {
-    let names = checks.filter_map(check).map(|(label, _)| label).sorted().dedup().join("、");
+fn labels(checks: impl Iterator<Item = CheckKey>, separator: &str) -> String {
+    let names = checks.filter_map(CheckKey::describe).map(|(label, _)| label).sorted().dedup().join("、");
     return_if!(names.is_empty(), names);
     if separator.is_empty() { format!("（{names}）") } else { format!("{separator}{names}") }
 }
 
-fn remaining<'a>(checks: impl ExactSizeIterator<Item = &'a str> + Clone) -> (String, &'static str) {
+fn remaining(checks: impl ExactSizeIterator<Item = CheckKey> + Clone) -> (String, &'static str) {
     let title = format!("还有 {} 项待复查{}", checks.len(), labels(checks.clone(), ""));
-    let one = checks.exactly_one().ok().and_then(check);
+    let one = checks.exactly_one().ok().and_then(CheckKey::describe);
     (title, one.map_or("优先重跑尚未通过的检查，核对最新结果。", |(_, kind)| kind.advice()))
 }
 
-fn subject<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> String {
+fn subject(names: impl ExactSizeIterator<Item = CheckKey>) -> String {
     let n = names.len();
-    match names.exactly_one().ok().and_then(check) {
+    match names.exactly_one().ok().and_then(CheckKey::describe) {
         Some((tool, Check::Test)) => format!("{tool} 测试"),
         Some((tool, _)) => tool.into(),
         None => format!("{n} 项检查"),
     }
 }
 
-fn failure(u: &WorkUnit, item: &BriefItem, checks: &[&str], recurring: bool) -> Edition {
+fn failure(category: Topic, checks: &[CheckKey], recurring: bool) -> Reading {
     let (names, prior) = (checks.iter().copied(), if recurring { "同一命令此前已通过复查。" } else { "" });
     let title = match (checks.len(), recurring) {
         (_, true) => format!("{}再次失败", subject(names)),
         (1, false) => format!("{}失败", subject(names)),
         (n, _) => format!("{n} 项检查失败{}", labels(names, " · ")),
     };
-    let mut kinds = checks.iter().map(|name| check(name).map(|(_, c)| c));
+    let mut kinds = checks.iter().map(|name| name.describe().map(|(_, c)| c));
     let kind = kinds.all_equal_value().ok().flatten();
-    let context = match (kind, item.category) {
+    let context = match (kind, category) {
         (Some(Check::CompileTests), _) => "这条命令只编译测试，用例还没运行。".into(),
         (_, Topic::Checks) => "执行记录没有标明哪一步出了错。".into(),
         (_, t) => format!("本轮改动涉及{}，还不能确定是否与报错有关。", t.guide().0),
     };
     let action = kind.map_or("查看执行记录里的第一处报错，修复后用同一条命令复查。", Check::advice);
-    let reading = Reading::selected(title, &format!("{prior}{context}"), action, "命令返回失败。简报未读取报告正文。");
-    entry(u, &item.brief_id, item.updated_at.timestamp(), reading)
+    Reading::selected(title, &format!("{prior}{context}"), action, "命令返回失败。简报未读取报告正文。")
 }
 
 // Checks may be retried hours later. Carry only open failures across digests
 // within the same project and session. A quiet interval is not a resolution.
 type ByUnit<'a> = HashMap<&'a String, Vec<&'a BriefItem>>;
+type Facts = BTreeMap<(bool, Kind, String), (String, &'static str)>;
 records! { runtime
     // A command that passed can fail again before its former neighbours are
     // fixed. Each alert owns only the remaining commands of its own occurrence.
-    struct Group<'a> { index: usize, original: Vec<&'a str>, open: Vec<&'a str> }
+    struct Group { index: usize, original: Vec<CheckKey>, open: Vec<CheckKey> }
     struct Session<'a> {
-    pending: BTreeSet<&'a str>, cleared: BTreeSet<&'a str>, groups: Vec<Group<'a>>,
+    pending: CheckSet, cleared: BTreeSet<CheckKey>, groups: Vec<Group>, carried: BTreeSet<CheckKey>,
     missing: BTreeMap<(&'a str, review::Script), (usize, Option<&'a str>)>,
 } }
 
 impl<'a> Session<'a> {
+    fn resume(&mut self, key: &str, g: &OpenFailure, output: &mut Vec<Edition>) {
+        let Some(due) = Time::from_timestamp(g.at, 0) else { return };
+        self.pending.open.extend(g.open.iter().map(|a| (a.key, *a)));
+        let open = g.open.iter().map(|a| a.key).collect_vec();
+        let id = edition_id(&format!("proj_{key}"), &g.unit, &g.brief_id);
+        let mut alert = Edition {
+            id,
+            unit: g.unit.clone(),
+            due,
+            session: g.session.clone(),
+            resolved: vec![],
+            category: "待确认",
+            reading: failure(g.topic.unwrap_or(Topic::Checks), &open, g.recurring),
+        };
+        if open.len() != g.original.len() {
+            alert = alert.rechecked(&g.original, &open);
+        }
+        // The desktop explains evidence retention. Changing this edition's
+        // wording on compaction alone would trigger another Pages publication.
+        self.groups.push(Group { index: output.len(), original: g.original.clone(), open });
+        output.push(alert);
+    }
     // An open failure survives a quiet period. A pass followed by another failure
     // before the digest keeps the existing alert open, without a second interruption.
-    fn new_failures(&mut self, unit: &'a WorkUnit, fixed: &mut BTreeSet<&'a str>) -> Vec<&'a str> {
-        let mut failures = vec![];
-        for t in unit.checks() {
-            let name = t.name.as_str();
-            match t.status {
-                TestStatus::Failed if self.pending.insert(name) && !fixed.remove(name) => failures.push(name),
-                TestStatus::Passed if self.pending.remove(name) => fixed.extend([name]),
-                _ => {}
-            }
-        }
-        failures
+    fn new_failures(&mut self, unit: &WorkUnit, fixed: &mut BTreeSet<CheckKey>) -> Vec<CheckKey> {
+        let update = self.pending.update(unit);
+        alert_keys(&update.opened, update.fixed, fixed)
     }
 
     fn round(&mut self, round: &[&'a WorkUnit], items: &ByUnit, snapshot: &CognitionSnapshot, output: &mut Vec<Edition>) {
@@ -141,14 +159,15 @@ impl<'a> Session<'a> {
         let mut note = |kind, title, detail, step| {
             facts.insert((kind != Kind::Test, kind, title), (detail, step));
         };
-        let (mut fixed, mut resolved) = (BTreeSet::new(), vec![]);
+        let (mut fixed, mut resolved) = (std::mem::take(&mut self.carried), vec![]);
         for &u in round {
             let notify = u.mode != WorkUnitMode::Learning;
             if notify {
                 let mut failures = self.new_failures(u, &mut fixed);
                 for item in items.get(&u.id).into_iter().flatten() {
                     if !failures.is_empty() && item.verification == Verification::Failed {
-                        output.push(failure(u, item, &failures, failures.len() == 1 && self.cleared.contains(failures[0])));
+                        let reading = failure(item.category, &failures, failures.len() == 1 && self.cleared.contains(&failures[0]));
+                        output.push(entry(u, &item.brief_id, u.end_at, reading));
                         let (index, open) = (output.len() - 1, std::mem::take(&mut failures));
                         self.groups.push(Group { index, original: open.clone(), open });
                     }
@@ -199,20 +218,27 @@ impl<'a> Session<'a> {
             }
             note(Kind::Script, title, detail, check);
         }
+        let last = round.last().unwrap();
+        self.finish(facts, fixed, resolved, output, |reading| entry(last, "report", last.end_at + QUIET, reading));
+    }
+
+    fn finish(
+        &mut self, mut facts: Facts, fixed: BTreeSet<CheckKey>, resolved: Vec<Edition>, output: &mut Vec<Edition>,
+        report: impl FnOnce(Reading) -> Edition,
+    ) {
         if !fixed.is_empty() {
             self.cleared.extend(&fixed);
             let title = format!("{}已通过", subject(fixed.iter().copied()));
-            let (detail, action) = if self.pending.is_empty() {
+            let (detail, action) = if self.pending.open.is_empty() {
                 (format!("此前的失败项都已完成复查{}。", labels(fixed.iter().copied(), "")), "合并前确认其余必需检查的结果。")
             } else {
-                let (message, step) = remaining(self.pending.iter().copied());
+                let (message, step) = remaining(self.pending.open.keys().copied());
                 (format!("{message}。"), step)
             };
-            note(Kind::Test, title, detail, action);
+            facts.insert((false, Kind::Test, title), (detail, action));
         }
         return_if!(facts.is_empty());
         let next = facts.values().map(|(_, action)| *action).unique().take(2).join("\n");
-        let last = round.last().unwrap();
         // Show both outcomes for a pair. Longer rounds lead with one result.
         let named = if facts.len() > 2 { 1 } else { facts.len() };
         let first = facts.keys().take(named).map(|(.., t)| t).join("，");
@@ -228,7 +254,7 @@ impl<'a> Session<'a> {
             (_, _, false) => "已对照本轮变更和原命令的退出状态。复查结果只覆盖所列检查。",
             _ => "已对照本轮工作区的变更记录。",
         };
-        let mut report = entry(last, "report", last.end_at + QUIET, Reading::selected(title, &lead, &next, basis));
+        let mut report = report(Reading::selected(title, &lead, &next, basis));
         report.resolved = resolved;
         self.groups.retain_mut(|g| {
             let before = g.open.len();
@@ -259,18 +285,61 @@ fn removal(u: &WorkUnit, (key, purpose, check): review::Script) -> Edition {
 pub(super) fn build(snapshot: &CognitionSnapshot, items: &[BriefItem]) -> Vec<Edition> {
     let mut output = vec![];
     let index = items.iter().filter(|i| i.correction_of.is_none()).filter_map(|i| Some((i.source_refs.first()?, i))).into_group_map();
-    let sessions = units(snapshot).map(|(u, _)| u).into_group_map_by(|u| (u.activity_key(), u.mode == WorkUnitMode::Learning));
-    let same_round = |prev: &&WorkUnit, u: &&WorkUnit| {
-        let start = u.active_since.unwrap_or(u.start_at);
-        let start = if (1..=u.end_at).contains(&start) { start } else { u.end_at };
-        start < prev.end_at + QUIET
-    };
-    for (_, mut units) in sessions.into_iter().sorted_by(|a, b| a.0.cmp(&b.0)) {
-        units.sort_by_key(|u| (u.end_at, u.start_at));
-        let mut session = Session::default();
-        units.chunk_by(same_round).for_each(|round| session.round(round, &index, snapshot, &mut output));
+    let mut sessions = units(snapshot).map(|(u, _)| u).into_group_map_by(|u| (session_id(u), u.mode == WorkUnitMode::Learning));
+    let mut prior = HashMap::<_, Session>::new();
+    let history = &snapshot.project.checks;
+    for p in &history.passed {
+        let session = prior.entry((p.session.clone(), false)).or_default();
+        session.pending.passed.insert(p.key, p.ended_at);
+        when!(p.rechecked => session.cleared.insert(p.key));
     }
-    output.sort_by_key(|e| Reverse((e.due, e.urgent())));
+    for g in history.groups.iter().filter(|g| !history.digests.contains_key(&g.session)) {
+        let id = (g.session.clone(), false);
+        sessions.entry(id.clone()).or_default();
+        prior.entry(id).or_default().resume(&snapshot.project_key, g, &mut output);
+    }
+    for session in history.digests.keys() {
+        sessions.entry((session.clone(), false)).or_default();
+    }
+    for (id, mut units) in sessions.into_iter().sorted_by(|a, b| a.0.cmp(&b.0)) {
+        units.sort_by_key(|u| (u.end_at, u.start_at));
+        let mut session = prior.remove(&id).unwrap_or_default();
+        if !id.1
+            && let Some(mut digest) = history.digests.get(&id.0).cloned()
+        {
+            let continues = units.first().is_some_and(|u| same_round(digest.through, u));
+            let due = digest.through + QUIET;
+            if !continues && snapshot.project.cursor.as_ref().is_some_and(|c| c.at >= due) {
+                digest.settle();
+            }
+            for g in &digest.groups {
+                session.resume(&snapshot.project_key, g, &mut output)
+            }
+            for key in &digest.fixed {
+                session.pending.open.remove(key);
+            }
+            if continues {
+                session.carried = digest.fixed;
+            } else if !digest.fixed.is_empty() {
+                // Other sessions may evict every turn before this retry's
+                // deadline. Keep its original revision until the compacted
+                // prefix itself has advanced beyond the quiet period.
+                session.finish(Facts::new(), digest.fixed, vec![], &mut output, |reading| Edition {
+                    id: edition_id(&format!("proj_{}", snapshot.project_key), &digest.unit, "report"),
+                    unit: digest.unit,
+                    due: Time::from_timestamp(due, 0).unwrap(),
+                    category: "进展汇总",
+                    session: id.0.clone(),
+                    resolved: vec![],
+                    reading,
+                });
+            }
+        }
+        units.chunk_by(|prev, u| same_round(prev.end_at, u)).for_each(|round| session.round(round, &index, snapshot, &mut output));
+    }
+    // Archived rows are restored before the live sessions. With tied
+    // timestamps, their insertion order must not change the feed digest.
+    output.sort_by(|a, b| (Reverse((a.due, a.urgent())), &a.id).cmp(&(Reverse((b.due, b.urgent())), &b.id)));
     // A workspace can have several packages which dropped the same entry.
     output.into_iter().unique_by(|e| e.id.clone()).collect()
 }
@@ -302,11 +371,18 @@ impl Project {
                 for item in &e.resolved {
                     resolved.entry(&item.id).or_insert(item);
                 }
-                when!(plan.ready.len() < 50 => plan.ready.push(e));
+                plan.ready.push(e);
             }
         }
         // A corrected check can have a later timestamp than its round's digest.
         plan.ready.iter_mut().for_each(|item| *item = resolved.get(&item.id).copied().unwrap_or(item));
+        if plan.ready.len() > 50 {
+            // Keep unresolved checks ahead of routine reports for selection,
+            // then restore chronological order for existing feed readers.
+            plan.ready.sort_by_key(|e| !e.urgent());
+            plan.ready.truncate(50);
+            plan.ready.sort_by_key(|e| Reverse((e.due, e.urgent())));
+        }
         plan
     }
 }
@@ -318,7 +394,7 @@ impl Briefings {
         let Some(p) = self.projects.read().get(key).cloned() else { return };
         let mut active = p.holds.lock();
         active.retain(|_, (_, last)| last.saturating_add(QUIET) > from);
-        let (start, last) = active.entry(session.to_owned()).or_insert((from, at));
+        let (start, last) = active.entry(short_id(session, 32)).or_insert((from, at));
         if *start < at.saturating_add(QUIET) {
             *start = (*start).min(from);
             *last = (*last).max(at);

@@ -101,6 +101,38 @@ guides!(verified_case, enum Case {
     Project => "新增了跨项目写入的拒绝测试", "若项目归属判断有误，一个项目的记录可能出现在另一个项目里。", "用两个临时项目复查归属不一致的输入，核对错误提示和目标项目是否保持原样。";
 });
 
+pub(super) fn focus(title: &str) -> Option<Focus> {
+    let case = Case::from_title(title)?;
+    let (rank, question, risk, check) = match case {
+        Case::Previous => (
+            2,
+            "保存到一半断了，重启后还能读到上次的数据吗？",
+            "报错后内存里还能读，磁盘上的原文件却可能已经被截断。",
+            "先写一份可识别的旧记录，模拟第二次写入失败。另开进程重读，内容应与旧记录逐字一致。",
+        ),
+        Case::Project => (
+            2,
+            "写错项目被拒绝了，目标文件有没有先被改掉？",
+            "返回错误只能说明拒绝了请求，不能证明拒绝发生在落盘之前。",
+            "给两个临时项目放入不同记录，交叉传入项目标识。写入应被拒绝，重读两边都应保持原样。",
+        ),
+        Case::Sessions => (
+            6,
+            "两个会话同一秒做同一件事，会被合并成一次吗？",
+            "标识不同，仍可能在后续去重或汇总时被合并。",
+            "让两个会话同秒提交相同内容，再重放其中一个事件。最终应有两条独立记录，每个会话各一条。",
+        ),
+        Case::Malformed => (
+            7,
+            "损坏的记录会被当成空数据覆盖掉吗？",
+            "解析报错后若仍按空记录保存，可恢复的原文也会丢失。",
+            "用截断的临时 JSON 触发读取和保存。应提示读取失败，原文件内容和长度都不变。",
+        ),
+        Case::Utf8 | Case::Lines => return None,
+    };
+    Some(Focus::new(rank, question, format!("{}。", case.guide().0), risk, check))
+}
+
 pub(super) fn summarize(file: &Pair, out: &mut Vec<Item>, old: Tokens, new: Tokens) {
     return_if!(!file.new.contains("test"));
     let (old, new) = (declarations(old), declarations(new));

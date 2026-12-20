@@ -2,9 +2,12 @@
 import { computed, onMounted, onUnmounted, reactive, ref, toRefs, watch } from "vue";
 import { useAction, useTimer, useWindow, writeClipboard } from "../lib/ui";
 import { briefing, type Action, type Briefing, type Code, type Preview, type Proposal } from "../lib/briefing";
+import QqBot from "./QqBot.vue";
+import HandoffView from "./HandoffView.vue";
 
+const props = defineProps<{ openQqOnLaunch?: boolean; openHandoffOnLaunch?: boolean }>();
 const names = ref<Record<string, string>>({}), key = ref(""), view = ref<Briefing>();
-type Mode = "read" | "manage" | "phone";
+type Mode = "handoff" | "read" | "manage" | "phone" | "qq";
 const groups = { mobile: ["selected", "alerts", "progress"], local: ["today", "pending", "recent", "learning"] } as const;
 type Filter = (typeof groups)[keyof typeof groups][number];
 const mode = ref<Mode>("read"), filter = ref<Filter>("selected");
@@ -25,8 +28,11 @@ const pages = computed(() => view.value?.pages), delivery = computed(() => pages
 const secret = ref<{ text: string; label: string; title: string; qr?: Code }>();
 const outputLabels = { preferences:"确认保存", rss:"确认创建凭证", readerLink:"确认生成链接", pages:"确认开启加密同步", vault:"确认开启导出" };
 const preview = ref<Preview>(), proposal = ref<Proposal["kind"]>(), revealed = ref(false);
-const reply = ref(""), command = ref("");
-const scroll = ref<HTMLElement>(), expire = useTimer();
+const autoConnect = ref(false);
+const qqPanel = ref<InstanceType<typeof QqBot>>();
+const handoffPanel = ref<InstanceType<typeof HandoffView>>();
+const editing = computed(() => handoffPanel.value?.editing ?? false);
+const scroll = ref<HTMLElement>(), expire = useTimer(), refocus = useTimer();
 const verification = { unknown: "未知", passed: "通过", failed: "失败" };
 const filters = computed(() => {
   const data = view.value;
@@ -37,7 +43,7 @@ const filters = computed(() => {
   }));
   const local = (data?.items ?? []).map(i => ({
     ...i, time: i.date + (i.revision > 1 ? " · r" + i.revision : ""),
-    label: (i.learning ? "学习" : i.pending ? "待核对" : "动态") + " · 检查结果" + verification[i.verification],
+    label: (i.learning ? "学习" : i.pending ? "待核对" : "动态") + (i.rechecked ? " · 后续已复查通过" : " · 检查结果" + verification[i.verification]),
   }));
   const recent = local.filter(i => !i.learning), today = recent.filter(i => i.date === data?.today);
   const tab = (name: string, rows: typeof local | typeof selected, empty: string, count = false) =>
@@ -57,10 +63,6 @@ const preferenceKeys = ["alias", "learning", "timezone"] as const;
 const dirty = computed(() => view.value && preferenceKeys.some(k => prefs.value[k] !== view.value?.preferences[k]));
 
 function hide() { expire(); secret.value = undefined; revealed.value = false; }
-function leaveProject() {
-  if (reply.value) void briefing.query(key.value, null).catch(() => {});
-  reply.value = command.value = "";
-}
 function show(code: string | Code) {
   const qr = typeof code === "string" ? undefined : code;
   const label = !qr ? "密码" : qr.text.startsWith("KVBA1:") ? "配对码" : "链接";
@@ -76,6 +78,8 @@ const pair = perform(async () => show(await briefing.pair(key.value)));
 function top() { scroll.value?.scrollTo(0, 0); }
 
 function changeMode(next: Mode) {
+  refocus();
+  autoConnect.value = false;
   mode.value = next;
   proposal.value = preview.value = undefined;
   fullLink.value = false;
@@ -86,11 +90,12 @@ function changeMode(next: Mode) {
 
 // Switching tabs, filters or projects invalidates pending requests as well as timers.
 watch([view, mode, filter, busy], ([data, section, selected, working], _, cleanup) => {
-  if (!data || working) return;
+  if (!data || working || section === "handoff") return;
   const exporting = data.vault?.remaining && !data.vault.error;
   const mobile = section === "phone" ? data.pages || data.rss : section === "read" && groups.mobile.some(id => id === selected);
-  if (!exporting && !mobile) return;
-  const delay = exporting || data.pages?.delivery.state === "publishing" ? 1200 : 4500;
+  const qq = section === "qq" && data.qq;
+  if (!exporting && !mobile && !qq) return;
+  const delay = exporting || qq || data.pages?.delivery.state === "publishing" ? 1200 : 4500;
   let stale = false, pending = false;
   const timer = window.setInterval(async () => {
     if (document.hidden || pending || stale) return;
@@ -111,22 +116,56 @@ async function read(reset: boolean) {
   view.value = data;
 }
 
-const refresh = perform(async (chosen?: string) => {
+const refresh = perform(async (chosen?: string, handoff = false) => {
   // Selecting a known project must hide the previous credentials before any I/O.
   if (chosen == null) {
-    const { active, projects } = await briefing.projects();
+    const { active, projects, linked } = await briefing.projects();
     names.value = projects;
-    chosen = (key.value in projects ? key.value : active) ?? Object.keys(projects)[0] ?? "";
+    handoff = handoff || (!key.value && !props.openQqOnLaunch && !!linked);
+    chosen = (handoff ? linked ?? active : key.value in projects ? key.value : active) ?? Object.keys(projects)[0] ?? "";
   }
   if (chosen !== key.value) {
-    leaveProject();
-    changeMode("read");
+    changeMode((handoff || mode.value === "handoff") && chosen ? "handoff" : "read");
     view.value = undefined;
     filter.value = "selected";
     key.value = chosen;
   }
-  if (key.value) await read(mode.value === "read");
+  if (handoff && key.value && mode.value !== "handoff") changeMode("handoff");
+  if (key.value && mode.value !== "handoff") await read(mode.value === "read" && !dirty.value);
 });
+
+// The local handoff has its own snapshot. Do not fetch subscriptions, QQ
+// state or export destinations until the user asks for the channel page.
+const loadChannels = perform(async () => read(!view.value || !dirty.value));
+async function openChannels(next: "read" | "manage" | "qq") {
+  if (!key.value || busy.value || editing.value) return;
+  if (mode.value === "handoff" || !view.value) {
+    await loadChannels();
+    if (error.value || busy.value || editing.value || !view.value) return;
+  }
+  changeMode(next);
+  autoConnect.value = next === "qq" && !dirty.value;
+}
+
+// Window focus can trigger a refresh just before the native shortcut arrives.
+// Serialize the two without dropping that shortcut or replacing a live draft.
+let pending: "handoff" | "qq" | undefined;
+async function launch(next: "handoff" | "qq") {
+  refocus();
+  if (busy.value) { pending = next; return; }
+  if (editing.value) return;
+  if (next === "qq") return mode.value === "qq" ? qqPanel.value?.reopen() : openChannels("qq");
+  const previous = handoffPanel.value, previousKey = key.value;
+  await refresh(undefined, true);
+  if (!error.value && previousKey === key.value && previous && previous === handoffPanel.value) await previous.refresh();
+}
+watch(busy, working => {
+  if (working || !pending) return;
+  const next = pending;
+  pending = undefined;
+  void launch(next);
+});
+defineExpose({ editing, openQq: () => launch("qq"), openHandoff: () => launch("handoff") });
 
 const propose = perform(async (value: Proposal) => {
   proposal.value = value.kind;
@@ -140,16 +179,11 @@ const apply = perform(async (action: Action) => {
   if (link) proposal.value = undefined;
   const code = link ?? password;
   if (code) show(code);
-  reply.value = "";
   await read(true);
-  feedback.value = action.kind === "retry" ? "已请求重试，请查看对应渠道的状态。" :
+  feedback.value = action.kind === "disableQq" ? "已解绑，QQ 中的历史消息仍会保留。" :
+    action.kind === "retry" || action.kind === "retryQq" ? "已请求重试，请查看对应渠道的状态。" :
     action.kind === "confirm" ? "已保存到当前项目。" : "已停止后续投递。已缓存的副本和笔记仍会保留。";
   top();
-});
-
-const query = perform(async (text: string) => {
-  reply.value = (await briefing.query(key.value, text)) ?? "请输入列表中的指令。";
-  command.value = "";
 });
 
 async function copy(value: string) {
@@ -159,26 +193,36 @@ async function copy(value: string) {
 }
 
 watch(filter, top);
-onMounted(() => refresh());
-useWindow("focus", () => { if (mode.value === "read") void refresh(); });
+onMounted(async () => { await refresh(undefined, !!props.openHandoffOnLaunch); if (props.openQqOnLaunch) await launch("qq"); });
+useWindow("focus", () => {
+  // settings_open focuses the resident window immediately before it names
+  // its destination. Give that event a chance to cancel a channel refresh.
+  if (mode.value === "read") refocus(() => void refresh(), 120);
+});
 useWindow("blur", () => { revealed.value = false; });
-onUnmounted(() => { leaveProject(); hide(); });
+onUnmounted(hide);
 </script>
 
 <template>
   <section class="briefings stack" :aria-busy="busy">
-    <div class="bar">
-      <select v-if="key" :value="key" aria-label="选择项目" :disabled="busy" @change="refresh(($event.target as HTMLSelectElement).value)">
+    <div class="bar" :class="{ reader: mode === 'read' }">
+      <select v-if="key" :value="key" aria-label="选择项目" :title="names[key]" :disabled="busy || editing" @change="refresh(($event.target as HTMLSelectElement).value)">
         <option v-for="(name, id) in names" :key="id" :value="id">{{ name }} · {{ id.slice(0, 6) }}</option>
       </select>
       <strong v-else>项目简报</strong>
+      <button v-if="key && mode === 'read'" class="link handoff-link" :disabled="busy" @click="changeMode('handoff')">接手</button>
       <button v-if="mode === 'read'" :disabled="busy" class="link" @click="refresh()">刷新</button>
-      <button v-if="view && mode !== 'phone'" class="link" :disabled="busy" @click="changeMode('phone')">获取 RSS</button>
-      <button v-if="view" class="outlined" :disabled="busy" @click="changeMode(mode === 'read' ? 'manage' : 'read')">
+      <button v-if="view && mode === 'read'" class="link shortcut" :disabled="busy" @click="changeMode('qq')">QQ 私聊</button>
+      <button v-if="view && mode !== 'phone' && mode !== 'handoff'" class="link" :disabled="busy" @click="changeMode('phone')">获取 RSS</button>
+      <button v-if="mode === 'handoff'" class="link" :disabled="busy || editing" @click="openChannels('read')">看简报</button>
+      <button v-if="mode === 'handoff'" class="outlined" :disabled="busy || editing" @click="openChannels('manage')">管理渠道</button>
+      <button v-else-if="view" class="outlined" :disabled="busy" @click="changeMode(mode === 'read' ? 'manage' : 'read')">
         {{ mode === "read" ? "管理渠道" : "返回阅读" }}
       </button>
     </div>
-    <div class="scroll" ref="scroll">
+    <p v-if="mode === 'handoff' && error" role="alert" class="warning channel-error">{{ error }}</p>
+    <HandoffView v-if="key && mode === 'handoff'" ref="handoffPanel" :project-key="key" />
+    <div v-else class="scroll" ref="scroll">
       <p v-if="error" role="alert" class="warning">{{ error }}</p>
       <p v-if="feedback" role="status" class="feedback">{{ feedback }}</p>
       <section v-if="secret && view" class="secret">
@@ -237,9 +281,9 @@ onUnmounted(() => { leaveProject(); hide(); });
         <h2>确认输出 · {{ preview.alias }}</h2>
         <p>{{ preview.timezone || "系统时区" }} · {{ preview.count }} 条可读简报 · 学习内容{{ preview.learning ? "已开启" : "已关闭" }}</p>
         <p class="notice" v-if="preview.pages">{{ policy }}确认后，精选简报会在本机加密，并提交到下方公开仓库。仓库名、更新时间、文件大小和历史可见。关闭同步无法撤回已发布的密文。</p>
-        <div v-for="(dest, label) in { 'GitHub Pages': preview.pages, RSS: preview.rss, Obsidian: preview.vault }" :key="label">
+        <div v-for="(dest, label) in { 'GitHub Pages': preview.pages, RSS: preview.rss, Obsidian: preview.vault, 'QQ 私聊': preview.qq }" :key="label">
           <section v-if="dest" class="block">
-            <h3>{{ label }} · {{ dest.count }} 条{{ label === "Obsidian" ? "待写入" : "可订阅" }}</h3>
+            <h3>{{ label }} · {{ dest.count }} 条{{ label === "Obsidian" ? "待写入" : label === "QQ 私聊" ? "可查询" : "可订阅" }}</h3>
             <code>{{ dest.path }}</code>
             <p v-if="label === 'RSS'">{{ dest.selected ? policy : "完整记录包含未核实的进展，回合结束后即可读取。" }}</p>
             <p v-if="dest.selectedCount != null">已有的精选链接仍只提供 {{ dest.selectedCount }} 条精选简报。</p>
@@ -255,6 +299,8 @@ onUnmounted(() => { leaveProject(); hide(); });
           <button class="text" :disabled="busy" @click="preview=undefined">取消</button>
         </div>
       </template>
+      <QqBot v-else-if="view && mode === 'qq'" ref="qqPanel" :key="view.key" :project="view" :auto-connect="autoConnect"
+        :disabled="busy || !!dirty" @apply="apply" @manage="changeMode('manage')" />
       <template v-else-if="view && mode === 'phone'">
         <h2>获取 RSS <small>{{ view.preferences.alias }}</small></h2>
         <p v-if="dirty" class="warning">请先在<button class="link" @click="changeMode('manage')">管理渠道</button>确认未保存的阅读设置。</p>
@@ -308,6 +354,11 @@ onUnmounted(() => { leaveProject(); hide(); });
         <button v-if="dirty" class="primary" :disabled="busy" @click="propose({kind:'preferences', preferences:prefs})">预览设置</button>
 
         <section class="block">
+          <h3>QQ Bot <small>{{ !view.qq ? "未绑定" : view.qq.state.online ? "在线" : "未连接" }}</small></h3>
+          <p>通过本机 NapCat 的 OneBot 服务私聊查询简报。电脑需保持在线。</p>
+          <button class="tonal" :disabled="busy || dirty" @click="changeMode('qq')">{{ view.qq ? "管理 QQ 私聊" : "连接 QQ 私聊" }}</button>
+        </section>
+        <section class="block">
           <h3>RSS 私有订阅 <small>{{ view.rss ? view.rss.listening ? "已开启" : "服务暂停" : "已关闭" }}</small></h3>
           <p>支持 HTTP Basic 的阅读器可使用下面的地址。其他阅读器请选择「获取 RSS」。直连需要电脑保持在线。</p>
           <template v-if="view.rss">
@@ -340,18 +391,6 @@ onUnmounted(() => { leaveProject(); hide(); });
             <button v-if="view.vault" class="link danger" :disabled="busy" @click="apply({kind:'disableVault'})">关闭导出</button>
           </div>
         </section>
-        <section class="block">
-          <h3>QQ Bot <small>仅本机试读</small></h3>
-          <p>官方会话尚未接通。此处只模拟本人私聊，内容不会发往 QQ。</p>
-          <div class="buttons">
-            <button v-for="text in ['今日简报','待确认','下一页','帮助']" :key="text" class="link" :disabled="busy" @click="query(text)">{{ text }}</button>
-          </div>
-          <pre v-if="reply" role="status">{{ reply }}</pre>
-          <form v-if="reply" @submit.prevent="query('详情 ' + command)" class="buttons">
-            <input v-model.trim="command" inputmode="numeric" pattern="[0-9]+" required placeholder="输入编号" aria-label="详情编号" />
-            <button class="tonal" :disabled="busy">查看详情</button>
-          </form>
-        </section>
       </template>
     </div>
   </section>
@@ -364,13 +403,15 @@ onUnmounted(() => { leaveProject(); hide(); });
 .bar, .buttons, .meta, .date-line, .credential, label { display: flex; align-items: center; gap: 10px; }
 .bar { padding: 10px 14px; border-bottom: 1px solid var(--divider); }
 .bar strong { margin-right: auto; }
-.bar select { flex: 1; text-overflow: ellipsis; }
+.bar select { flex: 1; min-width: 0; text-overflow: ellipsis; }
+.handoff-link { font-weight: 650; }
 .bar button { flex-shrink: 0; }
 .scroll { flex: 1; min-height: 0; overflow: auto; padding: 14px 18px 24px; overflow-wrap: anywhere; }
 .link { min-height: 32px; font-weight: 600; }
 .link:hover { text-decoration: underline; }
 button.tonal { color: var(--ink); }
 .danger, .warning { color: var(--error); }
+.channel-error { margin: 8px 14px 0; max-height: 5em; overflow: auto; overflow-wrap: anywhere; }
 .buttons { flex-wrap: wrap; margin-top: 12px; gap: 8px 16px; }
 input:not([type="checkbox"]), select {
   font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--outline);
@@ -415,9 +456,11 @@ pre, .secret, .notice {
 .secret .copy { order: -1; }
 .secret input { width: 100%; }
 .secret svg { display: block; width: min(244px,100%); aspect-ratio: 1; margin: 8px auto; background: white; }
-@media (max-width: 380px) {
+@media (max-width: 410px) {
+  .bar.reader { flex-wrap: wrap; justify-content: space-between; row-gap: 5px; }
+  .bar.reader select { flex-basis: 100%; }
   .scroll { padding: 12px; }
-  .bar { padding: 10px; }
+  .bar { padding: 10px; gap: 7px; }
   .filters button { padding-inline: 9px; }
 }
 </style>

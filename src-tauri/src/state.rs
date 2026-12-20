@@ -16,7 +16,7 @@
 //! └─ projects/<sha256(path)[..16]>/
 //!    ├─ events.log        归一化事件滚动日志(JSONL,最近 200 条)
 //!    ├─ facts.json        项目全局记忆(≤50KB)
-//!    ├─ cognition.json    WorkUnit + Insight 单一原子快照
+//!    ├─ cognition.json    工作单元、洞察和项目接手记录的原子快照
 //!    └─ briefings.json    简报、独立授权与投递记录
 //! ```
 //!
@@ -55,8 +55,14 @@ records! { runtime
 pub struct ProjectLive {
     /// Rolling mirror of events.log. The opener bypass applies once per session.
     pub events: VecDeque<NormalizedEvent>, pub opener_session: Option<String>,
+    pub(crate) pending_checks: VecDeque<Option<crate::events::recovery::Mark>>,
     pub facts: Option<Facts>, pub(crate) memory: crate::memory::Refresh,
     pub work_units: VecDeque<WorkUnit>, pub insights: VecDeque<Insight>,
+    pub(crate) project: ProjectState,
+    pub(crate) writer: crate::project_state::storage::Writer,
+    pub(crate) persisted_id: Option<String>, pub(crate) unsaved: bool,
+    pub(crate) displayed: VecDeque<crate::project_state::timeline::Checkpoint>,
+    pub(crate) openings: BTreeMap<String,review::Opening>,
     /// Preserve completion order within a project. Other projects run independently.
     pub(crate) completion: Option<tokio::sync::oneshot::Receiver<()>>,
 } }
@@ -85,6 +91,7 @@ pub struct Core {
     /// Project keyed by its normalized path. Activity and Codex sessions are transient.
     pub projects: HashMap<String, ProjectLive>, pub active_project: Option<String>,
     pub(crate) codex: crate::codex::Activity, pub capsule_state: String,
+    pub(crate) connection: crate::codex::Connection,
     pub queue: VecDeque<Card>, pub history: Vec<Card>, pub last_card_at: Option<i64>,
     pub cooldowns: CooldownMap, pub stats: Stats,
     /// Rolling gate history and deferred work share the snapshot cadence.
@@ -173,8 +180,8 @@ pub struct AppState {
     pub app: AppHandle,
     /// 本次进程的真实端点:HTTP 服务绑定成功后写一次,此前为空
     pub endpoint: std::sync::OnceLock<EndpointInfo>,
-    /// 权威快照损坏时禁止继续覆盖。必须保留原文件给用户恢复，不能把解析
-    /// 失败静默当成空账本后用下一轮数据覆盖掉。
+    /// 权威快照损坏或旧文件不完整时保护原件。仅恢复到内存，避免写入
+    /// 一份空缺的快照后，下次启动再也读不到修复后的旧文件。
     pub(crate) cognition_blocked: HashSet<String>,
 }
 
@@ -255,16 +262,41 @@ fn recent<T: serde::de::DeserializeOwned>(path: PathBuf, limit: usize) -> VecDeq
     records
 }
 
-fn load_cognition(dir: &Path, key: &str) -> Result<Option<store::CognitionSnapshot>, store::CognitionStoreError> {
-    return_if!(let Some(snapshot) = store::load(dir,key)?, Ok(Some(snapshot)));
-    let Some(legacy) = store::load_legacy(dir)? else { return Ok(None) };
-    let (complete, snapshot) = (legacy.is_complete(), legacy.into_snapshot(key.to_owned()));
-    match complete.then(|| store::save(dir, key, &snapshot)) {
-        Some(Ok(path)) => log::info!("已迁移 WorkUnit/Insight 到原子快照，{}", path.display()),
-        Some(Err(e)) => log::error!("项目 {key} 迁移失败，已保留旧文件。{e}"),
-        None => log::warn!("项目 {key} 的旧认知文件不完整，已恢复有效部分并保留旧文件"),
+enum Recovery {
+    Persisted,
+    Retry,
+    Incomplete,
+}
+
+fn load_cognition(dir: &Path, key: &str) -> Result<Option<(store::CognitionSnapshot, Recovery)>, store::CognitionStoreError> {
+    if let Some(snapshot) = store::restore(dir, key)? {
+        return Ok(Some((snapshot, Recovery::Persisted)));
     }
-    Ok(Some(snapshot))
+    Ok(store::load_legacy(dir)?.map(|legacy| migrate_legacy(dir, key, legacy)))
+}
+
+fn migrate_legacy(dir: &Path, key: &str, legacy: store::LegacyArtifacts) -> (store::CognitionSnapshot, Recovery) {
+    let (complete, snapshot) = (legacy.is_complete(), legacy.into_snapshot(key.to_owned()));
+    let recovery = match complete.then(|| store::save_if_current(dir, key, &snapshot, None)) {
+        Some(Ok(path)) => {
+            log::info!("已迁移 WorkUnit/Insight 到原子快照，{}", path.display());
+            Recovery::Persisted
+        }
+        Some(Err(e @ store::CognitionStoreError::Durability { .. })) => {
+            log::error!("项目 {key} 已迁移，断电后是否保留尚未确认。{e}");
+            Recovery::Persisted
+        }
+        Some(Err(e)) => {
+            log::error!("项目 {key} 迁移失败，已保留旧文件。{e}");
+            Recovery::Retry
+        }
+        None => {
+            // A later save would make the missing half invisible at next startup.
+            log::warn!("项目 {key} 旧认知文件不完整，仅在内存中恢复有效部分。请补齐旧文件后重启。");
+            Recovery::Incomplete
+        }
+    };
+    (snapshot, recovery)
 }
 
 fn restore_cards(core: &mut Core, dir: &Path, now: i64) {
@@ -282,7 +314,10 @@ fn restore_cards(core: &mut Core, dir: &Path, now: i64) {
     }
 }
 
-fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
+pub(crate) fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
+    use crate::events::recovery;
+    use anyhow::Context;
+
     let (mut blocked, mut core) = (HashSet::new(), Core::empty(crate::settings::load_settings(dir)?));
     let now = now_ts();
     restore_cards(&mut core, dir, now);
@@ -293,18 +328,37 @@ fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
     core.pending_batch = read_json(dir.join("batch.json")).unwrap_or_default();
     core.pending_batch.retain(BatchItem::fresh(now));
     core.decision_log = recent(dir.join("decision-log.jsonl"), crate::gate::DECISION_LOG_KEEP);
-    let (mut newest_event, mut newest_cognition) = (None, None);
-    for entry in fs::read_dir(dir.join("projects")).into_iter().flatten().flatten() {
+    // A failed listing must not look like a first launch. Check every project
+    // directory before migrating any legacy data, including errors mid-listing.
+    let projects = dir.join("projects");
+    let listing_error = || format!("无法读取项目数据目录 {}", projects.display());
+    // A dangling directory link also makes read_dir report NotFound.
+    let missing = || fs::symlink_metadata(&projects).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    let entries = match fs::read_dir(&projects) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && missing() => return Ok((core, blocked)),
+        Err(e) => return Err(e).with_context(listing_error),
+    };
+    let mut folders = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(listing_error)?;
         let (path, key) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
         if key.len() != 16 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
             log::warn!("忽略无法识别的项目数据目录 {}", path.display());
             continue;
         }
+        let metadata = fs::metadata(&path).with_context(|| format!("无法检查项目数据目录 {}", path.display()))?;
+        anyhow::ensure!(metadata.is_dir(), "项目数据路径应为目录 {}", path.display());
+        folders.push((path, key));
+    }
+    let (mut newest_event, mut newest_cognition) = (None, None);
+    for (path, key) in folders {
         let newest = |slot: &mut Option<(i64, String)>, ts| {
             when!(slot.as_ref().is_none_or(|(t, _)| ts > *t) => *slot = Some((ts, key.clone())));
         };
-        let events = recent(path.join("events.log"), crate::events::ROLLING_LIMIT);
-        let mut live = ProjectLive { events, facts: crate::memory::load_facts(&path), ..Default::default() };
+        let rows = recent::<recovery::Row<NormalizedEvent>>(path.join("events.log"), crate::events::ROLLING_LIMIT);
+        let (events, pending_checks) = rows.into_iter().map(|row| (row.event, row.pending)).unzip();
+        let mut live = ProjectLive { events, pending_checks, facts: crate::memory::load_facts(&path), ..Default::default() };
         if let Some(last) = live.events.back() {
             when!(project_key(&last.project_path) != key => log::error!("项目目录键 {key} 与事件路径不一致，按目录隔离加载"));
             newest(&mut newest_event, last.ts);
@@ -314,12 +368,22 @@ fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
             blocked.insert(key.clone());
             None
         });
-        if let Some(s) = snapshot {
+        if let Some((s, recovery)) = snapshot {
             newest(&mut newest_cognition, s.saved_at);
-            live.work_units = tail(s.work_units, crate::workunit::WORKUNIT_KEEP);
-            live.insights = tail(s.insights, crate::insight::INSIGHT_KEEP);
+            match recovery {
+                Recovery::Persisted => live.persisted_id = Some(s.snapshot_id.clone()),
+                Recovery::Retry => live.unsaved = true,
+                Recovery::Incomplete => {
+                    live.unsaved = true;
+                    blocked.insert(key.clone());
+                }
+            }
+            live.restore_snapshot(s);
         } else if live.events.is_empty() && live.facts.is_none() {
             continue;
+        }
+        if !blocked.contains(&key) {
+            recovery::resume(&mut live, &path, &key);
         }
         core.projects.insert(key, live);
     }
@@ -327,8 +391,21 @@ fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
     Ok((core, blocked))
 }
 
-fn tail<T>(mut data: Vec<T>, keep: usize) -> VecDeque<T> {
-    data.split_off(data.len().saturating_sub(keep)).into()
+impl ProjectLive {
+    pub(crate) fn restore_snapshot(&mut self, mut s: store::CognitionSnapshot) {
+        s.work_units.sort_by_key(|u| (u.end_at, u.start_at));
+        self.project = s.project;
+        let excess = s.work_units.len().saturating_sub(workunit::WORKUNIT_KEEP);
+        for unit in &s.work_units[..excess] {
+            self.project.retire(unit);
+        }
+        self.work_units = s.work_units.into_iter().skip(excess).collect();
+        if !self.unsaved {
+            crate::events::recovery::forget_committed(self);
+        }
+        let excess = s.insights.len().saturating_sub(insight::INSIGHT_KEEP);
+        self.insights = s.insights.into_iter().skip(excess).collect();
+    }
 }
 
 fn select_active_project(event: Option<(i64, String)>, saved: Option<(i64, String)>) -> Option<String> {
@@ -351,7 +428,7 @@ pub fn save_core_locked(dir: &Path, core: &Core) {
 }
 
 // 历史卡片列表(设置面板「历史」Tab)
-state_command!(history_list -> Vec<Card>, |state| state.core.lock().history.clone());
+state_command!(history_list -> Vec<Card>, |state| state.core.lock().history.iter().cloned().map(Card::presented).collect());
 
 // Only the running process can report an endpoint. The previous one may be on disk.
 state_command!(endpoint_info -> EndpointInfo, |state| state.endpoint.get().cloned().unwrap_or_default());
@@ -436,6 +513,41 @@ mod tests {
     }
 
     #[test]
+    fn startup_distinguishes_a_missing_projects_folder_from_a_broken_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let (core, blocked) = load_persisted(dir.path()).unwrap();
+        assert!(core.projects.is_empty() && blocked.is_empty());
+        assert!(!projects.exists());
+        fs::write(&projects, b"preserve this file").unwrap();
+        assert!(load_persisted(dir.path()).is_err());
+        assert_eq!(fs::read(&projects).unwrap(), b"preserve this file");
+    }
+
+    #[test]
+    fn startup_checks_project_folders_before_migrating_any_legacy_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let valid = projects.join(project_key("legacy"));
+        fs::create_dir_all(&valid).unwrap();
+        for file in [store::LEGACY_WORK_UNITS_FILE, store::LEGACY_INSIGHTS_FILE] {
+            fs::write(valid.join(file), b"[]").unwrap();
+        }
+        let unexpected = projects.join("unrelated.txt");
+        fs::write(&unexpected, b"unrelated").unwrap();
+        let invalid = projects.join(project_key("broken"));
+        fs::write(&invalid, b"not a project folder").unwrap();
+        assert!(load_persisted(dir.path()).is_err());
+        assert!(!valid.join(store::COGNITION_FILE).exists());
+        assert_eq!(fs::read(&invalid).unwrap(), b"not a project folder");
+        fs::rename(&invalid, projects.join("moved-aside.txt")).unwrap();
+        let (core, blocked) = load_persisted(dir.path()).unwrap();
+        assert!(blocked.is_empty());
+        assert!(core.projects.contains_key(&project_key("legacy")));
+        assert_eq!(fs::read(unexpected).unwrap(), b"unrelated");
+    }
+
+    #[test]
     fn reload_isolates_corrupt_snapshots_before_serving_any_events() {
         use std::fs;
         let dir = tempfile::tempdir().unwrap();
@@ -452,13 +564,71 @@ mod tests {
         fs::write(&bad, "{truncated").unwrap();
         for _ in 0..2 {
             let (core, blocked) = load_persisted(dir.path()).unwrap();
-            assert_eq!(blocked, HashSet::from([broken.clone()]));
+            assert_eq!(blocked, HashSet::from([broken.clone(), partial.clone()]));
             assert_eq!(fs::read_to_string(&bad).unwrap(), "{truncated");
-            assert!(store::load(&folders.join(&migrated), &migrated).unwrap().is_some());
+            let saved = store::load(&folders.join(&migrated), &migrated).unwrap().unwrap();
+            assert_eq!(core.projects[&migrated].persisted_id.as_ref(), Some(&saved.snapshot_id));
+            assert!(!core.projects[&migrated].unsaved);
             assert!(store::load(&folders.join(&partial), &partial).unwrap().is_none());
-            assert!(core.projects.contains_key(&migrated) && core.projects.contains_key(&partial));
-            assert!(folders.join(&partial).join(store::LEGACY_WORK_UNITS_FILE).exists());
+            assert!(core.projects[&partial].persisted_id.is_none());
+            assert!(core.projects[&partial].unsaved);
+            assert_eq!(fs::read(folders.join(&partial).join(store::LEGACY_WORK_UNITS_FILE)).unwrap(), b"[]");
         }
+        fs::write(folders.join(&partial).join(store::LEGACY_INSIGHTS_FILE), "[]").unwrap();
+        let (core, blocked) = load_persisted(dir.path()).unwrap();
+        assert_eq!(blocked, HashSet::from([broken]));
+        assert!(!core.projects[&partial].unsaved);
+        let saved = store::load(&folders.join(&partial), &partial).unwrap().unwrap();
+        assert_eq!(core.projects[&partial].persisted_id.as_ref(), Some(&saved.snapshot_id));
+    }
+
+    #[test]
+    fn startup_only_records_the_id_of_a_verified_migration_and_respects_a_future_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, future) = (project_key("version-2"), project_key("future"));
+        let folders = dir.path().join("projects");
+        let write = |key: &str, version: u32| {
+            let path = folders.join(key);
+            std::fs::create_dir_all(&path).unwrap();
+            let mut data = serde_json::to_value(store::CognitionSnapshot::new(key, vec![], vec![])).unwrap();
+            data["schemaVersion"] = json!(version);
+            data["project"].as_object_mut().unwrap().remove("timeline");
+            let bytes = serde_json::to_vec(&data).unwrap();
+            std::fs::write(path.join(store::COGNITION_FILE), &bytes).unwrap();
+            bytes
+        };
+        let v2 = write(&old, 2);
+        let newer = write(&future, store::COGNITION_SCHEMA_VERSION + 1);
+        let backup = folders.join(&old).join(format!("cognition.v2-{}.json", short_id(&v2, 16)));
+        std::fs::write(&backup, b"bad backup").unwrap();
+        let (core, blocked) = load_persisted(dir.path()).unwrap();
+        assert_eq!(blocked, HashSet::from([old.clone(), future.clone()]));
+        assert!(!core.projects.contains_key(&old));
+        assert_eq!(std::fs::read(folders.join(&old).join(store::COGNITION_FILE)).unwrap(), v2);
+        std::fs::write(&backup, &v2).unwrap();
+        let (core, blocked) = load_persisted(dir.path()).unwrap();
+        assert_eq!(blocked, HashSet::from([future.clone()]));
+        assert_eq!(std::fs::read(folders.join(&future).join(store::COGNITION_FILE)).unwrap(), newer);
+        assert!(!core.projects[&old].unsaved);
+        let saved = store::load(&folders.join(&old), &old).unwrap().unwrap();
+        assert_eq!(core.projects[&old].persisted_id.as_ref(), Some(&saved.snapshot_id));
+        assert_eq!(std::fs::read(backup).unwrap(), v2);
+    }
+
+    #[test]
+    fn legacy_import_cannot_replace_a_snapshot_created_after_the_initial_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = project_key("created-during-import");
+        for file in [store::LEGACY_WORK_UNITS_FILE, store::LEGACY_INSIGHTS_FILE] {
+            std::fs::write(dir.path().join(file), "[]").unwrap();
+        }
+        let legacy = store::load_legacy(dir.path()).unwrap().unwrap();
+        let recent = store::CognitionSnapshot::new(&key, vec![], vec![]);
+        store::save_if_current(dir.path(), &key, &recent, None).unwrap();
+        let (in_memory, status) = migrate_legacy(dir.path(), &key, legacy);
+        assert!(matches!(status, Recovery::Retry));
+        assert_ne!(in_memory.snapshot_id, recent.snapshot_id);
+        assert_eq!(store::load(dir.path(), &key).unwrap(), Some(recent));
     }
 
     #[test]

@@ -1,0 +1,13 @@
+{
+  "repository": "nisconder/kvba-adapters",
+  "directory": "adapters/codex-local",
+  "revision": "f504dbca1d5bc5a357aca9dbff14b78ffbab57ae",
+  "version": "0.1.0",
+  "sha256": {
+    "Cargo.toml": "2982032d14c404f2deee3c989247d0ea82c97720c3e3b117e3caecc4cc44ee62",
+    "src/lib.rs": "b02f9e62386e6b394da26d9b411a317c3ca97cab861b53f2e5bf02459d9707b3",
+    "src/observer.rs": "fe5478e2d3b2c6d3c04517d7826c1cc912ed1333fc60e7a9fb17a5fd51040dea",
+    "src/reader.rs": "5246bdaa0eba4f269b9e74e1d16ceac1f57d01cb93d3ea1e20e2051b2a6356db",
+    "src/rollout.rs": "617a598255eecb063d951c634e46b0f3ad9d7035c5783eec5cb0c45df307f252"
+  }
+}

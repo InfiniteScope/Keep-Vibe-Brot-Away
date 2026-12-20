@@ -12,7 +12,10 @@ import { DEFAULT_DAILY_BUDGET, PROMPT_PENDING_MARK, type StatsInfo } from "../li
 const tabs = { settings: "设置", briefing: "项目简报", history: "历史", log: "决策日志" };
 const switches = { paused: "暂停提问", autostart: "开机自启", p0ReplaceQueue: "P0 可替换队列最旧卡" };
 const scopes = { codexAllSessions: "显示其他目录的主会话状态", codexShowNames: "显示这些项目的文件夹名" };
-const tab = ref<keyof typeof tabs>("settings");
+const qqLaunch = ref(location.hash === "#qqbot");
+const handoffLaunch = ref(false);
+const tab = ref<keyof typeof tabs>(qqLaunch.value ? "briefing" : "settings");
+const briefingPanel = ref<InstanceType<typeof BriefingView>>();
 
 const providers = { openai: "OpenAI(兼容)", google: "Google Gemini", anthropic: "Anthropic Claude" };
 const keys = reactive<Record<string, string>>(Object.create(null));
@@ -80,7 +83,20 @@ function summary(counts?: StatsInfo["total"] | StatsInfo | null) {
 const capsuleStateLabel = { idle: "圆点(idle)", active: "横幅(active)", popup: "队列面板(popup)" };
 
 onMounted(loadAll);
+useEvent("settings:handoff", async () => {
+  if (tab.value === "briefing") return briefingPanel.value?.openHandoff();
+  qqLaunch.value = false;
+  handoffLaunch.value = true;
+  tab.value = "briefing";
+});
+useEvent("settings:qqbot", async () => {
+  if (tab.value === "briefing") return briefingPanel.value?.openQq();
+  qqLaunch.value = true;
+  tab.value = "briefing";
+});
+watch(tab, value => { if (value !== "briefing") handoffLaunch.value = qqLaunch.value = false; });
 useEvent("settings:codex", async () => {
+  if (briefingPanel.value?.editing) return;
   tab.value = "settings";
   await nextTick();
   codexGroup.value?.scrollIntoView({ block: "start" });
@@ -199,7 +215,7 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
       </div>
     </section>
 
-    <BriefingView v-else-if="tab === 'briefing'" />
+    <BriefingView v-else-if="tab === 'briefing'" ref="briefingPanel" :open-qq-on-launch="qqLaunch" :open-handoff-on-launch="handoffLaunch" />
 
     <!-- 历史 -->
     <section v-else-if="tab === 'history'" class="scroller history stack scrolling">

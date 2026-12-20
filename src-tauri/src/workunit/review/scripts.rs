@@ -23,8 +23,31 @@ package.as_object()?.get("scripts").map_or(Some(&Value::Null), |s| s.is_object()
 
 pub(super) fn summarize<'a>(file: &Pair, before: &'a Value, after: &'a Value, out: &mut Vec<Item>) {
     let (Some(old), Some(new)) = (scripts(before), scripts(after)) else { return };
+    // Match a removed gate, not just a mention of a checker in an argument.
+    let lost_gate = matches!(old["build"].as_str().map(str::trim), Some("vue-tsc --noEmit && vite build" | "tsc --noEmit && vite build"))
+        && new["build"].as_str().is_some_and(|s| s.trim() == "vite build")
+        && new.get("prebuild").is_none();
+    if lost_gate {
+        let (title, impact, check) = Kind::TypeGate.guide();
+        out.push(finding!(Kind::TypeGate, title, impact, check;
+            file.at(find_script_line(&file.new, "build"), "build 以前先检查类型，现在只运行 Vite 打包")));
+    }
+    let skips_tests = matches!(
+        old["test"].as_str().map(str::trim),
+        Some("jest" | "vitest" | "vitest run" | "node --test" | "mocha" | "cargo test" | "pytest")
+    ) && new["test"].as_str().is_some_and(|s| s.trim() == "exit 0")
+        && new.get("pretest").is_none()
+        && new.get("posttest").is_none();
+    if skips_tests {
+        let (title, impact, check) = Kind::SkippedTests.guide();
+        out.push(finding!(Kind::SkippedTests, title, impact, check;
+            file.at(find_script_line(&file.new, "test"), "原测试命令被替换为直接成功的退出状态")));
+    }
     let mut groups: [Vec<&str>; 3] = Default::default();
     for (key, ..) in ENTRIES {
+        if lost_gate && key == "build" || skips_tests && key == "test" {
+            continue;
+        }
         let read = |v: &'a Value| v.get(key).map_or(Some(""), |cmd| cmd.as_str().map(str::trim));
         let Some((a, b)) = read(old).zip(read(new)).filter(|(a, b)| a != b) else { continue };
         let group = if a.is_empty() {

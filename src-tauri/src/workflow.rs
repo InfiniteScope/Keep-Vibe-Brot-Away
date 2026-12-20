@@ -1,6 +1,8 @@
 //! Phase 1 orchestration: boundary event -> WorkUnit -> evidence -> Insight -> capsule.
 
+use crate::codex::Connection;
 use crate::prelude::*;
+use crate::project_state::storage;
 use crate::workunit::{CompletedWorkUnit, git};
 
 records! { local #[derive(Copy, PartialEq, Eq)] pub enum AutomaticRoute { WorkUnit, LegacyWatcher, AwaitBoundary } }
@@ -15,33 +17,25 @@ pub fn automatic_route(event: &NormalizedEvent) -> AutomaticRoute {
 // Reserve the project's position while the event is still under the ingestion
 // lock. No async operation or Git I/O runs under that lock. A dropped sender
 // (including cancellation) releases the next turn in the same project.
-pub(crate) fn schedule_boundary(state: &Arc<AppState>, live: &mut ProjectLive, event: &NormalizedEvent) {
+pub(crate) fn schedule_boundary(state: &Arc<AppState>, live: &mut ProjectLive, event: &NormalizedEvent, link: Option<Connection>) {
     let Some(turn) = workunit::aggregate_at_boundary(&live.events, &event.id) else { return };
+    crate::events::recovery::mark(live, &turn);
     let (done, wait) = tokio::sync::oneshot::channel();
     let (previous, state) = (live.completion.replace(wait), state.clone());
-    let local = event.emitter == crate::codex::EMITTER;
+    let start = review::Opening::close(live, event, &turn.source_events, link.map(|l| l.since_ms / 1000));
     spawn(async move {
         let _ = futures_util::future::OptionFuture::from(previous).await;
-        process_completed(&state, turn, local).await;
-        when!(local => emit(&state.app, "activity:changed", &()));
+        process_completed(&state, turn, link, start).await;
+        when!(link.is_some() => emit(&state.app, "activity:changed", &()));
         drop(done);
     });
 }
 
-impl ProjectLive {
-    fn record(&mut self, unit: &WorkUnit, findings: &[Insight]) -> bool {
-        return_if!(self.work_units.iter().any(|u| u.id == unit.id), false);
-        push_recent(&mut self.work_units, unit.clone(), workunit::WORKUNIT_KEEP);
-        for i in findings {
-            when!(!self.insights.iter().any(|old| old.id == i.id) => push_recent(&mut self.insights, i.clone(), crate::insight::INSIGHT_KEEP));
-        }
-        true
-    }
-}
-
-async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, local: bool) {
+async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, link: Option<Connection>, start: review::Start) {
     let CompletedWorkUnit { project_path: path, boundary_event_id, source_events, work_unit: mut unit } = turn;
-    let (key, connected) = (project_key(&path), |c: &Core| !local || c.settings.codex_project.as_deref() == Some(&path));
+    let local = link.is_some();
+    let (key, connected) =
+        (project_key(&path), |c: &Core| link.is_none_or(|epoch| c.connection == epoch && c.settings.codex_project.as_deref() == Some(&path)));
     let prior = if local {
         let core = state.core.lock();
         return_if!(!connected(&core));
@@ -63,25 +57,36 @@ async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, local
         }));
     }
     unit.change_set = changes;
-    let insights = crate::insight::analyze(&unit, &source_events);
-    let snapshot = {
-        let mut core = state.core.lock();
-        return_if!(!connected(&core));
-        let live = core.projects.entry(key.clone()).or_default();
-        return_if!(!live.record(&unit, &insights));
-        let blocked = state.cognition_blocked.contains(&key);
-        (!blocked).then(|| store::CognitionSnapshot::new(&key, live.work_units.clone().into(), live.insights.clone().into()))
-    };
-    if let Some(snapshot) = snapshot {
-        let dir = state.project_dir(&path);
-        match store::save(&dir, &key, &snapshot) {
-            Ok(_) => state.briefings.schedule(&key, dir, std::iter::empty()),
-            Err(e @ store::CognitionStoreError::Durability { .. }) => log::error!("快照已更新，断电后是否保留尚未确认。{e}"),
-            Err(e) => log::error!("本轮认知产物仅保留在内存。{e}"),
-        }
-    } else {
-        log::error!("项目 {key} 的认知快照此前加载失败，本轮仅保留在内存。请先备份并修复 cognition.json");
+    if local {
+        review::finish(&path, &mut unit, prior.as_ref(), start).await;
     }
+    let insights = crate::insight::analyze(&unit, &source_events);
+    let writer = storage::writer(state, &key).await;
+    // The directory can change while Git is being read. Keep this entire
+    // attempt private until it is still authorized and ready to publish.
+    let mut snapshot = {
+        let core = state.core.lock();
+        return_if!(!connected(&core));
+        let Some(snapshot) = stage_turn(&core.projects[&key], &key, &unit, &insights) else { return };
+        snapshot
+    };
+    if local {
+        let segment = snapshot.project.timeline.segment;
+        snapshot.update_inventory(&path, true).await;
+        if !connected(&state.core.lock()) {
+            return;
+        }
+        if segment != snapshot.project.timeline.segment {
+            snapshot.project.timeline.observe(&unit, snapshot.project.revision);
+        }
+    }
+    snapshot.changed(now_ts());
+    match storage::write(state, snapshot, true).await {
+        Ok(true) => state.briefings.schedule(&key, state.project_dir(&path), std::iter::empty()),
+        Ok(false) => log::error!("项目 {key} 的新证据暂时仅保留在本机内存。请先备份并修复 cognition.json"),
+        Err(e) => log::error!("无法更新项目快照。{e}"),
+    }
+    drop(writer);
     emit(&state.app, "workunit:completed", &unit);
     insights.iter().for_each(|i| emit(&state.app, "insight:new", i));
     if let Some(primary) = crate::insight::primary(&insights) {
@@ -90,6 +95,16 @@ async fn process_completed(state: &Arc<AppState>, turn: CompletedWorkUnit, local
     } else {
         log::info!("WorkUnit 已收口但无可投递证据:id={}", unit.id);
     }
+}
+
+fn stage_turn(live: &ProjectLive, key: &str, unit: &WorkUnit, insights: &[Insight]) -> Option<store::CognitionSnapshot> {
+    let mut staged = ProjectLive {
+        work_units: live.work_units.clone(),
+        insights: live.insights.clone(),
+        project: live.project.clone(),
+        ..Default::default()
+    };
+    staged.record(unit, insights).then(|| staged.snapshot(key))
 }
 
 state_command!(work_units_list -> Vec<WorkUnit>, |state| state.core.lock().active().map(|p| p.work_units.iter().rev().cloned().collect()).unwrap_or_default());
@@ -159,7 +174,29 @@ mod tests {
             end.project_path = path.into();
             assert!(EventStore::ingest(&state, check).unwrap().is_some());
             assert!(EventStore::ingest(&state, end.clone()).unwrap().is_some());
-            assert!(EventStore::ingest(&state, end).unwrap().is_none());
+            assert!(EventStore::ingest(&state, end.clone()).unwrap().is_none());
+            if n == 0 {
+                // Only the acknowledged event log survives an exit while the
+                // completion worker is waiting. Use a separate profile so the
+                // original worker can still exercise normal completion below.
+                let interrupted = tempfile::tempdir().unwrap();
+                let key = project_key(path);
+                let data = interrupted.path().join("projects").join(&key);
+                fs::create_dir_all(&data).unwrap();
+                fs::copy(state.project_dir(path).join("events.log"), data.join("events.log")).unwrap();
+                let restart = || AppState::init_in(app.handle(), interrupted.path().to_owned()).unwrap();
+                let recovered = restart();
+                let first = store::load(&data, &key).unwrap().unwrap();
+                assert_eq!(first.work_units.len(), 1);
+                assert_eq!(first.unresolved().groups.len(), 1);
+                assert!(first.work_units[0].change_set.base_ref.is_none());
+                assert_eq!(first.work_units[0].change_set.scope, ChangeScope::Unavailable);
+                assert!(recovered.core.lock().queue.is_empty());
+                assert!(EventStore::ingest(&recovered, end).unwrap().is_none());
+                drop(recovered);
+                assert_eq!(restart().core.lock().projects[&key].work_units.len(), 1);
+                assert_eq!(store::load(&data, &key).unwrap().unwrap(), first);
+            }
         }
         let final_wait = {
             let mut core = state.core.lock();
@@ -180,5 +217,21 @@ mod tests {
         assert_eq!(units[1].events, ["check-1", "end-1"]);
         assert_eq!(units[0].tests[0].status, workunit::TestStatus::Failed);
         assert_eq!(units[1].tests[0].status, workunit::TestStatus::Passed);
+        // Simulate a disconnect during inventory collection, after staging a
+        // third turn. Dropping that attempt must not affect the next read.
+        let key = project_key(path);
+        let mut third = units[1].clone();
+        third.id = "wu_ffffffffffffffff".into();
+        third.end_at += 1;
+        let staged = stage_turn(&state.core.lock().projects[&key], &key, &third, &[]).unwrap();
+        assert_eq!(staged.work_units.len(), 3);
+        state.core.lock().settings.codex_project = None;
+        drop(staged);
+        let core = state.core.lock();
+        let live = &core.projects[&key];
+        assert_eq!(live.work_units.len(), 2);
+        assert_eq!(live.project, saved.project);
+        assert!(!live.unsaved);
+        assert_eq!(live.persisted_id.as_deref(), Some(saved.snapshot_id.as_str()));
     }
 }

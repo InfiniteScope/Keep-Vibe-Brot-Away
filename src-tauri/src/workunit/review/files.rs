@@ -26,6 +26,7 @@ fn priority(path: &str) -> Option<u8> {
         "vue" | "jsx" | "tsx" | "svelte" | "html" => Some(0),
         "yml" | "yaml" if lower.starts_with(".github/workflows/") => Some(2),
         "rs" | "ts" | "js" | "mjs" | "cjs" => Some(3),
+        "md" | "rst" | "py" | "go" | "java" | "kt" | "cs" | "rb" | "swift" | "toml" => Some(4),
         _ => None,
     }
 }
@@ -67,7 +68,8 @@ fn decode(mut data: &[u8], files: &mut [Pair]) -> Option<()> {
         if let Some(old) = std::str::from_utf8(&data[..len]).ok().filter(|s| len <= MAX_BYTES && !s.contains('\0')) {
             file.old = old.to_string();
         } else {
-            file.new.clear(); // Unreadable before-image cannot prove an addition.
+            // An unreadable blob on either side cannot establish an addition or deletion.
+            file.path.clear();
         }
         data = &data[len + 1..];
     }
@@ -89,6 +91,9 @@ pub(super) async fn load(project: &str, changes: &ChangeSet, checks: &mut BTreeM
     let mut files = spawn_blocking(move || current(&owned, paths)).await.ok()??;
     when!(let Some(base) = changes.base_ref.as_ref().filter(|_| !files.is_empty()) => decode(&originals(project, base, &files).await?, &mut files)?);
     files.retain(|f| {
+        if f.path.is_empty() {
+            return false;
+        }
         when!(let Some(done) = checks.get_mut(&f.path) =>
             *done = !f.old.is_empty() && f.old.replace("\r\n", "\n") == f.new.replace("\r\n", "\n"));
         primary.contains(f.path.as_str()) && !changes.formatting_only && f.old != f.new
@@ -96,14 +101,14 @@ pub(super) async fn load(project: &str, changes: &ChangeSet, checks: &mut BTreeM
     Some(files)
 }
 
-/// Read two committed trees for the opt-in replay, without a checkout or any
-/// access to the user's working tree contents.
-#[cfg(test)]
+/// Read two committed trees without checking out either version.
 pub(super) async fn history(project: &str, changes: &ChangeSet) -> Option<Vec<Pair>> {
     let mut files = eligible(changes).into_iter().map(|path| Pair { path, old: String::new(), new: String::new() }).collect::<Vec<_>>();
     return_if!(files.is_empty(), Some(files));
     let after = originals(project, changes.head_ref.as_deref()?, &files).await?;
     decode(&after, &mut files)?;
+    files.retain(|f| !f.path.is_empty());
+    return_if!(files.is_empty(), Some(files));
     for file in &mut files {
         std::mem::swap(&mut file.old, &mut file.new);
     }
@@ -111,7 +116,7 @@ pub(super) async fn history(project: &str, changes: &ChangeSet) -> Option<Vec<Pa
         let before = originals(project, base, &files).await?;
         decode(&before, &mut files)?;
     }
-    files.retain(|f| f.old != f.new);
+    files.retain(|f| !f.path.is_empty() && f.old != f.new);
     Some(files)
 }
 

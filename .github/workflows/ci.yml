@@ -30,15 +30,14 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
+      - name: 校验内置 Codex 适配器的版本和源码
+        run: |
+          node tools/vendor-codex-local.mjs --check
+          node --test tests/vendor-codex-local.cjs
+
       - name: 安装依赖
         run: npm ci
 
-      - name: 验证 Qoder 钩子、配置模板和执行证据
-        run: |
-          node --check adapters/qoder-hook/kvba-qoder-hook.mjs
-          node --check adapters/qoder-hook/install-settings.mjs
-          node -e "JSON.parse(require('fs').readFileSync('adapters/qoder-hook/hooks.sample.json','utf8'))"
-          node -e "const {execFileSync}=require('child_process');const out=execFileSync(process.execPath,['adapters/qoder-hook/kvba-qoder-hook.mjs'],{input:JSON.stringify({hook_event_name:'PostToolUse',session_id:'ci',cwd:process.cwd(),tool_name:'Bash',tool_input:{command:'cargo test'},tool_response:'',transcript_path:'adapters/qoder-hook/fixtures/transcript.jsonl'}),env:{...process.env,KVBA_HOOK_DRY_RUN:'1'}}).toString();const ev=JSON.parse(out);if(ev.execution?.exitCode!==1||ev.execution?.resultSource!=='transcript')throw new Error('execution evidence missing');"
 
       - name: 类型检查与构建
         run: npm run build
@@ -82,7 +81,12 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked
 
-      - name: Codex 本地接入与 Tauri 发卡通知
+      - name: Codex 本地接入、同秒回合与项目接手
         if: runner.os == 'Windows'
         working-directory: src-tauri
-        run: cargo test --locked --lib codex::tests::windows_repository_to_card -- --ignored --exact
+        shell: bash
+        run: |
+          cargo test --locked --lib codex::tests::windows_repository_to_card -- --ignored --exact
+          cargo test --locked --lib workflow::tests::windows_two_turns_in_same_second -- --ignored --exact
+          cargo test --locked --lib project_state::tests::windows::windows_handoff_round_trip -- --ignored --exact
+          cargo test --locked --lib project_state::orientation::loopback::windows_preview_round_trip -- --ignored --exact

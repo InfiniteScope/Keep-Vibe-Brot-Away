@@ -3,6 +3,8 @@
 //! The normalized event log remains the ingestion protocol. This module raises
 //! those low-level events into one complete Agent turn.
 
+mod checks;
+pub(crate) use checks::{Check, CheckKey, check};
 pub mod git;
 pub(crate) mod layout;
 pub mod review;
@@ -78,14 +80,20 @@ pub(crate) fn line_totals(changes: impl Iterator<Item = (u64, u64)>) -> (u64, u6
 
 queries! { in ChangeSet;
     /// Analysis and phone updates require a complete end-of-turn snapshot.
+    /// Legacy reviews have no batch. A stored workspace proof must match the
+    /// recorded baseline and changed files, never a separate commit range.
     pub(crate) complete_review(&self) -> Option<&review::Review> =
-        self.review.as_ref().filter(|_| self.scope == ChangeScope::WorktreeAtTurnEnd && self.collection_error.is_none());
+        self.review.as_ref().filter(|r| {
+            self.scope == ChangeScope::WorktreeAtTurnEnd
+                && self.collection_error.is_none()
+                && r.evidence.as_ref().is_none_or(|b| {
+                    b.range.is_none() && b.base == self.base_ref && b.files.iter().all(|p| self.files.iter().any(|f| f.path == p.path))
+                })
+        });
 }
 
 queries! { in WorkUnit;
     pub(crate) activity_key(&self) -> String = crate::events::session_key(&self.agent, &self.session_id);
-    pub(crate) checks(&self) -> impl Iterator<Item = &TestResult> =
-        latest_checks(self.tests.iter().filter(|t| !t.evidence.is_empty() && self.events.contains(&t.evidence)));
 }
 
 records! { local pub struct CompletedWorkUnit {
@@ -136,70 +144,6 @@ fn infer_goal(events: &[NormalizedEvent]) -> String {
 
 queries! { pub(crate) is_generic_boundary_intent(intent: &str) -> bool =
 matches!(intent, "回合结束" | "回合结束(停止钩子应答)" | "本轮处理结束" | "Codex 回合结束") || intent.starts_with("会话结束("); }
-
-// Only fixed labels and advice may leave the desktop. Arguments stay local.
-catalog!(pub(crate) enum Check, advice -> &'static str {
-    Test => "先定位第一处报错，区分用例失败和测试未能启动。修复后重跑原命令。",
-    CompileTests => "查看编译日志中最早失败的步骤。修复后先重新编译，再运行用例。",
-    Build => "先看构建日志中最早失败的步骤。修复后按相同参数重新构建。",
-    Types => "先查看第一处类型错误，对照调用方传入的值和声明。修复后重跑类型检查。",
-    Lint => "先核对第一条未通过的规则和对应代码。修改后重跑代码检查。",
-});
-
-macro_rules! tests {
-    ($($label:literal => $($cmd:literal)|+),+ $(,)?) => {
-        const TESTS: &[(&str, &str)] = &[$($(($cmd, $label),)+)+];
-    };
-}
-tests! {
-    "Rust" => "cargo test", "Node.js" => "node --test", "Python" => "python -m unittest",
-    "npm" => "npm test" | "npm run test", "pnpm" => "pnpm test" | "pnpm run test",
-    "Yarn" => "yarn test" | "yarn run test", "pytest" => "pytest" | "python -m pytest",
-    "Go" => "go test", ".NET" => "dotnet test", "Maven" => "mvn test",
-    "Gradle" => "gradle test" | "./gradlew test" | "gradlew.bat test" | r".\gradlew.bat test",
-}
-
-pub(crate) fn check(name: &str) -> Option<(&'static str, Check)> {
-    use Check::*;
-    let cmd = name.strip_prefix("$ ").unwrap_or(name).trim();
-    let mut words = cmd.split_ascii_whitespace();
-    let starts = |s: &str| cmd.strip_prefix(s).is_some_and(|t| t.is_empty() || t.starts_with([' ', '\t']));
-    if let Some((_, label)) = TESTS.iter().find(|(s, _)| starts(s)) {
-        return Some(match *label {
-            "Rust" if words.by_ref().take_while(|a| *a != "--").contains(&"--no-run") => ("Rust 测试编译", CompileTests),
-            "Go" if words.contains(&"-c") => ("Go 测试编译", CompileTests),
-            _ => (*label, Test),
-        });
-    }
-    let (tool, arg) = (words.next()?, words.next()?);
-    Some(match (tool, arg) {
-        ("cargo", "check") => ("Rust 编译检查", Build),
-        ("cargo", "build") => ("Rust 构建", Build),
-        ("cargo", "clippy") => ("Clippy", Lint),
-        ("go", "build") => ("Go 构建", Build),
-        ("dotnet", "build") => (".NET 构建", Build),
-        ("tsc", "--noEmit") => ("类型检查", Types),
-        ("npm" | "pnpm" | "yarn", _) if arg == "run" || tool != "npm" => match if arg == "run" { words.next()? } else { arg } {
-            "build" => ("项目构建", Build),
-            "typecheck" | "type-check" => ("类型检查", Types),
-            "lint" => ("代码检查", Lint),
-            _ => return None,
-        },
-        _ => return None,
-    })
-}
-
-// Keep every execution in the ledger, but only the last attributable check
-// per command should affect pending failures and the final verdict.
-pub(crate) fn latest_checks<'a>(tests: impl Iterator<Item = &'a TestResult>) -> impl Iterator<Item = &'a TestResult> {
-    let mut latest = BTreeMap::new();
-    for test in tests {
-        if test.status != TestStatus::Unknown || !latest.contains_key(&test.name) {
-            latest.insert(&test.name, test);
-        }
-    }
-    latest.into_values()
-}
 
 /// 每条执行记录都保留，只按执行 ID 去重；重传同一执行不会变成两次运行。
 fn extract_executions(events: &[NormalizedEvent]) -> Vec<ExecutionRecord> {
@@ -261,7 +205,7 @@ fn extract_tests(events: &[NormalizedEvent]) -> Vec<TestResult> {
         };
         if status == TestStatus::Unknown {
             let lower = format!("{} {}", cmd, event.excerpt.diff_head).to_ascii_lowercase();
-            if !TESTS.iter().any(|(marker, _)| lower.contains(marker)) {
+            if !checks::mentions_test(&lower) {
                 continue;
             }
         }
@@ -293,8 +237,7 @@ fn extract_tests(events: &[NormalizedEvent]) -> Vec<TestResult> {
 // Only attribute a process result to a single recognized check. A mention in
 // a diff, shell pipeline, "echo cargo test" or error wording is not a result.
 fn standalone(cmd: &str) -> Option<Check> {
-    let inspect = |a| matches!(a, "--help" | "--version" | "--dry-run" | "--list" | "--list-tests" | "--collect-only" | "--co" | "-h");
-    return_if!(cmd.contains(['\n', '\r', '|', '&', ';', '`', '$', '>', '<', '#']) || cmd.split_ascii_whitespace().any(inspect), None);
+    return_if!(cmd.contains(['\n', '\r', '|', '&', ';', '`', '$', '>', '<', '#']) || checks::inspection_only(cmd), None);
     check(cmd).map(|(_, kind)| kind)
 }
 
@@ -390,6 +333,57 @@ mod tests {
         assert_eq!(long.len(), 2);
         assert!(long.iter().all(|t| t.name.chars().count() == 160));
         assert!(long.iter().any(|t| t.status == TestStatus::Failed));
+    }
+
+    #[test]
+    fn quoted_flags_and_listing_do_not_supply_test_results() {
+        for cmd in [
+            "go test -list .",
+            "go test ./... -list=.",
+            "go test '-list' Foo",
+            r#"go test "-list=TestFoo""#,
+            r#"cargo test -- "--list""#,
+            "pytest '--collect-only'",
+            "python -m pytest --collectonly",
+            "npm test -- --listTests",
+            "node --test '-h'",
+        ] {
+            for code in [0, 1] {
+                let mut legacy = event("legacy", "tool.completed", "a", 9, cmd);
+                legacy.excerpt.exit_code = Some(code);
+                for e in [legacy, exec_event("exec", "a", 9, cmd, "one", Some(code), "adapter")] {
+                    assert_eq!(extract_tests(&[e])[0].status, TestStatus::Unknown, "{cmd}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_flags_respect_tool_boundaries_without_changing_command_identity() {
+        for (cmd, expected) in [
+            (r#"cargo test "--no-run""#, Check::CompileTests),
+            ("cargo test '--no-run'", Check::CompileTests),
+            ("go test '-c' ./...", Check::CompileTests),
+            ("go test -args '-c'", Check::Test),
+            (r#"cargo test "--" --no-run"#, Check::Test),
+            (r#"cargo test -- "--no-run""#, Check::Test),
+            (r#"cargo test "a --no-run b""#, Check::Test),
+            (r#"pytest -k "x --list y""#, Check::Test),
+        ] {
+            let e = exec_event("exec", "a", 9, cmd, "one", Some(0), "adapter");
+            let result = extract_tests(&[e]).pop().unwrap();
+            assert_eq!(result.status, TestStatus::Passed, "{cmd}");
+            assert_eq!(result.name, cmd);
+            assert_eq!(check(cmd).unwrap().1, expected, "{cmd}");
+        }
+        let events = VecDeque::from([
+            exec_event("a1", "a", 9, "cargo test --no-run", "one", Some(1), "adapter"),
+            exec_event("a2", "a", 9, "cargo test '--no-run'", "two", Some(0), "adapter"),
+            event("end", "turn.ended", "a", 10, "done"),
+        ]);
+        let unit = aggregate_at_boundary(&events, "end").unwrap().work_unit;
+        assert_eq!(unit.scoped_checks().len(), 2);
+        assert!(unit.scoped_checks().keys().all(|k| k.describe().unwrap().1 == Check::CompileTests));
     }
 
     #[test]

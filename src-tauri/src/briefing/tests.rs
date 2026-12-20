@@ -8,6 +8,7 @@ use model::{Time, Topic, Verification};
 mod android;
 pub(super) mod mobile;
 mod reader;
+mod scoped;
 
 pub(super) const KEY: &str = "0123456789abcdef";
 const SECRET: &str = "sk-FAKE_KEY_0123";
@@ -233,7 +234,7 @@ fn script_and_stream_briefings_keep_the_action_but_not_the_local_detail() {
         let command = format!("详情 {}", index + 1);
         for value in [rss::xml("示例", &[item]), vault::markdown("示例", item, None), session.reply(&id, &book, &command, clock()).unwrap()]
         {
-            assert!(value.contains("未知"));
+            assert!(value.contains("未知") || (value.starts_with("简报详情 #") && value.contains("怎么判　") && value.contains("汉字")));
             published.push(value);
         }
     }
@@ -521,6 +522,7 @@ async fn rss_real_http_authorization_caching_isolation_and_offline_vault() {
     assert_eq!(feed.published.len(), 50);
     let mut snapshot = snap(vec![unit(1, "hidden.rs")]);
     snapshot.project_key = "abcdef0123456789".into();
+    snapshot.project.key = snapshot.project_key.clone();
     snapshot.work_units[0].project_id = format!("proj_{}", snapshot.project_key);
     let other = project_for(&service, &dir, &snapshot);
     let other_password = confirm(&other, Proposal::Rss).unwrap();

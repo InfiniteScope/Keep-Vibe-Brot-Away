@@ -152,6 +152,7 @@ async fn reader_links_are_isolated_revocable_and_not_basic_passwords() {
     let second = issue_link(&p);
     let mut other = snap(vec![unit(2, "db.rs")]);
     other.project_key = "abcdef0123456789".into();
+    other.project.key = other.project_key.clone();
     other.work_units[0].project_id = format!("proj_{}", other.project_key);
     let q = project_for(&service, &dir, &other);
     let other_link = issue_link(&q);

@@ -41,8 +41,13 @@ type Guide = (&'static str, &'static str, &'static str);
 macro_rules! guides {
     ($lookup:ident, enum $kind:ident { $($key:ident => $title:literal, $impact:literal, $next:literal;)+ }) => {
         guides!(enum $kind { $($key => $title, $impact, $next;)+ });
+        impl $kind {
+            fn from_title(title: &str) -> Option<Self> {
+                match title { $($title => Some(Self::$key),)+ _ => None }
+            }
+        }
         pub(crate) fn $lookup(title: &str) -> Option<crate::Guide> {
-            match title { $($title => Some($kind::$key.guide()),)+ _ => None }
+            $kind::from_title(title).map($kind::guide)
         }
     };
     ($vis:vis enum $kind:ident { $($key:ident => $title:literal, $impact:literal, $next:literal;)+ }) => {
@@ -136,6 +141,7 @@ mod prelude {
         memory::Facts,
         process::{capture, quiet},
         project,
+        project_state::ProjectState,
         queue::{self, Card, CooldownMap, MAX_PENDING},
         settings::{Settings, adjust, settings_get},
         state::{App, AppState, BatchItem, Core, ProjectLive, emit, now_ts, project_key, push_recent, read_json, write_log},
@@ -179,6 +185,7 @@ pub mod memory;
 mod practice;
 mod process;
 mod project;
+mod project_state;
 pub mod queue;
 pub mod settings;
 pub mod state;
@@ -199,8 +206,20 @@ macro_rules! commands {
 
 /// 应用入口:启用插件、初始化状态与后台服务、装配命令
 pub fn run() {
+    let mut context = tauri::generate_context!();
+    if std::env::args_os().skip(1).any(|arg| arg == "--qqbot")
+        && let Some(w) = context.config_mut().app.windows.iter_mut().find(|w| w.label == "settings")
+    {
+        w.url = tauri::WebviewUrl::App("index.html#qqbot".into());
+        w.visible = true;
+        w.center = true;
+    }
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if argv.iter().any(|arg| arg == "--qqbot") {
+                windows::settings_open(app.clone(), Some("qqbot".into()));
+                return;
+            }
             // 已有实例:唤起胶囊并提示
             when!(app.try_state::<std::sync::Arc<state::AppState>>().is_some() => windows::set_hidden(app, false));
         }))
@@ -226,6 +245,7 @@ pub fn run() {
             // 为"重启前已有事件、但 facts 还没生成"的活动项目补一次 facts:
             // 只在事件流入时 kick 会让 Agent 闲置期的项目永远拿不到记忆,
             // 主题恒为 framework-unknown → 知识卡每次同一句话 → 被正文去重全部挡死
+            crate::briefing::recover(&state_arc);
             crate::memory::kick_facts_for_active(&state_arc);
             crate::codex::start(state_arc.clone());
 
@@ -244,8 +264,9 @@ pub fn run() {
             settings { settings_get, settings_put }
             codex { codex_set_project }
             practice { practice_questions }
+            project_state { desktop::project_handoff, desktop::acknowledge_handoff, desktop::record_project_decision, orientation::preview_handoff_analysis, orientation::analyze_handoff }
             workunit { review::review_worktree }
-            briefing { briefing_projects, briefing_view, briefing_preview, briefing_apply, briefing_pair, briefing_query }
+            briefing { briefing_projects, briefing_view, briefing_preview, briefing_apply, briefing_pair, briefing_query, briefing_qq }
             queue { queue_listen, queue_mark_read, queue_answer, queue_dismiss, queue_mute_theme }
             gate { gate_tick, decision_log_list }
             state { history_list, endpoint_info, facts_get, stats_info }
@@ -254,6 +275,6 @@ pub fn run() {
             llm { budget::budget_info, llm_test_connection }
             tray { quit_app }
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("KVBA 启动失败");
 }

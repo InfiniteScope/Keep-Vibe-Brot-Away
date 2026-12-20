@@ -1,28 +1,26 @@
 //! Opt-in Codex Desktop/CLI observer. No Codex configuration, shell hooks,
 //! prompts, tool arguments, model calls or network requests are needed.
-mod rollout;
-
 use crate::prelude::*;
-use rollout::{Batch, Cursor};
+use kvba_codex_local::Phase;
+pub(crate) use kvba_codex_local::{Activity, EMITTER, same_root};
 
-pub(crate) const EMITTER: &str = "codex-local";
+/// An in-flight observation of A cannot be applied after A → B → A,
+/// even if the user changes projects within a single polling interval.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct Connection {
+    generation: u64,
+    pub since_ms: i64,
+}
 
-records! { derive(Default, PartialEq, Eq, Debug)
-    #[derive(Copy)] pub(crate) enum Phase { #[default] Waiting, Active, Quiet, Ended, Interrupted, Unavailable }
-
-    pub(crate) struct Activity {
-        // The headline is always for the connected repository.
-        pub phase: Phase, pub last_activity_at: Option<i64>,
-        pub sessions: Vec<SessionStatus>, pub recent: Vec<SessionStatus>,
+fn apply_settings(core: &mut Core, settings: Settings) {
+    if core.settings.codex_project != settings.codex_project {
+        if let Some(old) = core.settings.codex_project.as_ref().and_then(|path| core.projects.get_mut(&project_key(path))) {
+            old.openings.clear();
+        }
+        core.connection = Connection { generation: core.connection.generation.wrapping_add(1), since_ms: Utc::now().timestamp_millis() };
     }
-
-    pub(crate) struct SessionStatus {
-        /// Opaque in-process identity only, for deduplicating copied rollouts.
-        #[serde(skip)] key: String, #[serde(skip)] id: String, #[serde(skip)] published: bool,
-        #[serde(skip)] started_ms: i64, #[serde(skip)] updated_ms: i64, #[serde(skip)] active_since: i64,
-        pub linked: bool, #[serde(skip_serializing_if = "Option::is_none")] pub project_name: Option<String>,
-        pub phase: Phase, pub started_at: i64, pub last_activity_at: i64,
-    }
+    core.settings = settings;
+    core.codex = Activity::default();
 }
 
 /// Explain an empty queue without inferring success from a boundary alone.
@@ -35,17 +33,12 @@ pub(crate) fn last_check(core: &Core) -> Option<&'static str> {
     let empty = changes.files.is_empty();
     Some(match &changes.review {
         _ if (empty || changes.review.is_some()) && changes.collection_error.is_some() => "gitError",
-        _ if empty => "clean",
+        _ if empty && !changes.review.as_ref().is_some_and(|r| r.page.committed.is_some()) => "clean",
         Some(r) if r.page.items.is_empty() && r.page.compared_to.is_some() => "unchanged",
         Some(r) if r.page.items.is_empty() => "noFinding",
         _ if core.queue.iter().chain(&core.history).any(|c| c.ref_event_id == event.id) => "delivered",
         _ => "filtered",
     })
-}
-
-pub(crate) fn same_root(candidate: &str, project: &str) -> bool {
-    let clean = |p: &str| crate::state::normalize_project_path(p.trim_start_matches(r"\\?\"));
-    if cfg!(windows) { clean(candidate) == clean(project) } else { Path::new(candidate) == Path::new(project) }
 }
 
 fn linked(meta: &fs::Metadata) -> bool {
@@ -95,9 +88,9 @@ pub(crate) fn codex_set_project(
     settings.codex_show_names = settings.codex_all_sessions && show_names.unwrap_or(false);
     settings.codex_project = project;
     crate::settings::save_settings(&state.data_dir, &settings).map_err(|_| "无法保存接入设置。")?;
-    core.settings = settings;
-    core.codex = Activity::default();
+    apply_settings(&mut core, settings);
     drop(core);
+    crate::briefing::recover(&state);
     emit(&state.app, "activity:changed", &());
     Ok(())
 }
@@ -108,63 +101,97 @@ fn sessions_path() -> Option<PathBuf> {
     home.is_absolute().then(|| home.join("sessions"))
 }
 
-// Resumed threads continue writing in their original date directory. Only
-// discover sessions/YYYY/MM/DD/rollout-*.jsonl, never follow directory links.
-fn discover(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    reject_if!(linked(&dir.symlink_metadata()?), io::ErrorKind::InvalidInput.into());
-    for entry in fs::read_dir(dir)?.flatten() {
-        let (Ok(name), Ok(kind)) = (entry.file_name().into_string(), entry.file_type()) else { continue };
-        if depth == 3 && kind.is_file() && name.starts_with("rollout-") && name.ends_with(".jsonl") {
-            files.push(entry.path());
-        } else if depth < 3 && kind.is_dir() && name.len() == [4, 2, 2][depth] && name.bytes().all(|c| c.is_ascii_digit()) {
-            let _ = discover(&entry.path(), depth + 1, files);
-        }
-    }
-    Ok(())
+// The desktop owns the grant and poll lifecycle. The adapter sees only a
+// validated project, a sessions directory, the two visibility flags and a clock.
+struct Observer {
+    project: String,
+    connection: Connection,
+    show_all: bool,
+    show_names: bool,
+    source: kvba_codex_local::Observer,
 }
 
-records! {runtime struct Observer { project: String, since: i64, show_all: bool, show_names: bool, files: BTreeMap<PathBuf, Cursor> } }
+#[derive(Default)]
+struct Batch<'a> {
+    project: &'a str,
+    connection: Connection,
+    show_all: bool,
+    show_names: bool,
+    complete: bool,
+    activity: Activity,
+    events: Vec<NormalizedEvent>,
+}
+
+impl From<kvba_codex_local::Event> for NormalizedEvent {
+    fn from(event: kvba_codex_local::Event) -> Self {
+        let kvba_codex_local::Event { schema, id, emitter, event_type, ts, project_path, session_id, excerpt } = event;
+        Self {
+            schema,
+            id,
+            emitter,
+            event_type,
+            ts,
+            project_path,
+            session_id,
+            excerpt: crate::events::Excerpt { active_since: excerpt.active_since, ..Default::default() },
+            ..Default::default()
+        }
+    }
+}
 
 impl Observer {
-    queries! { new(project: String, since: i64) -> Self = Self { project, since, ..Default::default() }; }
+    fn new(project: String, since: i64) -> Self {
+        let source = kvba_codex_local::Observer::new(project.clone(), since);
+        Self { project, connection: Connection::default(), show_all: false, show_names: false, source }
+    }
 
-    fn set_visibility(&mut self, show_all: bool, show_names: bool) {
-        let next = (show_all, show_all && show_names);
-        return_if!((self.show_all, self.show_names) == next);
-        (self.show_all, self.show_names) = next;
-        // Recheck other sessions when anonymous visibility or labels change.
-        self.files.retain(|_, c| c.is_linked());
+    fn resume(last: Option<Self>, project: String, connection: Connection, now: i64) -> Self {
+        last.filter(|w| w.project == project && w.connection == connection).unwrap_or_else(|| {
+            // Include work finished between explicit opt-in and the first poll.
+            // On application restart the new grant begins at this poll.
+            let since = if connection.since_ms > 0 { connection.since_ms.min(now) } else { now };
+            Self { connection, ..Self::new(project, since) }
+        })
+    }
+
+    fn set_visibility(&mut self, all: bool, names: bool) {
+        (self.show_all, self.show_names) = (all, all && names);
+        self.source.set_visibility(self.show_all, self.show_names);
     }
 
     fn poll(&mut self, sessions: &Path, now: i64) -> Batch<'_> {
-        let Self { project, since, show_all, show_names, files } = self;
-        let mut batch = Batch { project, since: *since, show_all: *show_all, show_names: *show_names, now, ..Default::default() };
-        let mut discovered = Vec::new();
-        if !sessions.is_absolute() || validate_project(project).is_err() || discover(sessions, 0, &mut discovered).is_err() {
+        let mut batch = Batch {
+            project: &self.project,
+            connection: self.connection,
+            show_all: self.show_all,
+            show_names: self.show_names,
+            ..Default::default()
+        };
+        if validate_project(&self.project).is_err() {
             batch.activity.phase = Phase::Unavailable;
             return batch;
         }
-        // Retain cursors only for paths still reached via real directories.
-        // An archived session or a directory replaced by a link disappears.
-        let mut old = std::mem::take(files);
-        for path in discovered {
-            let mut cursor = old.remove(&path).unwrap_or(Cursor::New);
-            if !matches!(cursor, Cursor::Other) {
-                let Some(meta) = path.symlink_metadata().ok().filter(|m| m.is_file() && !linked(m)) else { continue };
-                when!(cursor.poll(&path, meta.len(), &mut batch).is_err() && matches!(cursor, Cursor::Matched { .. }) =>
-                    batch.activity.phase = Phase::Unavailable);
-            }
-            files.insert(path, cursor);
-        }
-        batch.events.sort_by_key(|e| e.ts);
-        batch.summarize();
+        let result = self.source.poll(sessions, now);
+        batch.activity = result.activity;
+        batch.complete = result.complete;
+        batch.events = result.events.into_iter().map(Into::into).collect();
         batch
     }
 }
 
 fn deliver(state: &Arc<AppState>, batch: Batch<'_>) {
     let mut core = state.core.lock();
-    return_if!(core.settings.codex_project.as_deref() != Some(batch.project));
+    return_if!(core.connection != batch.connection || core.settings.codex_project.as_deref() != Some(batch.project));
+    // An archived rollout or a change of turn_context may have no final
+    // event. Keep real endings until ingestion has consumed their openers.
+    if batch.complete
+        && let Some(live) = core.projects.get_mut(&project_key(batch.project))
+    {
+        live.openings.retain(|session, _| {
+            batch.activity.sessions.iter().any(|s| s.linked && s.key == *session && matches!(s.phase, Phase::Active | Phase::Quiet))
+                || batch.events.iter().any(|e| e.session_id == *session && matches!(e.event_type.as_str(), "turn.ended" | "turn.aborted"))
+        });
+    }
     // A stale list must never re-expose anonymous sessions after opt-out.
     // Only linked events can be present, so a visibility toggle need not
     // discard a local completion that arrived during the poll.
@@ -184,17 +211,18 @@ fn deliver(state: &Arc<AppState>, batch: Batch<'_>) {
     for event in batch.events {
         // Local metadata goes through the same store and completion pipeline,
         // but never through HTTP's optional model-based project discovery.
-        let _ = EventStore::ingest(state, event).inspect_err(|_| log::warn!("Codex 本地回合记录无法入库"));
+        let _ = EventStore::ingest_if_current(state, event, Some(batch.connection)).inspect_err(|_| log::warn!("Codex 本地回合记录无法入库"));
     }
 }
 
 fn tick(state: &Arc<AppState>, last: Option<Observer>) -> Option<Observer> {
-    let (project, all, names) = {
-        let s = &state.core.lock().settings;
-        (s.codex_project.clone()?, s.codex_all_sessions, s.codex_show_names)
+    let (project, all, names, connection) = {
+        let core = state.core.lock();
+        let s = &core.settings;
+        (s.codex_project.clone()?, s.codex_all_sessions, s.codex_show_names, core.connection)
     };
     let now = Utc::now().timestamp_millis();
-    let mut watcher = last.filter(|w| w.project == project).unwrap_or_else(|| Observer::new(project, now));
+    let mut watcher = Observer::resume(last, project, connection, now);
     watcher.set_visibility(all, names);
     deliver(state, watcher.poll(&sessions_path().unwrap_or_default(), now));
     Some(watcher)

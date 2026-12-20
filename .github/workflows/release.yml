@@ -77,6 +77,9 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
+      - name: 校验打包使用的 Codex 适配器
+        run: node tools/vendor-codex-local.mjs --check
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
