@@ -1,6 +1,6 @@
 # 工程指南
 
-> 状态：Current ｜ 受众：贡献者与维护者 ｜ 权威范围：长期工程规则、验证命令、CI 与发布 ｜ 最近核对：2026-12-19
+> 状态：Current ｜ 受众：贡献者与维护者 ｜ 权威范围：长期工程规则、验证命令、CI 与发布 ｜ 最近核对：2026-12-20
 
 ## 开始修改前
 
@@ -145,6 +145,18 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib project_state::te
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib project_state::tests::windows::windows_handoff_checkout -- --ignored --exact --nocapture
 ```
 
+要复核当前检出的项目在接手页中的呈现，先完成[前端构建与浏览器准备](#前端)，再在独立的 PowerShell 终端运行下列命令。导出会覆盖 `.kvba/verification/handoff-checkout/view.json`，需要保留上次结果时先另存。测试使用隔离的项目记录，导出内容和截图仍可能包含仓库中的文件名、文档片段及提交标题，请勿直接上传。
+
+```powershell
+$env:KVBA_EXPORT_LOCAL_HANDOFF = '1'
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib project_state::tests::windows::windows_handoff_checkout -- --ignored --exact --nocapture
+if ($LASTEXITCODE) { throw '接手页导出失败' }
+$env:KVBA_UI_CHECKOUT = (Resolve-Path -LiteralPath .kvba/verification/handoff-checkout/view.json -ErrorAction Stop).Path
+node --test tests/handoff-view.cjs
+```
+
+确认测试输出包含 460 像素亮色和 320 像素暗色两项本机项目检查。它们用导出的结果替换模拟数据，核对首屏、可用的关系视图和阅读操作。桌面命令仍由测试模拟。设置 `KVBA_UI_EVIDENCE` 后可保存界面截图。
+
 要用 Rust 返回的接手数据验证胶囊入口，先完成前端构建，并确认本地保留了 `b4dca29` 和 `b4dca29~3` 两个提交的文件树。`src-tauri/src/project_state/tests.rs` 中的 `export_handoff_ui_fixture` 用它们和模拟的决策、执行记录生成样本。以下命令在单独的 PowerShell 终端运行，未设 `KVBA_TEST_HANDOFF` 时胶囊测试使用内置样本。
 
 ```powershell
@@ -197,7 +209,7 @@ node tools/vendor-codex-local.mjs --check ../kvba-adapters
 
 外部钩子的[安装说明](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md)和[开发验证](https://github.com/nisconder/kvba-adapters/blob/main/docs/development.md)在适配器仓库。旧路径的迁移见[接入指南](adapters.md#外部适配器的安装位置)。
 
-[Qoder 钩子](adapters.md#qoder)、安装工具和合成转录样本都在 `kvba-adapters`。在该仓库根目录运行 `npm run test:qoder`，安装见该仓库的 `docs/qoder.md`。桌面测试 `migrated_qoder_events_close_only_the_retried_directory` 用 `tests/fixtures/qoder-v1.jsonl` 回放归一化事件，验证 README 中两个目录的复查示例。
+[Qoder 钩子](adapters.md#qoder)、安装工具和合成转录样本都在 `kvba-adapters`。在该仓库根目录运行 `npm run test:qoder`，参见[安装与旧路径迁移](https://github.com/nisconder/kvba-adapters/blob/main/docs/qoder.md)。桌面测试 `migrated_qoder_events_close_only_the_retried_directory` 用 `tests/fixtures/qoder-v1.jsonl` 回放归一化事件，验证 README 中两个目录的复查示例。
 
 仅当共用端点结构或辅助宏有变化时，从本仓库同步 `shared/agent.rs` 到适配器仓库同名位置。下面的检查还会比对本机已安装的 opencode 插件，未安装时跳过该项。
 

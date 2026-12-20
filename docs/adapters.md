@@ -1,6 +1,6 @@
 # 适配器指南
 
-> 状态：Current ｜ 受众：使用者与维护者 ｜ 权威范围：桌面端接入、能力边界和旧路径迁移 ｜ 最近核对：2026-12-19
+> 状态：Current ｜ 受众：使用者与维护者 ｜ 权威范围：桌面端接入、能力边界和旧路径迁移 ｜ 最近核对：2026-12-20
 
 ## 共用机制
 
@@ -32,7 +32,7 @@ Windows 默认端点文件为：
 
 ## 外部适配器的安装位置
 
-独立的 `kvba-adapters` 仓库维护 [Claude Code](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#claude-code)、[opencode](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#opencode)、[Qoder 钩子](#qoder)和可选的[旧版 Codex 通知](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#codex)。Codex 本地解析库也由该仓库维护，桌面已内置[固定版本](engineering.md#更新-codex-本地解析库)，用户无需另装库或脚本。
+独立的 `kvba-adapters` 仓库维护 [Claude Code](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#claude-code)、[opencode](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#opencode)、[Qoder 钩子](#qoder)和可选的[旧版 Codex 通知](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#旧版-notify)。Codex 本地解析库也由该仓库维护，桌面已内置[固定版本](engineering.md#更新-codex-本地解析库)，用户无需另装库或脚本。
 
 | 已有配置 | 拆分后的处理 |
 | --- | --- |
@@ -75,11 +75,11 @@ Windows 桌面启动环境可能缺少终端的 PATH。KVBA 优先检查 Git for
 
 ### 兼容旧版通知
 
-旧脚本只报告回合结束，可能采集收尾文本或最后一条输入。启用本地检测后，桌面会忽略经 HTTP 上报的旧 Codex 事件。已有其他程序使用 `notify` 时保留原配置，使用本地检测即可。需要旧版接入时查看 `kvba-adapters/docs/installation.md`。
+旧脚本只报告回合结束，可能采集收尾文本或最后一条输入。启用本地检测后，桌面会忽略经 HTTP 上报的旧 Codex 事件。已有其他程序使用 `notify` 时保留原配置，使用本地检测即可。需要旧版接入时查看[旧版 notify 安装说明](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md#旧版-notify)。
 
 ## Qoder
 
-在本地 `kvba-adapters` 仓库打开 `docs/qoder.md`，按说明安装 `adapters/qoder-hook/`。若已配置旧版，请先备份设置，把各条钩子命令的脚本路径改为新仓库中 `adapters/qoder-hook/kvba-qoder-hook.mjs` 的绝对路径，再重启 IDE。避免重复注册。桌面端继续接收原有事件。
+按[适配器仓库的 Qoder 安装指南](https://github.com/nisconder/kvba-adapters/blob/main/docs/qoder.md)先预览再安装。若已配置旧版，请先备份设置，把各条钩子命令的脚本路径改为新仓库中 `adapters/qoder-hook/kvba-qoder-hook.mjs` 的绝对路径，再重启 IDE。避免重复注册。桌面端继续接收原有事件。
 
 ## 共用故障排查
 
