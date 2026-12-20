@@ -3,6 +3,8 @@
 use super::capability::{Capability, Inventory};
 use crate::{codex, prelude::*, workunit::git};
 
+mod claims;
+mod documents;
 mod entries;
 mod flows;
 #[cfg(test)]
@@ -70,6 +72,44 @@ fn prose_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
+/// Plain, bounded claims for the optional local preview. The caller verifies
+/// the sampled file fingerprint. Never treat a document as instructions.
+pub(super) fn current_passages(path: &str, text: &str) -> Vec<(usize, String)> {
+    if text.len() > PER_FILE || priority(path).is_none() || !documents::current(path, text) {
+        return vec![];
+    }
+    documents::sections(text)
+        .filter_map(|(n, scope, raw)| {
+            if scope == documents::Section::Ignore || raw.starts_with(['#', '|', '!', '[']) {
+                return None;
+            }
+            let s = documents::item(raw).unwrap_or(raw);
+            if let Some((title, tail)) = s.strip_prefix("**").and_then(|s| s.split_once("**")) {
+                let body = tail.trim_start_matches([' ', ':', '：', '-', '—']);
+                if documents::conditional(title, tail)
+                    || claims::unavailable(title)
+                    || claims::unavailable(body)
+                    || !body.is_empty() && claims::safe_description(body).is_none()
+                {
+                    return None;
+                }
+            } else if claims::unavailable(s) {
+                return None;
+            }
+            let text = claims::safe_description(s)?;
+            let lower = text.to_ascii_lowercase();
+            if contains_any(&lower, &["例如", "比如", "示例", "假设", "排查", "计划中", "for example", "example:", "status:", "状态：", "todo"])
+                || text.chars().count() < 6
+                || text.ends_with([':', '：'])
+            {
+                return None;
+            }
+            Some((n, text))
+        })
+        .take(8)
+        .collect()
+}
+
 // Sort by purpose before imposing the count limit. Entry points, manifests,
 // documentation and test definitions should survive in a large source tree.
 fn priority(path: &str) -> Option<u8> {
@@ -115,7 +155,7 @@ fn priority(path: &str) -> Option<u8> {
         "package.json" | "cargo.toml" | "pyproject.toml" | "go.mod" => 2,
         _ if source && (lower.ends_with(".vue") || lower.ends_with(".tsx") || lower.ends_with(".jsx") || lower.ends_with(".svelte")) => 3,
         _ if source && matches!(name, "routes.py" | "routes.js" | "routes.ts" | "server.py" | "server.js" | "server.ts") => 4,
-        _ if lower.starts_with("docs/") && name.ends_with(".md") => 5,
+        _ if lower.starts_with("docs/") && name.ends_with(".md") && documents::current_path(&lower) => 5,
         _ if source && (lower.starts_with("tests/") || name == "tests.rs" || name.contains(".test.")) => 6,
         _ if source => 7,
         _ => return None,

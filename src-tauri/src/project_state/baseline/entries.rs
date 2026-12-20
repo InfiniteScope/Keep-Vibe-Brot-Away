@@ -23,6 +23,10 @@ pub(super) fn prose(raw: &str, max: usize) -> Option<String> {
                 "apikey",
                 "authorization:",
                 "private key",
+                "ignore previous",
+                "ignore all previous",
+                "忽略之前",
+                "忽略以上",
                 "access_key",
                 "access-key",
                 "password",
@@ -60,37 +64,10 @@ pub(super) fn description(s: &str) -> Option<String> {
     })
 }
 
-fn stated_field(cap: &mut Capability, path: &str, n: usize, line: &str) -> bool {
-    let Some((label, raw)) = line.split_once([':', '：']) else { return false };
-    let key = label.trim_start_matches(['-', '*', ' ']).trim_end_matches(['*', ' ']).to_ascii_lowercase();
-    let (field, citation) = match key.as_str() {
-        "输入" | "input" | "inputs" => (&mut cap.input, "项目声明的输入"),
-        "输出" | "output" | "outputs" => (&mut cap.output, "项目声明的输出"),
-        "限制" | "能力边界" | "limitations" | "limits" | "constraints" => (&mut cap.boundary, "文档声明的限制"),
-        _ => return false,
-    };
-    if !cap.evidence.iter().any(|c| c.label == citation)
-        && let Some(value) = prose(raw, 90)
-    {
-        *field = value;
-        cap.cite("document", path, Some(n), citation);
-        return true;
-    }
-    false
-}
-
 fn overview(inventory: &mut Inventory, files: &[Source]) {
-    let mut cap = Capability {
-        id: "overview".into(),
-        name: "项目用途".into(),
-        input: "具体输入见各项能力。".into(),
-        output: "具体输出见各项能力。".into(),
-        boundary: "这里只记录项目自己给出的说明，运行效果需要另行验证。".into(),
-        next: "选一个真实输入，对比预期和实际输出。".into(),
-        ..Default::default()
-    };
+    let mut cap = Capability { id: "overview".into(), name: "项目用途".into(), ..Default::default() };
     let mut has_fields = false;
-    let readme = files.iter().find(|f| matches!(f.path.to_ascii_lowercase().as_str(), "readme.md" | "readme.rst" | "readme"));
+    let readme = files.iter().find(|f| !f.path.contains('/') && documents::current(&f.path, &f.text));
     if let Some(f) = readme {
         let mut heading = false;
         for (n, s) in prose_lines(&f.text).take_while(|(n, _)| *n <= 64) {
@@ -109,7 +86,7 @@ fn overview(inventory: &mut Inventory, files: &[Source]) {
                 break;
             }
             if s.contains([':', '：']) {
-                has_fields |= stated_field(&mut cap, &f.path, n, s);
+                has_fields |= claims::stated(&mut cap, &f.path, n, s);
                 continue;
             }
             if inventory.purpose.is_empty()

@@ -94,7 +94,9 @@ async fn document_alone_and_commented_actions_do_not_confirm_an_implementation()
     let inventory = f.inspect().await;
     let cap = inventory.capabilities.values().find(|cap| cap.name == "导出索引").unwrap();
     assert!(cap.evidence.iter().all(|c| c.kind == "document"));
-    assert!(cap.boundary.contains("尚未定位"));
+    assert!(cap.boundary.is_empty());
+    assert!(cap.input.is_empty());
+    assert_eq!(cap.output, "生成离线目录。");
     assert!(cap.facets.is_empty());
 }
 
