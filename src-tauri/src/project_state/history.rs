@@ -2,6 +2,9 @@
 //! commit, never evidence of an executed test or a confirmed decision.
 use crate::{codex, prelude::*, workunit::git};
 
+mod summary;
+pub(crate) use summary::{present, states_reason};
+
 #[cfg(test)]
 mod tests;
 
