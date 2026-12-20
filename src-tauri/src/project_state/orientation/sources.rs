@@ -12,6 +12,8 @@ pub(super) enum Kind {
     Description,
     Workflow,
     Passage,
+    Route,
+    Tradeoff,
     Commit,
 }
 
@@ -115,7 +117,65 @@ impl Sources {
             .filter(|e| e.kind == "document")
             .map(|e| e.path.as_str())
             .collect::<BTreeSet<_>>();
+        // Structured documentation shares the same opt-in, file validation
+        // and size limit as ordinary passages. No calls or personal notes.
+        let mut quotas = BTreeMap::new();
         let mut added = 0;
+        let mut route_count = 0;
+        let mut attach = |kind: Kind, text: String, refs: &[capability::Citation]| -> Result<(), &'static str> {
+            let Some(first) = refs.first() else { return Ok(()) };
+            let file = first.path.as_str();
+            if disputed.contains(file)
+                || refs.iter().any(|r| r.kind != "document" || r.path != file)
+                || (kind == Kind::Route && route_count >= 2)
+                || text.contains(['/', '\\', '@'])
+                || added >= 6
+            {
+                return Ok(());
+            }
+            let count = quotas.entry(first.path.clone()).or_insert(0usize);
+            if *count >= 3 {
+                return Ok(());
+            }
+            if *count == 0 {
+                let contents = project::read(&root, file, PER_DOC).map_err(|_| STALE)?;
+                if inv.files.get(file) != Some(&review::fingerprint(&contents)) {
+                    return Err(STALE);
+                }
+            }
+            let total = self.rows.len();
+            self.add(kind, text, refs.iter().map(location).unique().join("，"));
+            if total != self.rows.len() {
+                *count += 1;
+                added += 1;
+                if kind == Kind::Route {
+                    route_count += 1;
+                }
+            }
+            Ok(())
+        };
+        for r in inv.context.routes.iter().filter(|r| r.channel == "diagram") {
+            let Some(first) = r.steps.first() else {
+                continue;
+            };
+            let mut trace = first.clone();
+            for (message, step) in r.messages.iter().zip(&r.steps[1..]) {
+                if !message.is_empty() {
+                    trace.push_str(&format!(" 〔{message}〕"));
+                }
+                trace.push_str(&format!(" → {step}"));
+            }
+            attach(Kind::Route, trace, &r.evidence)?;
+        }
+        for d in &inv.context.choices {
+            let mut fields = vec![if d.accepted { "已采纳的设计记录" } else { "文档说明" }.to_owned()];
+            for (key, value) in [("选择", &d.decision), ("理由", &d.reason), ("代价", &d.cost), ("备选", &d.alternative)] {
+                if !value.is_empty() {
+                    fields.push(format!("{key}「{value}」"));
+                }
+            }
+            attach(Kind::Tradeoff, fields.join(" · "), &d.evidence)?;
+        }
         let paths = inv
             .files
             .iter()
@@ -135,7 +195,10 @@ impl Sources {
             if &review::fingerprint(&content) != fingerprint {
                 return Err(STALE);
             }
-            let mut count = 0;
+            let mut count = quotas.get(file).copied().unwrap_or_default();
+            if count >= 3 {
+                continue;
+            }
             for (n, text) in baseline::current_passages(file, &content) {
                 let origin = format!("{file}:{n}");
                 if self.rows.iter().any(|r| r.origin.split('，').any(|s| s == origin) || r.text.contains(&text)) {

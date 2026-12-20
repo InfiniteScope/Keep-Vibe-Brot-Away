@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { Handoff } from "../../lib/handoff";
 
 type Preview = { input: string; provider: string; token: string; ready: boolean };
-const headings = { current: "使用方式", recent: "近期方向", reason: "选择的理由", verify: "建议核对" };
+const headings = { current: "使用方式", route: "业务流程", tradeoff: "设计取舍", recent: "近期方向", reason: "选择的理由", verify: "建议核对" };
 type Source = { id: number; origin: string; text: string };
 type Analysis = { sections: { kind: keyof typeof headings; text: string; refs: Source[] }[] };
 type State =
@@ -115,8 +115,8 @@ async function send() {
         </template>
       </template>
       <template v-else>
-        <p class="reading-note">用项目自述、操作说明和提交标题整理一份带出处的交接说明。个人目标、决策和执行日志留在本机。</p>
-        <label><input type="checkbox" v-model="includeDocs" :disabled="state.step === 'loading'" /> 另附当前用户文档摘录（最多 8 条）</label>
+        <p class="reading-note">用项目自述、操作说明和提交标题整理一份带出处的交接说明。个人目标、个人决策、代码调用和执行日志留在本机。</p>
+        <label><input type="checkbox" v-model="includeDocs" :disabled="state.step === 'loading'" /> 另附文档中的业务流程、设计取舍和原文摘录（共最多 8 条）</label>
         <p v-if="state.step === 'error'" class="warning" role="alert">{{ state.message }}</p>
         <p v-if="state.step === 'loading'" role="status">正在核对本地材料…</p>
         <button v-else class="reading-link" :disabled="disabled" @click="prepare">本地预览</button>

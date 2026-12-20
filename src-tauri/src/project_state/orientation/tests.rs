@@ -95,3 +95,51 @@ async fn optional_passages_omit_both_sides_of_disputed_actions_and_refuse_change
     fs::write(root.join("docs/setup.md"), "Change in flight.").unwrap();
     assert!(matches!(sources::collect(&inventory, &Value::Null, Some(path)), Err(STALE)));
 }
+
+#[tokio::test]
+async fn only_opted_in_documentation_can_support_a_single_route_or_design() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.to_str().unwrap().trim_start_matches(r"\\?\");
+    assert!(workunit::git::git_command(path, &["init", "--quiet", "--template="]).status().await.unwrap().success());
+    fs::create_dir_all(root.join("docs/adr")).unwrap();
+    fs::write(root.join("README.md"), "# Vine\n\nProcess shipments of fresh produce.").unwrap();
+    fs::write(
+        root.join("docs/design.md"),
+        "# Delivery\n## Data flow\n~~~mermaid\nflowchart LR\nA[Orchard] -->|wrapped| B[Depot]\nA -->|damaged| C[Return]\n~~~",
+    )
+    .unwrap();
+    let decision = "docs/adr/013-dispatch.md";
+    fs::write(root.join(decision),"# Regional shipping\nStatus: Accepted\n## Decision\nGroup deliveries into vans.\n## Reason\nAvoid empty trips.\n## Cost\nSome crates wait longer.").unwrap();
+    fs::write(root.join("src.ts"), "fetch('/internal_tickets')").unwrap();
+    fs::write(
+        root.join("server.py"),
+        "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/internal_tickets')\ndef list_items(): return []\n",
+    )
+    .unwrap();
+    let inventory = baseline::scan(path).await.unwrap();
+    assert!(inventory.context.routes.iter().any(|r| r.channel == "http"));
+    let basic = sources::collect(&inventory, &Value::Null, None).unwrap();
+    assert!(!contains_any(&basic.input(), &["Orchard", "vans", "internal_tickets"]));
+    let extra = sources::collect(&inventory, &Value::Null, Some(path)).unwrap();
+    assert!(!contains_any(&extra.input(), &["internal_tickets", "server.py", "docs/", "src.ts"]));
+    let route = extra.rows.iter().find(|r| r.kind == Kind::Route).unwrap();
+    let choice = extra.rows.iter().find(|r| r.kind == Kind::Tradeoff).unwrap();
+    assert!(route.text.contains("wrapped") && route.text.contains("Depot") && !route.text.contains("damaged"));
+    assert!(choice.text.contains("vans") && choice.text.contains("wait longer") && choice.origin.contains(decision));
+    let answer = |ids: Vec<usize>, choice_id: usize| {
+        serde_json::from_value::<Answer>(json!({
+            "route":{"text":"打包后运到仓库","refs":ids},
+            "tradeoff":{"text":"合并运输会让部分货物多等一会儿","refs":[choice_id]},
+            "verify":{"text":"核对发运时间","refs":[1]},
+        }))
+        .unwrap()
+    };
+    let valid = checked(answer(vec![route.id], choice.id), &extra).unwrap();
+    assert_eq!(valid["sections"][0]["kind"], "route");
+    assert_eq!(valid["sections"][1]["kind"], "tradeoff");
+    assert!(checked(answer(vec![choice.id], route.id), &extra).is_err());
+    assert!(checked(answer(vec![route.id, route.id + 1], choice.id), &extra).is_err());
+    fs::write(root.join(decision), "# Withdrawn").unwrap();
+    assert!(matches!(sources::collect(&inventory, &Value::Null, Some(path)), Err(STALE)));
+}
