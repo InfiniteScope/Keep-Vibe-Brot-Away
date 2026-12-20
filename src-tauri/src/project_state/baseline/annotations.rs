@@ -186,13 +186,27 @@ pub(super) fn collect(files: &[Source], routes: &[Route]) -> Vec<Note> {
                 }
                 for s in &scope {
                     if let Some(term) = s.terms.iter().find(|t| mentions(&body, t)) {
+                        // A field in an enumeration does not describe its owner.
+                        if *term != s.name
+                            && let Some((before, after)) = body.split_once(term)
+                            && before.trim_end().ends_with(['、', ','])
+                            && ["、", ",", "和", "与", "and "].iter().any(|p| after.trim_start().starts_with(p))
+                        {
+                            continue;
+                        }
                         // An exact subject or its documented name beats a passing mention.
                         remember(
                             s,
                             &body,
                             if body.starts_with(term) {
                                 1
-                            } else if *term == s.name {
+                            } else if *term == s.name
+                                || body.split_once(term).is_some_and(|(_, tail)| {
+                                    ["生成", "写入", "返回", "转换", "发送", "交给", "进入", "sends ", "returns ", "writes "]
+                                        .iter()
+                                        .any(|v| tail.trim().starts_with(v))
+                                })
+                            {
                                 2
                             } else {
                                 3

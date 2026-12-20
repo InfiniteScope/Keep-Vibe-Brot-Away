@@ -273,3 +273,14 @@ async fn broken_lineage_is_rejected_before_loading_saved_routes() {
     r.evidence[0].path = "src/missing.rs".into();
     assert!(!t.valid(version));
 }
+
+#[tokio::test]
+async fn a_documented_route_is_actionable_without_a_user_guide_or_successful_run() {
+    let view = first_read(&[("docs/design.md", "# Alarm system\n## Data flow\nDetection → Dispatcher → Pager")]).await;
+    assert_eq!(view["reading"]["target"], "relationships");
+    assert!(view["next"].as_str().is_some_and(|s| s.contains("Detection") && s.contains("Pager")));
+    assert_eq!(view["passed"], json!([]));
+    let adr = first_read(&[("docs/adr/007-dispatch.md", RECORD)]).await;
+    assert_eq!(adr["reading"]["target"], "relationships");
+    assert!(adr["next"].to_string().contains("manifests"));
+}

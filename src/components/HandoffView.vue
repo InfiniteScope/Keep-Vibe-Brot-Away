@@ -17,6 +17,7 @@ const labels = { added: "新增", removed: "移除", changed: "变化", resolved
 const draft = shallowRef<DecisionInput>();
 const error = ref(""), feedback = ref("");
 const changes = ref<HTMLElement>(), checks = ref<HTMLElement>(), abilities = ref<HTMLElement>();
+const relationships = ref<InstanceType<typeof RelationshipReader>>();
 const coverage = ref<HTMLDetailsElement>(), decisions = ref<HTMLElement>(), history = ref<HTMLDetailsElement>();
 const workflows = computed(() => data.value?.capabilities.filter(cap => isWorkflow(cap) && !cap.facets.conflict) ?? []);
 const current = computed(() => data.value?.linked && data.value.reading?.current !== false);
@@ -39,15 +40,22 @@ const whyInSummary = computed(() => {
   return !!body && data.value?.reading?.recent.includes(body);
 });
 const expanded = ref(false);
-const longPurpose = computed(() => Array.from(data.value?.purpose ?? "").length > 100);
+const lead = computed(() => {
+  const text = data.value?.purpose ?? "";
+  const first = text.match(/^.{12,62}?(?:[。！？]|[.!?](?=\s))/u)?.[0];
+  if (data.value?.context?.routes.length && first && text.length - first.length > 18) return first;
+  return Array.from(text).length > 100 ? Array.from(text).slice(0, 78).join("") + "…" : text;
+});
+const longPurpose = computed(() => lead.value !== (data.value?.purpose ?? ""));
 const intro = computed(() => {
   const value = data.value?.purpose ?? "";
-  return longPurpose.value && !expanded.value ? Array.from(value).slice(0, 78).join("") + "…" : value;
+  return expanded.value ? value : lead.value;
 });
 const actions: Record<Destination, string> = {
-  checks: "查看检查记录", decisions: "查看决策", changes: "查看净变化", capabilities: "核对操作依据", coverage: "查看读取范围",
+  relationships: "查看项目依据", checks: "查看检查记录", decisions: "查看决策", changes: "查看净变化", capabilities: "核对操作依据", coverage: "查看读取范围",
 };
 function openTarget(target: Destination | "history") {
+  if (target === "relationships") return relationships.value?.open();
   const section = { capabilities: abilities, decisions, checks, changes, coverage, history }[target].value;
   if (section instanceof HTMLDetailsElement) section.open = true;
   void nextTick(() => jump(section));
@@ -161,7 +169,7 @@ function jump(target?: HTMLElement) {
                 {{ featured }}
               </button>
             </p>
-            <RelationshipReader :data="data" :current="!!current" />
+            <RelationshipReader ref="relationships" :data="data" :current="!!current" :disabled="disabled" @record="edit('decision')" />
             <p v-if="data.reading?.net" class="reading-point">
               <b>{{ period === "month" ? "这段时间" : "确认后" }}</b>{{ data.reading.net }}
             </p>

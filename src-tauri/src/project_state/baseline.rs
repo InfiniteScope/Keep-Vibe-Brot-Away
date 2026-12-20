@@ -40,15 +40,18 @@ impl Source {
     }
     fn test(&self) -> bool {
         let path = self.path.to_ascii_lowercase();
-        let name = self.name().to_ascii_lowercase();
-        path.split('/').any(|s| matches!(s, "test" | "tests" | "__tests__" | "spec" | "specs"))
-            || name.starts_with("test_")
-            || matches!(name.as_str(), "tests.rs" | "test.py" | "tests.py")
-            || name.ends_with("_test.py")
-            || name.ends_with("_test.go")
-            || name.contains(".test.")
-            || name.contains(".spec.")
+        test_path(&path, path.rsplit('/').next().unwrap_or_default())
     }
+}
+
+fn test_path(path: &str, name: &str) -> bool {
+    path.split('/').any(|s| matches!(s, "test" | "tests" | "__tests__" | "spec" | "specs"))
+        || name.starts_with("test_")
+        || matches!(name, "tests.rs" | "test.py" | "tests.py")
+        || name.ends_with("_test.py")
+        || name.ends_with("_test.go")
+        || name.contains(".test.")
+        || name.contains(".spec.")
 }
 
 // Only consider visible prose. Keep original line numbers even when skipping
@@ -157,6 +160,7 @@ fn priority(path: &str) -> Option<u8> {
         "main.rs" | "lib.rs" | "main.py" | "__main__.py" | "main.ts" | "main.js" | "main.go" | "index.js" | "index.ts" | "app.vue"
         | "app.tsx" | "cli.js" | "cli.ts" | "cli.py" | "tauri.conf.json" => 1,
         "package.json" | "cargo.toml" | "pyproject.toml" | "go.mod" => 2,
+        _ if source && test_path(&lower, name) => 6,
         _ if source && (lower.ends_with(".vue") || lower.ends_with(".tsx") || lower.ends_with(".jsx") || lower.ends_with(".svelte")) => 3,
         _ if source && matches!(name, "routes.py" | "routes.js" | "routes.ts" | "server.py" | "server.js" | "server.ts") => 4,
         _ if name.ends_with(".md") && tradeoffs::record_path(&lower) => 5,
@@ -166,7 +170,6 @@ fn priority(path: &str) -> Option<u8> {
         {
             5
         }
-        _ if source && (lower.starts_with("tests/") || name == "tests.rs" || name.contains(".test.")) => 6,
         _ if source => 7,
         _ => return None,
     })
@@ -222,7 +225,15 @@ fn interleave(paths: BTreeSet<(u8, &str)>) -> Vec<&str> {
             "docs" | "decision" | "test" => 1,
             _ => 4,
         };
-        let round = if rank == 0 { 0 } else { 1 + *turn / weight };
+        // Reserve most of a full sample for production files. A project
+        // with fewer sources may spend all unused slots on test definitions.
+        let round = if rank == 0 {
+            0
+        } else if family == "test" && *turn >= FILES / 10 {
+            usize::MAX
+        } else {
+            1 + *turn / weight
+        };
         order.push((round, rank, *turn, path));
         *turn += 1;
     }

@@ -1,3 +1,6 @@
+.choice-example { font-size: 13px; margin-top: 4px; line-height: 1.62; }
+.choice-example .reading-link { margin-right: 5px; min-height: 22px; }
+.choice-example span { color: var(--muted); margin-right: 6px; }
 .context-index { gap: 4px 18px; }
 .context-index span { font-variant-numeric: tabular-nums; font-weight: 500; }
 dialog {

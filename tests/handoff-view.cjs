@@ -495,6 +495,8 @@ function shipmentFixture() {
       { channel:"http", title:"POST /consignments", group:0, steps:sites, messages:["POST /consignments"],
         evidence:sites.map((path,i)=>({kind:"implementation",path,line:i+27,label:"调用"})) },
     ],
+    notes:[{subject:"分拨中心",source:{path,line:12,kind:"document",label:"按地区整理车辆与包裹。"}},
+      {subject:"退件窗口",source:{path:"docs/other.md",line:38,kind:"document",label:"来自其他文档的同名模块"}}],
     choices:[
       { title:"货运策略", decision:"分拨中心采用整车发运", reason:"减少空驶", cost:"散件等待更久", alternative:"即时发车",
         accepted:true, evidence:[{kind:"document",path:"docs/adr/002.md",line:16,label:"选择"}] },
@@ -514,6 +516,8 @@ for (const [width,scheme] of [[460,"light"],[320,"dark"]]) {
     const path = modal.locator(".route");
     assert.deepEqual(await path.locator(".node").allInnerTexts(),["接收包裹","重量核验","分拨中心","集运车"]);
     assert.match(await path.innerText(),/超重.*退件窗口/);
+    assert.match(await path.innerText(),/按地区整理车辆与包裹.*第 12 行/);
+    assert.equal(await page.locator(".choice-example").count(), 0, "风险优先");
     assert.doesNotMatch(await path.innerText(),/上门取件|预约/);
     assert.match(await modal.locator(".origin").innerText(),/warehouse-operations.md:3–5, 8/);
     await fits(page);
@@ -526,6 +530,7 @@ for (const [width,scheme] of [[460,"light"],[320,"dark"]]) {
     await path.getByRole("button",{name:/退件窗口/}).click();
     assert.deepEqual(await path.locator(".node").allInnerTexts(),["接收包裹","重量核验","退件窗口"]);
     assert.match(await path.innerText(),/取舍中也提到 退件窗口/);
+    assert.doesNotMatch(await path.innerText(),/其他文档/);
     await modal.getByRole("button",{name:"接口调用"}).click();
     const code = await modal.innerText();
     assert.match(code,/POST \/consignments[\s\S]*ship.ts:27[\s\S]*archive.py:28/);
@@ -556,6 +561,34 @@ test("旧记录显式标注，个人判断只保留有效项，切换项目关�
   await page.getByRole("heading",{name:"分馆"}).waitFor();
   assert.equal(await page.locator(".relationship-reader").count(),0);
   assert.equal(await page.locator(".context-index").count(),0);
+});
+
+test("首屏取舍可回查，流程建议能复位到指定路径，记录须本人填写",async t=>{
+  const page=await open(t,460,"light",shipmentFixture);
+  await page.evaluate(()=>{
+    const row=window.mock.report;
+    row.pending=[]; row.changes=[]; row.capabilities=[];
+    row.reading={current:true,checks:0,flow:null,target:"relationships",recent:"",net:"",rationale:null};
+    row.purpose="自动处理分拨中心当日的业务。各地点的营业范围和时间均可从站点管理设置中查询。";
+  });
+  await click(page,"刷新");
+  assert.match(await page.locator(".choice-example").innerText(),/整车发运[\s\S]+减少空驶[\s\S]+散件等待更久/);
+  await click(page,"完整说明");
+  assert.match(await page.locator(".purpose").innerText(),/营业范围/);
+  await click(page,"文档取舍");
+  const modal=reader(page);
+  await modal.getByRole("button",{name:"业务流程"}).click();
+  await modal.locator("select").selectOption("1");
+  assert.match(await modal.locator(".node").last().innerText(),/退件窗口/);
+  await page.keyboard.press("Escape");
+  await click(page,"查看项目依据");
+  assert.match(await modal.locator(".node").last().innerText(),/集运车/);
+  await modal.getByRole("button",{name:"设计取舍"}).click();
+  await click(page,"记录我的判断");
+  await page.locator("dialog[open] form").waitFor();
+  assert.ok(await page.locator("dialog[open] textarea").evaluateAll(fields => fields.length>0 && fields.every(f=>!f.value)));
+  await click(page,"取消");
+  assert.ok(await page.evaluate(() => window.mock.calls.every(c => c.name === "project_handoff")));
 });
 
 if (process.env.KVBA_UI_CHECKOUT) {

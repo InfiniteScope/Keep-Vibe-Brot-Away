@@ -343,6 +343,7 @@ impl store::CognitionSnapshot {
             linked,
             saved,
             dirty: inv.is_some_and(|i| i.dirty),
+            context: inv.map(|i| &i.context),
             pending: &pending,
             passed: &passed,
             decisions: &decisions,

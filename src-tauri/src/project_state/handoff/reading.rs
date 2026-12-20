@@ -33,6 +33,7 @@ pub(super) struct Guide<'a> {
     pub linked: bool,
     pub saved: bool,
     pub dirty: bool,
+    pub context: Option<&'a capability::ProjectContext>,
     pub pending: &'a [Issue],
     pub passed: &'a [Pass],
     pub decisions: &'a [Value],
@@ -125,6 +126,24 @@ impl Guide<'_> {
         }
         if let Some(change) = self.changes.iter().find(|c| c.kind != "resolved" && !c.evidence.is_empty()) {
             return to("changes", format!("先看「{}」。{}", clip(&change.title, 40), clip(&change.detail, 72)));
+        }
+        if flows.is_empty()
+            && let Some(context) = self.context
+        {
+            if let Some(route) = context.routes.iter().find(|r| r.channel == "diagram") {
+                let start = clip(&route.steps[0], 34);
+                let end = clip(route.steps.last().unwrap(), 34);
+                return to("relationships", format!("选一条从「{start}」开始的记录，沿文档中的路径核对它是否到达「{end}」。"));
+            }
+            if let Some(choice) = context.choices.first() {
+                return to(
+                    "relationships",
+                    format!("核对「{}」在当前实现中是否仍然成立，并查一条能体现影响的记录。", clip(&choice.decision, 48)),
+                );
+            }
+            if let Some(route) = context.routes.first() {
+                return to("relationships", format!("对照同一次操作的发起和处理记录，确认「{}」是否真正送达。", clip(&route.title, 48)));
+            }
         }
         if self.dirty {
             return to("coverage", "工作区还有未提交内容，提交历史不包含这部分修改。继续前先核对当前工作区。");

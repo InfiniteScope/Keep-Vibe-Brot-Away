@@ -3,7 +3,8 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { when, type Handoff } from "../../lib/handoff";
 import { availableChoices, branches, sharedTerms, sourceLines, type Topic } from "../../lib/relationships";
 
-const props = defineProps<{ data: Handoff; current: boolean }>();
+const props = defineProps<{ data: Handoff; current: boolean; disabled: boolean }>();
+const emit = defineEmits<{ record: [] }>();
 const dialog = ref<HTMLDialogElement>();
 const scroll = ref<HTMLElement>();
 const topic = ref<Topic>("diagram");
@@ -18,8 +19,24 @@ const tabs = computed(() => [
   { key: "code", name: "接口调用", count: calls.value.length },
 ].filter(t => t.count) as { key: Topic; name: string; count: number }[]);
 const route = computed(() => routes.value[selected.value]);
+// One short, sourced example gives the index a meaning. Keep unresolved
+// evidence and the reader's own decisions ahead of project documentation.
+const highlight = computed(() => {
+  if (!props.current || !props.data.saved || props.data.pending.some(p => !p.accepted)
+    || props.data.reading?.net || props.data.reading?.disputed || props.data.reading?.rationale?.source === "user"
+    || props.data.decisions.some(d => d.active && d.stale)) return;
+  const sample = choices.value.flatMap((c, index) => {
+    const text = [c.decision, c.reason, c.cost].filter(Boolean).join(" ");
+    const weight = text.replace(/[\x00-\x7F]/g, "").length + Math.ceil(text.replace(/[^\x00-\x7F]/g, "").length/2);
+    if (c.personal || !c.evidence.length || weight > 64) return [];
+    const related = routes.value.some(r => r.steps.some(s => sharedTerms(s,c)));
+    return [{ c, index, score: Number(related)*4 + Number(!!c.reason) + Number(!!c.cost)*2 }];
+  }).sort((a,b) => b.score-a.score);
+  return sample[0];
+});
 const steps = computed(() => {
   const seen = new Set<number>();
+  const shown = new Set<number | null>();
   return route.value?.steps.map((label, i) => {
     const matches = choices.value.flatMap((choice, index) => {
       const term = sharedTerms(label, choice);
@@ -27,7 +44,9 @@ const steps = computed(() => {
       seen.add(index);
       return [{ index, term }];
     });
-    const note = props.data.context?.notes?.find(n => n.subject === label && n.source.path === route.value.evidence[0]?.path)?.source;
+    const source = props.data.context?.notes?.find(n => n.subject === label && n.source.path === route.value.evidence[0]?.path)?.source;
+    const note = source && !shown.has(source.line) ? source : undefined;
+    if (note) shown.add(note.line);
     return { label, note, message: route.value.messages[i], others: branches(routes.value, route.value, i), matches };
   }) ?? [];
 });
@@ -47,6 +66,21 @@ async function show(key: Topic, focus?: number) {
     item?.scrollIntoView({ block: "nearest" });
   }
 }
+function sentence(text: string) {
+  return /[。！.!?？]$/.test(text) ? text : text + "。";
+}
+function record() {
+  exit();
+  emit("record");
+}
+defineExpose({
+  open() {
+    selected.value = 0;
+    if (routes.value.length) void show("diagram");
+    else if (props.data.context?.choices.length) void show("choice", choices.value.findIndex(c => !c.personal));
+    else if (calls.value.length) void show("code");
+  },
+});
 function follow(path: number, at: number) {
   selected.value = path;
   void show("diagram", at + 1);
@@ -54,6 +88,10 @@ function follow(path: number, at: number) {
 </script>
 
 <template>
+  <p v-if="highlight" class="choice-example">
+    <button class="reading-link" aria-haspopup="dialog" @click="show('choice',highlight.index)">文档取舍</button>
+    {{ sentence(highlight.c.decision) }}<template v-if="highlight.c.reason">{{ sentence(highlight.c.reason) }}</template><template v-if="highlight.c.cost"><span>代价</span>{{ sentence(highlight.c.cost) }}</template>
+  </p>
   <nav v-if="tabs.length" class="context-index reading-options" aria-label="项目关系">
     <button v-for="tab in tabs" :key="tab.key" class="reading-link" aria-haspopup="dialog" @click="show(tab.key)">
       {{ tab.name }} <span>{{ tab.count }}</span>
@@ -101,6 +139,7 @@ function follow(path: number, at: number) {
 
       <template v-else-if="topic === 'choice'">
         <p class="reading-note">个人记录与项目文档分开标注。已采纳的方案仍需核对实现。</p>
+        <button v-if="current" class="reading-link" :disabled="disabled" @click="record">记录我的判断</button>
         <article v-for="(item, index) in choices" :key="index" class="tradeoff" :data-index="index" tabindex="-1">
           <div class="reading-meta">
             <span v-if="item.personal">我的{{ item.personal.kind === "constraint" ? "约束" : "决策" }} · {{ when(item.personal.at) }}</span>

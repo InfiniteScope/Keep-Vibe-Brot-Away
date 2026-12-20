@@ -303,3 +303,16 @@ fn a_large_view_layer_or_test_tree_cannot_starve_other_modules() {
     let (reversed, _) = candidates(paths.iter().rev().map(|s| s.as_bytes()));
     assert_eq!(picked, reversed);
 }
+
+#[test]
+fn nested_tests_leave_room_for_late_production_files_and_can_reuse_empty_slots() {
+    let mut code = (0..FILES - 20).map(|n| format!("crate/src/service/m{n}.rs")).collect_vec();
+    let tests = (0..FILES).map(|n| format!("crate/src/mod{n}/tests/flow.rs")).collect_vec();
+    code.push("crate/src/service/zeta.rs".into());
+    let (picked, _) = candidates(code.iter().chain(tests.iter()).map(|s| s.as_bytes()));
+    assert!(code.iter().all(|name| picked.contains(&name.as_str())));
+    assert_eq!(picked.len(), FILES);
+    assert!(picked.iter().any(|p| p.contains("/tests/")));
+    let (unit_only, _) = candidates(tests.iter().map(|s| s.as_bytes()));
+    assert_eq!(unit_only.len(), FILES);
+}

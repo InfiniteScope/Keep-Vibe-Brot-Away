@@ -96,7 +96,7 @@ export interface WorkHistory {
   }[];
 }
 
-export type Destination = "checks" | "decisions" | "changes" | "capabilities" | "coverage";
+export type Destination = "relationships" | "checks" | "decisions" | "changes" | "capabilities" | "coverage";
 export interface Reading {
   current: boolean;
   checks: number;
