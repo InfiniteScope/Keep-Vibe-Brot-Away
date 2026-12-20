@@ -25,6 +25,14 @@ records! { derive(Debug,PartialEq,Eq)
 
     pub(crate) struct Summary {
         pub name:String, pub digest:String, pub facets:BTreeMap<String,String>,
+        // Older checkpoints recorded only the digest. Absence must not be
+        // interpreted as an empty input, output or boundary in that version.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub workflow:Option<Workflow>,
+    }
+
+    pub(crate) struct Workflow {
+        pub input:String, pub output:String, pub boundary:String,
     }
 
     pub(crate) struct Risk {
@@ -43,7 +51,12 @@ impl Inventory {
     pub(super) fn summarize(&self, cap: &Capability) -> Summary {
         let sources = cap.evidence.iter().map(|c| (&c.kind, &c.path, self.files.get(&c.path))).collect::<BTreeSet<_>>();
         let sig = digest((&cap.id, &cap.input, &cap.output, &cap.boundary, &cap.facets, &cap.dependencies, sources));
-        Summary { name: cap.name.clone(), digest: sig, facets: cap.facets.clone() }
+        let workflow = cap.id.starts_with("flow-").then(|| Workflow {
+            input: cap.input.clone(),
+            output: cap.output.clone(),
+            boundary: cap.boundary.clone(),
+        });
+        Summary { name: cap.name.clone(), digest: sig, facets: cap.facets.clone(), workflow }
     }
 }
 

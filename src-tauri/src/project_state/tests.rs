@@ -9,6 +9,7 @@ use timeline::Checkpoint;
 const KEY: &str = "0123456789abcdef";
 const NOW: i64 = 1797667200;
 
+mod acceptance;
 mod scale;
 #[cfg(windows)]
 mod windows;

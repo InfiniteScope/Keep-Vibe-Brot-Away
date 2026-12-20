@@ -6,6 +6,8 @@ use decisions::Kind;
 use observations::ReviewLog;
 use timeline::{Checkpoint, Summary};
 
+mod reading;
+
 records! { derive(Debug,PartialEq,Eq)
     #[derive(Copy)] pub(crate) enum Period { Checkpoint, Month }
 }
@@ -20,7 +22,45 @@ struct Comparison<'a> {
     complete: bool,
 }
 
+fn workflow_difference(old: &Summary, new: &Summary) -> Option<String> {
+    let (a, b) = (old.workflow.as_ref()?, new.workflow.as_ref()?);
+    if old.facets.contains_key("conflict") || new.facets.contains_key("conflict") {
+        return None;
+    }
+    let mut notes = Vec::new();
+    let empty = String::new();
+    for (field, before, after) in [
+        ("预期结果", &a.output, &b.output),
+        ("适用限制", &a.boundary, &b.boundary),
+        ("输入", &a.input, &b.input),
+        ("触发操作", old.facets.get("trigger").unwrap_or(&empty), new.facets.get("trigger").unwrap_or(&empty)),
+    ] {
+        let trim = |s: &String| s.trim().trim_end_matches(['。', '.']).to_owned();
+        let (before, after) = (trim(before), trim(after));
+        if before == after {
+            continue;
+        }
+        notes.push(if before.is_empty() {
+            format!("本次读到{field}为「{after}」")
+        } else if after.is_empty() {
+            format!("本次未再读到原{field}「{before}」")
+        } else {
+            format!("{field}从「{before}」变为「{after}」")
+        });
+    }
+    (!notes.is_empty()).then(|| format!("文档中{}。", notes.join("。")))
+}
+
 fn difference(old: &Summary, new: &Summary) -> String {
+    if new.facets.contains_key("conflict") {
+        return "这项操作的结果有不同说法，请对照两处文档和实际记录。".into();
+    }
+    if old.facets.contains_key("conflict") {
+        return "本次没有再读到相互矛盾的说明。仍需用实际结果核对。".into();
+    }
+    if old.workflow.is_none() && new.workflow.is_some() {
+        return "上次记录未保留这项操作的输入、结果和限制，无法还原具体差异。请核对现行说明。".into();
+    }
     let mut notes = vec![];
     for (key, text) in &new.facets {
         if old.facets.get(key) != Some(text) {
@@ -77,14 +117,24 @@ impl store::CognitionSnapshot {
         let t = &self.project.timeline;
         for (id, new) in &now.capabilities {
             let old = base.capabilities.get(id);
-            if old == Some(new) {
+            if old.is_some_and(|o| o.digest == new.digest && o.name == new.name) {
                 continue;
             }
             let Some(cap) = caps.get(id) else { continue };
             let (kind, detail) = match old {
+                None if cap.facets.contains_key("conflict") => ("review", difference(new, new)),
                 None => ("added", format!("新定位到这项能力。{}", cap.purpose)),
-                Some(old) if old.facets == new.facets => ("review", difference(old, new)),
-                Some(old) => ("changed", difference(old, new)),
+                Some(old) => match workflow_difference(old, new) {
+                    Some(contrast) => ("changed", contrast),
+                    None if old.facets == new.facets
+                        || old.workflow.is_none() && new.workflow.is_some()
+                        || new.facets.contains_key("conflict")
+                        || old.facets.contains_key("conflict") =>
+                    {
+                        ("review", difference(old, new))
+                    }
+                    None => ("changed", difference(old, new)),
+                },
             };
             let evidence = cap.evidence.clone();
             explained.extend(evidence.iter().map(|c| c.path.clone()));
@@ -268,23 +318,13 @@ impl store::CognitionSnapshot {
             );
             decisions.push(row);
         }
-        let order = |c: &&Capability| {
-            (
-                !review.contains(&c.id),
-                match c.id.as_str() {
-                    id if id.starts_with("flow-") => 0,
-                    "overview" | "build" | "test" | "desktop" | "web" | "cli" => 2,
-                    _ => 1,
-                },
-                Reverse(c.evidence.iter().map(|e| &e.kind).collect::<BTreeSet<_>>().len()),
-            )
-        };
-        let capabilities = caps
-            .values()
-            .sorted_by_key(order)
+        let current = linked && !t.incomplete && inv.is_some();
+        let ordered = caps.values().sorted_by_key(|c| reading::order(c, &review)).collect_vec();
+        let capabilities = ordered
+            .iter()
             .map(|c| {
                 let mut row = json!(c);
-                row["needsReview"] = json!(t.incomplete || !linked || review.contains(&c.id));
+                row["needsReview"] = json!(!current || review.contains(&c.id));
                 row
             })
             .collect_vec();
@@ -292,27 +332,18 @@ impl store::CognitionSnapshot {
         if !linked || t.incomplete {
             log.scenarios.clear();
         }
-        let action = if !saved {
-            "先检查项目记录的存储权限和完整性，再刷新本页。".into()
-        } else if let Some(issue) = pending.iter().find(|i| !i.accepted) {
-            format!("{}。{}", issue.title.trim_end_matches(['。', '？']), issue.next)
-        } else if !linked {
-            "如需核对当前实现，请在接入设置中连接此项目的仓库根目录。".into()
-        } else if t.incomplete {
-            "先核对仓库路径和 Git 状态，再刷新本页。".into()
-        } else if let Some(c) = caps.values().find(|c| review.contains(&c.id)) {
-            format!("重新核对「{}」的依据。{}", c.name, c.next)
-        } else if !pending.is_empty() {
-            "当前风险都已记录接受理由。继续前可查看这些理由和适用范围，检查结果仍按实际执行显示。".into()
-        } else if let Some(cap) = caps.values().filter(|c| c.id.starts_with("flow-")).sorted_by_key(order).next() {
-            format!("先核对「{}」。{}", cap.name, cap.next)
-        } else if let Some(first) = log.scenarios.first() {
-            first.check.clone()
-        } else if let Some(c) = caps.values().sorted_by_key(order).find(|c| !c.next.is_empty()) {
-            c.next.clone()
-        } else {
-            "先记录项目要解决的问题和不能突破的限制，再核对一条真实使用路径。".into()
-        };
+        let (action, reading) = reading::Guide {
+            current,
+            linked,
+            saved,
+            dirty: inv.is_some_and(|i| i.dirty),
+            pending: &pending,
+            passed: &passed,
+            decisions: &decisions,
+            changes: &changes,
+            log: &log,
+        }
+        .compose(&ordered);
         let name = inv.map(|i| i.name.as_str()).filter(|s| !s.is_empty()).unwrap_or("本地项目");
         let purpose = t
             .active()
@@ -327,7 +358,7 @@ impl store::CognitionSnapshot {
             json!({"projectKey":self.project_key,"version":self.project.revision,"saved":saved,"updatedAt":t.updated,
             "acknowledgedVersion":t.acknowledged.as_ref().map(|p|p.version),"acknowledgedAt":t.acknowledged_at,
             "name":name,"purpose":purpose,"head":inv.and_then(|i|i.head.as_ref()),"dirty":inv.is_some_and(|i|i.dirty),
-            "linked":linked,"coverage":coverage,"next":action,
+            "linked":linked,"coverage":coverage,"next":action,"reading":reading,
             "comparison":{"label":comparison.label,"since":comparison.base.map(|p|p.at),"complete":comparison.complete},
             "capabilities":capabilities,"changes":changes,"decisions":decisions,"pending":pending,
             "passed":passed,"observations":log.rows,"scenarios":log.scenarios}),
