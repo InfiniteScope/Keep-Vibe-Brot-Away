@@ -216,6 +216,7 @@ impl Project {
         if let Some(s) = snapshot {
             book.items = model::rebuild(&s, &prior, book.preferences.zone());
             book.mobile = mobile::build_for(self, &s, &book.items);
+            when!(let Some(channel) = &mut book.pages => channel.observe_recoveries(&s, &book.mobile));
             book.questions = qq::questions(&s, &self.recovered.read());
         }
         let marks_changed = book.publish();

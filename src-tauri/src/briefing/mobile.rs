@@ -122,26 +122,29 @@ records! { runtime
     missing: BTreeMap<(&'a str, review::Script), (usize, Option<&'a str>)>,
 } }
 
+// Pages receipts identify the exact published wording, including partially
+// resolved alerts. Use one renderer for both receipt checks and feed output.
+pub(super) fn retained_alert(key: &str, g: &OpenFailure) -> Option<(Edition, Vec<CheckKey>)> {
+    let open = g.open.iter().map(|a| a.key).collect_vec();
+    let mut alert = Edition {
+        id: edition_id(&format!("proj_{key}"), &g.unit, &g.brief_id),
+        unit: g.unit.clone(),
+        due: Time::from_timestamp(g.at, 0)?,
+        session: g.session.clone(),
+        resolved: vec![],
+        category: "待确认",
+        reading: failure(g.topic.unwrap_or(Topic::Checks), &open, g.recurring),
+    };
+    if open.len() != g.original.len() {
+        alert = alert.rechecked(&g.original, &open);
+    }
+    Some((alert, open))
+}
+
 impl<'a> Session<'a> {
     fn resume(&mut self, key: &str, g: &OpenFailure, output: &mut Vec<Edition>) {
-        let Some(due) = Time::from_timestamp(g.at, 0) else { return };
+        let Some((alert, open)) = retained_alert(key, g) else { return };
         self.pending.open.extend(g.open.iter().map(|a| (a.key, *a)));
-        let open = g.open.iter().map(|a| a.key).collect_vec();
-        let id = edition_id(&format!("proj_{key}"), &g.unit, &g.brief_id);
-        let mut alert = Edition {
-            id,
-            unit: g.unit.clone(),
-            due,
-            session: g.session.clone(),
-            resolved: vec![],
-            category: "待确认",
-            reading: failure(g.topic.unwrap_or(Topic::Checks), &open, g.recurring),
-        };
-        if open.len() != g.original.len() {
-            alert = alert.rechecked(&g.original, &open);
-        }
-        // The desktop explains evidence retention. Changing this edition's
-        // wording on compaction alone would trigger another Pages publication.
         self.groups.push(Group { index: output.len(), original: g.original.clone(), open });
         output.push(alert);
     }

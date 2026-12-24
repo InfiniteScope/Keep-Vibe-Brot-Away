@@ -69,8 +69,8 @@ fn sealed_rss_authenticates_channel_revision_and_payload() {
     assert!(moved.encrypt(KEY, 1, text.as_bytes()).is_err());
 }
 
-#[tokio::test]
-async fn approval_restart_noop_coalescing_and_disable_stay_local() {
+#[test]
+fn approval_restart_noop_coalescing_and_disable_stay_local() {
     use super::super::{Action, Briefings, Proposal, STORE};
     let dir = tempfile::tempdir().unwrap();
     let mut failed = unit(1, "login.rs");
@@ -103,19 +103,136 @@ async fn approval_restart_noop_coalescing_and_disable_stay_local() {
         marks: p.plan(&book, Utc::now()).marks(&book.preferences.alias),
     });
     p.save(next.clone()).unwrap();
-    let phase = Mutex::new(Phase::Idle);
-    assert_eq!(p.publish_pages(&channel.id, &phase).await.unwrap(), None);
+    let wait = || match p.publication(&p.view().unwrap(), &channel.id, Utc::now()) {
+        Ok(Publication::Wait(wake)) => Ok(wake),
+        Ok(Publication::Send { .. }) => panic!("unexpected publication"),
+        Err(e) => Err(e),
+    };
+    assert_eq!(wait().unwrap(), None);
     let mut expired = next.clone();
     expired.mobile.clear();
     expired.items.clear();
     p.save(expired).unwrap();
-    assert_eq!(p.publish_pages(&channel.id, &phase).await.unwrap(), None);
+    assert_eq!(wait().unwrap(), None);
     next.preferences.alias = "编辑后的别名".into();
     p.save(next).unwrap();
-    assert!(p.publish_pages(&channel.id, &phase).await.unwrap().unwrap() > 0);
+    assert!(wait().unwrap().unwrap() > 0);
     p.apply(Action::DisablePages).unwrap();
     assert!(p.view().unwrap().pages.is_none());
-    assert!(p.publish_pages(&channel.id, &phase).await.is_err());
+    assert!(wait().is_err());
+}
+
+fn offline_retry() -> (tempfile::TempDir, Arc<Project>, CognitionSnapshot, Time) {
+    use super::super::{Briefings, tests::add_check};
+    let dir = tempfile::tempdir().unwrap();
+    let mut live = ProjectLive::default();
+    let mut failed = unit(1, "");
+    add_check(&mut failed, TestStatus::Failed);
+    assert!(live.record(&failed, &[]));
+    let p = project_for(&Briefings::default(), &dir, &live.snapshot(KEY));
+    let mut book = (*p.view().unwrap()).clone();
+    let mut channel = Channel::new(KEY, DEMO.into()).unwrap();
+    let sent = Time::from_timestamp(failed.end_at, 0).unwrap();
+    let now = sent + chrono::Duration::hours(1);
+    let plan = p.plan(&book, sent);
+    assert_eq!(plan.ready.len(), 1);
+    assert!(plan.ready[0].urgent());
+    let old = plan.xml(&book.preferences.alias);
+    assert!(old.contains("待确认"));
+    // Retain the original on-disk mark format so this also exercises receipts
+    // created before the offline recovery fix.
+    let e = plan.ready[0];
+    let old_mark = format!("{}|{}|{}|{}|{}", e.id, e.due, e.learning(), e.reading.title, e.reading.html());
+    channel.receipt = Some(Receipt {
+        sha: "0".repeat(40),
+        digest: digest(old.as_bytes()),
+        seq: 1,
+        sent,
+        marks: vec![(String::new(), digest(book.preferences.alias.as_bytes())), (e.unit.clone(), digest(old_mark.as_bytes()))],
+    });
+    book.pages = Some(channel);
+    p.save(book).unwrap();
+
+    let mut passed = unit(2, "");
+    add_check(&mut passed, TestStatus::Passed);
+    assert!(live.record(&passed, &[]));
+    for n in 3..=103 {
+        let mut other = unit(n, "");
+        other.session_id = "busy".into();
+        other.end_at += QUIET;
+        other.start_at = other.end_at;
+        assert!(live.record(&other, &[]));
+    }
+    let s = live.snapshot(KEY);
+    assert!(s.unresolved().groups.is_empty());
+    assert!(s.project.cursor.as_ref().unwrap().at >= passed.end_at + QUIET);
+    cognition_store::save(&p.directory, KEY, &s).unwrap();
+    p.refresh().unwrap();
+    let book = p.view().unwrap();
+    assert!(p.plan(&book, now).ready.is_empty());
+    (dir, p, s, now)
+}
+
+#[test]
+fn an_offline_retry_still_replaces_the_published_failure_after_both_turns_retire() {
+    let (_dir, p, _, now) = offline_retry();
+    let mut book = (*p.view().unwrap()).clone();
+    let id = book.pages.as_ref().unwrap().id.clone();
+    let Publication::Send { xml, seq, hash, marks, .. } = p.publication(&book, &id, now).unwrap() else {
+        panic!("the last remote edition still says 待确认 after the verified retry");
+    };
+    assert_eq!(seq, 2);
+    assert!(!xml.contains("待确认"));
+    let channel = book.pages.as_mut().unwrap();
+    assert!(channel.settled_alert);
+    channel.record_publication(Receipt { sha: "1".repeat(40), digest: hash, seq, sent: now, marks });
+    assert!(!channel.settled_alert);
+    assert!(matches!(p.publication(&book, &id, now), Ok(Publication::Wait(None))));
+}
+
+#[test]
+fn removing_a_verified_alert_still_coalesces_recent_editions() {
+    let (_dir, p, _, now) = offline_retry();
+    let mut book = (*p.view().unwrap()).clone();
+    let channel = book.pages.as_mut().unwrap();
+    let id = channel.id.clone();
+    // The original alert can have been delivered late after a long outage.
+    channel.receipt.as_mut().unwrap().sent = now - chrono::Duration::seconds(INTERVAL - 1);
+    assert!(matches!(p.publication(&book, &id, now), Ok(Publication::Wait(Some(1)))));
+    assert!(matches!(p.publication(&book, &id, now + chrono::Duration::seconds(1)), Ok(Publication::Send { seq: 2, .. })));
+}
+
+#[test]
+fn stale_receipts_without_exact_alert_proof_do_not_force_an_upload() {
+    let (_dir, p, snapshot, now) = offline_retry();
+    let mut book = (*p.view().unwrap()).clone();
+    let channel = book.pages.as_mut().unwrap();
+    let id = channel.id.clone();
+    let mut raw = serde_json::to_value(&*channel).unwrap();
+    assert!(raw.get("settledAlert").is_none());
+    raw["receipt"].as_object_mut().unwrap().remove("marks");
+    let mut legacy: Channel = serde_json::from_value(raw).unwrap();
+    legacy.observe_recoveries(&snapshot, &[]);
+    assert!(!legacy.settled_alert);
+    // The same work unit can also have published a script change or report.
+    channel.receipt.as_mut().unwrap().marks[1].1 = digest(b"another edition from this turn");
+    channel.observe_recoveries(&snapshot, &[]);
+    assert!(!channel.settled_alert);
+    assert!(matches!(p.publication(&book, &id, now), Ok(Publication::Wait(None))));
+}
+
+#[test]
+fn an_activity_hold_prevents_premature_clearing_of_an_archived_alert() {
+    let (_dir, p, snapshot, _) = offline_retry();
+    let (session, digest) = snapshot.project.checks.digests.first_key_value().unwrap();
+    p.holds.lock().insert(session.clone(), (digest.through + 1, digest.through + 200));
+    p.refresh().unwrap();
+    let book = p.view().unwrap();
+    let channel = book.pages.as_ref().unwrap();
+    assert!(!channel.settled_alert);
+    let now = Time::from_timestamp(digest.through + QUIET, 0).unwrap();
+    assert!(p.plan(&book, now).ready.iter().any(|e| e.urgent()));
+    assert!(matches!(p.publication(&book, &channel.id, now), Ok(Publication::Wait(Some(200)))));
 }
 
 /// Cross-language check. Only the test APK reads these generated fictional assets.
