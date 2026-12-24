@@ -8,6 +8,7 @@ use model::{Time, Topic, Verification};
 mod android;
 mod integrity;
 pub(super) mod mobile;
+mod ownership;
 mod reader;
 mod scoped;
 
@@ -47,6 +48,14 @@ pub(super) fn unit(n: usize, path: &str) -> WorkUnit {
 pub(super) fn snap(units: Vec<WorkUnit>) -> CognitionSnapshot {
     let insights = units.iter().flat_map(|u| crate::insight::analyze(u, &[])).collect();
     CognitionSnapshot::new(KEY, units, insights)
+}
+
+// Existing fixtures edit the previous version in place. Publish those
+// changes against its actual ID, just like a second runtime save.
+fn publish_revision(project: &Project, snapshot: &mut CognitionSnapshot) {
+    let prior = std::mem::replace(&mut snapshot.snapshot_id, uuid::Uuid::new_v4().to_string());
+    snapshot.saved_at = Utc::now().timestamp_millis();
+    cognition_store::save_if_current(&project.directory, &snapshot.project_key, snapshot, Some(&prior)).unwrap();
 }
 
 fn clock() -> Time {
@@ -539,8 +548,7 @@ fn vault_restart_retry_revision_and_disable_preserve_annotations() {
     assert_eq!(i.verification, Verification::Unknown);
     assert_eq!(fs::read_dir(first.parent().unwrap()).unwrap().count(), 1);
     s.work_units[0].change_set.files[0].additions += 5;
-    s.saved_at = Utc::now().timestamp_millis();
-    cognition_store::save(&p.directory, KEY, &s).unwrap();
+    publish_revision(&p, &mut s);
     restarted.refresh().unwrap();
     restarted.export().unwrap();
     restarted.export().unwrap();
@@ -630,7 +638,7 @@ async fn rss_real_http_authorization_caching_isolation_and_offline_vault() {
     assert!(p.export().is_err());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, rss::router(service)).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(listener, rss::router(&service)).await.unwrap() });
     let client = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
     let url = format!("{base}/feeds/{}", feed.id);
     let get = |password: &str| client.get(&url).basic_auth("kvba", Some(password));
@@ -664,7 +672,7 @@ async fn rss_real_http_authorization_caching_isolation_and_offline_vault() {
     assert_eq!(get(&second).send().await.unwrap().text().await.unwrap(), body);
     // Continue committing and publishing new work while the Vault is absent.
     s.work_units.push(unit(55, "app.vue"));
-    cognition_store::save(&p.directory, KEY, &s).unwrap();
+    publish_revision(&p, &mut s);
     p.refresh().unwrap();
     let changed = get(&second).header(IF_NONE_MATCH, &tag).send().await.unwrap();
     assert_eq!(changed.status(), 200);
@@ -862,7 +870,7 @@ fn windows_ingest_to_rss() {
     app.manage(state.clone());
     state.core.lock().project_live(path).facts = Some(crate::memory::Facts::default());
     let key = crate::state::project_key(path);
-    let p = state.briefings.project(&key, state.ensure_project_dir(path)).unwrap();
+    let p = state.briefings.project(&key, state.ensure_project_dir(path).unwrap()).unwrap();
     p.refresh().unwrap();
     assert!(state.briefings.listener.lock().is_none());
     let password = confirm(&p, Proposal::Rss).unwrap();

@@ -9,7 +9,7 @@ import { useActivity } from "../lib/activity";
 import { useEvent, useQueue, useTimer } from "../lib/ui";
 
 const win = getCurrentWindow();
-const { activity } = useActivity();
+const { activity, stats } = useActivity();
 const { data: cards, refresh } = useQueue();
 const dragging = ref(false), schedule = useTimer();
 useEvent("panel:closed", refresh);
@@ -71,7 +71,7 @@ async function onContextMenu() {
 <template>
   <div class="kvba-dot-shell line">
     <div class="kvba-dot pressable line" :class="{ dragging, live: activity.active }"
-      :title="activity.sessions.length || activity.active ? activity.title : 'KVBA 项目伴读'"
+      :title="stats?.codexPending || activity.sessions.length || activity.active ? activity.title : 'KVBA 项目伴读'"
       @pointerdown="onPointerDown" @pointermove="onPointerMove" @pointerup="onPointerUp" @pointercancel="onPointerUp"
       @click="onClick" @contextmenu.prevent="onContextMenu">
       <!-- 包豪斯三角标(品牌记号) -->

@@ -1,5 +1,5 @@
 //! Shared I/O for project evidence, practice, facts and suggested fixes.
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -40,10 +40,36 @@ pub fn subdir(dir: &Dir, name: &str) -> io::Result<Dir> {
 }
 
 pub fn append_prompt(root: &str, prompt: &str) -> io::Result<()> {
+    use std::time::{Duration, Instant};
+
     let (dir, mut opts) = (subdir(&open(root)?, ".kvba")?, OpenOptions::new());
-    opts.create(true).append(true).follow(FollowSymlinks::No);
-    let (mut file, stamp) = (dir.open_with("next-prompt.md", &opts)?, chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
-    file.write_all(format!("\n## {stamp}\n{prompt}\n").as_bytes())
+    // Windows cannot lock an append-only handle. Read access is for the lock
+    // only: never inspect, truncate or rewrite existing prompt contents.
+    opts.create(true).read(true).append(true).follow(FollowSymlinks::No);
+    let file = dir.open_with("next-prompt.md", &opts)?;
+    let info = file.metadata()?;
+    reject_if!(!info.is_file() || info.nlink() != 1, io::ErrorKind::PermissionDenied.into());
+    // Different desktop data directories can refer to the same checkout.
+    // Hold the destination lock across short writes and the final flush.
+    let file = file.into_std();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut file = File::from_std(file);
+    reject_if!(file.metadata()?.nlink() != 1, io::ErrorKind::PermissionDenied.into());
+    #[cfg(test)]
+    crate::state::process_tests::checkpoint(Path::new("next-prompt.md"), "locked");
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    file.write_all(format!("\n## {stamp}\n{prompt}\n").as_bytes())?;
+    file.sync_all()?;
+    #[cfg(test)]
+    crate::state::process_tests::checkpoint(Path::new("next-prompt.md"), "flushed");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -74,6 +100,39 @@ mod tests {
         }
         let saved = fs::read_to_string(dir.path().join(".kvba/next-prompt.md")).unwrap();
         assert!(saved.find("第一条").unwrap() < saved.find("第二条").unwrap());
+    }
+
+    #[test]
+    fn concurrent_prompt_writers_keep_each_block_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_str().unwrap();
+        let prompts = (0..8).map(|i| format!("entry-{i} {}", format!("修复 {i}。").repeat(16384))).collect::<Vec<_>>();
+        let start = std::sync::Barrier::new(prompts.len());
+        std::thread::scope(|scope| {
+            for prompt in &prompts {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    append_prompt(path, prompt).unwrap();
+                });
+            }
+        });
+        let saved = fs::read_to_string(root.path().join(".kvba/next-prompt.md")).unwrap();
+        assert_eq!(saved.lines().filter(|s| s.starts_with("## ")).count(), prompts.len());
+        for prompt in prompts {
+            assert_eq!(saved.lines().filter(|&line| line == prompt).count(), 1);
+        }
+    }
+
+    #[test]
+    fn prompt_append_refuses_an_alias_to_an_existing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("unrelated.md");
+        fs::write(&source, b"original").unwrap();
+        fs::create_dir(root.path().join(".kvba")).unwrap();
+        fs::hard_link(&source, root.path().join(".kvba/next-prompt.md")).unwrap();
+        assert!(append_prompt(root.path().to_str().unwrap(), "do not append").is_err());
+        assert_eq!(fs::read(source).unwrap(), b"original");
     }
 
     #[test]

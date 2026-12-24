@@ -144,7 +144,7 @@ mod prelude {
         project_state::ProjectState,
         queue::{self, Card, CooldownMap, MAX_PENDING},
         settings::{Settings, adjust, settings_get},
-        state::{App, AppState, BatchItem, Core, ProjectLive, emit, now_ts, project_key, push_recent, read_json},
+        state::{App, AppState, BatchItem, Core, ProjectLive, emit, now_ts, project_key, push_recent},
         windows, workflow,
         workunit::{self, ChangeScope, ChangeSet, Check, FileChange, QUIET, TestStatus, WorkUnit, WorkUnitMode, check, review},
     };
@@ -231,7 +231,15 @@ pub fn run() {
             let handle = app.handle();
 
             // 初始化全局状态(数据目录、设置、队列、记忆、统计等)
-            let state_arc = state::AppState::init(handle)?;
+            let state_arc = match state::AppState::init(handle) {
+                Ok(state) => state,
+                Err(error) if error.is::<state::lease::Busy>() => {
+                    log::warn!("{error}");
+                    handle.exit(0);
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            };
             // manage 会移动所有权,这里留一份 Arc 给启动期的 facts 补生成
             app.manage(state_arc.clone());
 

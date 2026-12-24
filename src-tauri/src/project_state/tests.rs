@@ -16,7 +16,7 @@ mod qoder;
 mod readback;
 mod scale;
 #[cfg(windows)]
-mod windows;
+pub(super) mod windows;
 
 // A gauntlet run gets a fresh directory. Keep the documented locations for
 // developers exporting a single fixture directly with Cargo.

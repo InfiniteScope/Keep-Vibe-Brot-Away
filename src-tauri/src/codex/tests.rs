@@ -3,6 +3,8 @@ use crate::events::NormalizedEvent;
 use serde_json::{Value, json};
 use std::io::Write;
 
+mod retry;
+
 const SESSION: &str = "11111111-2222-4333-8444-555555555555";
 const FIRST: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const SECOND: &str = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff";
@@ -437,7 +439,29 @@ fn check_windows_card(readonly: Option<String>, expected: Expected) {
         fs::write(file, contents).unwrap();
     }
     append(&f.file, &finish(FIRST, 20));
-    deliver(&state, f.watcher.poll(&f.home, NOW + 21));
+    if readonly.is_none() {
+        // Deny access to this synthetic journal until the real store has
+        // rejected the ending. Its opener must survive the blocked poll.
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = state.project_dir(&f.repo).join("events.log");
+        let busy = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        f.watcher.dispatch(&f.home, NOW + 21, |batch| deliver(&state, batch));
+        assert_eq!(kinds(&f.watcher.pending), ["turn.ended"]);
+        {
+            let core = state.core.lock();
+            assert_eq!(core.events_ingested, 1);
+            assert_eq!(core.projects[&key].openings.len(), 1);
+            assert_eq!(core.codex.phase, Phase::Unavailable);
+            assert_eq!(core.codex_pending, 1);
+        }
+        drop(busy);
+        f.watcher.dispatch(&f.home, NOW + 22, |batch| deliver(&state, batch));
+        assert!(f.watcher.pending.is_empty());
+        assert_eq!(crate::state::stats_info(app.state()).codex_pending, 0);
+        assert_eq!(state.core.lock().events_ingested, 2);
+        assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 2);
+    }
+    f.watcher.dispatch(&f.home, NOW + 23, |batch| deliver(&state, batch));
     tauri::async_runtime::block_on(async {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {

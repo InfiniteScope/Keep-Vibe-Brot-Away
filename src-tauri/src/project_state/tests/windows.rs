@@ -2,6 +2,38 @@
 use super::*;
 use desktop::access;
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) enum HandoffStep {
+    Read,
+    Goal,
+    Confirm(u64),
+}
+
+impl HandoffStep {
+    pub(crate) fn perform(self, state: &Arc<AppState>, path: &str, arm: impl FnOnce()) -> String {
+        state.core.lock().settings.codex_project = Some(path.to_owned());
+        tauri::async_runtime::block_on(async {
+            let run = |request| access(state, "settings", project_key(path), Period::Checkpoint, request);
+            let view = run(Request::Read).await.unwrap();
+            assert_eq!(view["saved"], true);
+            let operation = match self {
+                Self::Read => return view.to_string(),
+                Self::Goal => Request::Record(1, Entry { capability_id: None, ..entry(Kind::Goal, "逐日核对观测记录") }),
+                Self::Confirm(version) => Request::Acknowledge(version),
+            };
+            // Exclude initial discovery and a possible daily sampling write.
+            arm();
+            match run(operation).await {
+                Ok(updated) => updated.to_string(),
+                Err(error) => {
+                    assert!(error.contains("版本") || error.contains("变化"), "unexpected failure: {error}");
+                    "stale".into()
+                }
+            }
+        })
+    }
+}
+
 /// Time the settings command with a real, read-only checkout and a fresh
 /// profile. Excludes application launch, webview startup and layout.
 #[test]
@@ -114,6 +146,9 @@ fn windows_handoff_round_trip() {
         assert_eq!(next["decisions"].as_array().unwrap().len(), 1);
         assert!(next["changes"].to_string().contains("每周汇总"));
         let disk = state.project_dir(path).join(store::COGNITION_FILE);
+        let duplicate = AppState::init_in(app.handle(), dir.path().to_owned()).err().expect("one writer per profile");
+        assert!(duplicate.is::<crate::state::lease::Busy>());
+        drop(state);
         let restarted = init();
         let view = access(&restarted, "settings", key.clone(), period, Request::Read).await.unwrap();
         assert_eq!(view["purpose"], "每周汇总观测记录");
@@ -134,6 +169,7 @@ fn windows_handoff_round_trip() {
         assert!(access(&restarted, "settings", key.clone(), period, Request::Record(2, constraint)).await.is_err());
         assert_eq!(restarted.core.lock().projects[&key].project.revision, 2);
         assert_eq!(fs::read(&disk).unwrap(), b"broken");
+        drop(restarted);
         let blocked = init();
         let volatile = access(&blocked, "settings", key.clone(), period, Request::Read).await.unwrap();
         assert_eq!(volatile["saved"], false);

@@ -5,6 +5,30 @@ use super::*;
 use crate::state::{LOG_BYTES, log_tail as tail};
 use workunit::CompletedWorkUnit;
 
+// Compare the length and the same bounded, whole-line tail used at startup.
+// Never replace a journal we could not read with an empty in-memory window.
+#[derive(Default, PartialEq)]
+pub(crate) enum Journal {
+    #[default]
+    Empty,
+    Read(u64, blake3::Hash),
+    Blocked,
+}
+
+impl Journal {
+    fn inspect(path: &Path) -> io::Result<(Self, Vec<u8>)> {
+        let size = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Self::Empty, Vec::new())),
+            Err(e) => return Err(e),
+            Ok(info) if info.is_file() => info.len(),
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        let bytes = tail(path)?;
+        let version = if size == 0 { Self::Empty } else { Self::Read(size, blake3::hash(&bytes)) };
+        Ok((version, bytes))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Mark {
     unit: String,
@@ -21,6 +45,8 @@ pub(crate) struct Receipt {
     gap_after: bool,
     #[serde(skip)]
     line: Vec<u8>,
+    #[serde(skip)]
+    pin: std::sync::Weak<()>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,50 +84,138 @@ impl Mark {
     }
 }
 
-pub(super) fn append(live: &mut ProjectLive, event: NormalizedEvent) {
+type Evicted = Vec<(NormalizedEvent, Receipt)>;
+
+fn push(live: &mut ProjectLive, event: NormalizedEvent, evicted: &mut Evicted) {
     let mut receipt = Receipt::default();
     receipt.encode(&event);
-    push_recent(&mut live.events, event, ROLLING_LIMIT);
-    push_recent(&mut live.receipts, receipt, ROLLING_LIMIT);
-    trim(live);
+    live.events.push_back(event);
+    live.receipts.push_back(receipt);
+    trim(live, evicted);
 }
 
-// Evict only whole rows, oldest first. If the newest row alone cannot fit,
-// keep it available for live processing and do not overwrite the last good log.
-fn trim(live: &mut ProjectLive) {
+#[cfg(test)]
+pub(super) fn append(live: &mut ProjectLive, event: NormalizedEvent) {
+    push(live, event, &mut Vec::new());
+}
+
+// Keep evicted rows until publication finishes. Failure must restore the
+// exact previous window, including each row's pending mark and gap bit.
+fn trim(live: &mut ProjectLive, evicted: &mut Evicted) {
     let mut size = live.receipts.iter().map(|r| r.line.len()).sum::<usize>();
-    while size > LOG_BYTES && live.receipts.len() > 1 {
-        size -= live.receipts.pop_front().unwrap().line.len();
-        live.events.pop_front();
+    while (size > LOG_BYTES || live.receipts.len() > ROLLING_LIMIT) && live.receipts.len() > 1 {
+        let receipt = live.receipts.pop_front().unwrap();
+        size -= receipt.line.len();
+        evicted.push((live.events.pop_front().unwrap(), receipt));
     }
 }
 
-pub(crate) fn mark(live: &mut ProjectLive, turn: &CompletedWorkUnit) {
+fn mark(live: &mut ProjectLive, turn: &CompletedWorkUnit, evicted: &mut Evicted) {
     if let Some(mark) = Mark::from_turn(turn)
         && let (Some(receipt), Some(event)) = (live.receipts.back_mut(), live.events.back())
     {
         receipt.pending = Some(mark);
         receipt.encode(event);
-        trim(live);
+        trim(live, evicted);
     }
 }
 
-pub(super) fn write(path: &Path, live: &ProjectLive) -> anyhow::Result<()> {
+/// A check can be replayed only while its source and activity span survive.
+/// Pin the earliest contributing row, not the whole log or an open session.
+/// The completion future owns the only strong reference. Cancellation and
+/// restart must release the pin even when no snapshot can be published.
+pub(crate) fn protect(live: &mut ProjectLive) -> Option<Arc<()>> {
+    live.receipts.back()?.pending.as_ref()?;
+    let boundary = live.events.back()?;
+    let mut first = live.events.len() - 1;
+    for i in (0..first).rev() {
+        if live.receipts[i].gap_after {
+            break;
+        }
+        let row = &live.events[i];
+        if row.session_id != boundary.session_id
+            || row.emitter != boundary.emitter && (row.session_id.is_empty() || agent_family(&row.emitter) != agent_family(&boundary.emitter))
+        {
+            continue;
+        }
+        if workunit::is_completion_boundary(row) {
+            break;
+        }
+        first = i;
+    }
+    let pin = &mut live.receipts[first].pin;
+    let guard = pin.upgrade().unwrap_or_default();
+    *pin = Arc::downgrade(&guard);
+    Some(guard)
+}
+
+/// The completion worker, deduplication and HTTP ACK are all downstream of
+/// this commit. A failed retry must not see its own previous attempt.
+pub(super) fn commit(path: &Path, live: &mut ProjectLive, event: &NormalizedEvent) -> anyhow::Result<Option<CompletedWorkUnit>> {
+    anyhow::ensure!(live.events.len() == live.receipts.len(), "事件记录与回执数量不一致。");
+    anyhow::ensure!(Journal::inspect(path)?.0 == live.event_file, "事件日志已在外部更改，请核对文件后重启。");
+    let mut evicted = Vec::new();
+    push(live, event.clone(), &mut evicted);
+    let mut turn = workunit::is_completion_boundary(event).then(|| aggregate(live, &event.id)).flatten();
+    if let Some(completed) = &turn {
+        let before = evicted.len();
+        mark(live, completed, &mut evicted);
+        if evicted.len() != before {
+            // The receipt itself can cross the byte limit. Never dispatch
+            // a different turn from the one a restart would reconstruct.
+            turn = aggregate(live, &event.id);
+            let receipt = live.receipts.back_mut().unwrap();
+            receipt.pending = turn.as_ref().and_then(Mark::from_turn);
+            receipt.encode(event);
+        }
+    }
+    let publication = if evicted.iter().any(|(_, receipt)| receipt.pin.strong_count() != 0) {
+        Err(anyhow::anyhow!("早前的检查证据正在保存，请稍后重试。"))
+    } else {
+        write(path, live)
+    };
+    match publication {
+        Ok(version) => {
+            live.event_file = version;
+            Ok(turn)
+        }
+        Err(error) => {
+            live.events.pop_back();
+            live.receipts.pop_back();
+            for (event, receipt) in evicted.into_iter().rev() {
+                live.events.push_front(event);
+                live.receipts.push_front(receipt);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn write(path: &Path, live: &ProjectLive) -> anyhow::Result<Journal> {
     let size = live.receipts.iter().map(|r| r.line.len()).sum::<usize>();
     anyhow::ensure!(live.receipts.len() == live.events.len() && size <= LOG_BYTES, "事件记录不完整或单条超过日志上限");
     let mut bytes = Vec::with_capacity(size);
     for receipt in &live.receipts {
         bytes.extend_from_slice(&receipt.line);
     }
-    store::write_atomic(path, &bytes).map_err(Into::into)
+    match store::write_atomic(path, &bytes) {
+        Ok(()) => {}
+        Err(store::CognitionStoreError::Durability { .. }) => log::warn!("事件日志已替换，断电后是否保留尚未确认。"),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Journal::Read(bytes.len() as u64, blake3::hash(&bytes)))
 }
 
 pub(crate) fn read(path: &Path, key: &str, live: &mut ProjectLive) {
-    let bytes = match tail(path) {
-        Ok(bytes) if !bytes.is_empty() => bytes,
-        Ok(_) => return,
+    let bytes = match Journal::inspect(path) {
+        Ok((version, bytes)) => {
+            live.event_file = version;
+            return_if!(bytes.is_empty());
+            bytes
+        }
         Err(e) => {
-            when!(e.kind() != io::ErrorKind::NotFound => log::warn!("项目 {key} 的事件日志读取失败。{:?}", e.kind()));
+            live.event_file = Journal::Blocked;
+            log::warn!("项目 {key} 的事件日志读取失败。{:?}", e.kind());
             return;
         }
     };
@@ -187,7 +301,7 @@ pub(crate) fn resume(live: &mut ProjectLive, dir: &Path, key: &str) {
     }
     let mut snapshot = live.snapshot(key);
     snapshot.changed(now_ts());
-    let persisted = store::save_if_current(dir, key, &snapshot, live.persisted_id.as_deref());
+    let persisted = store::save_under_lease(dir, key, &snapshot, live.persisted_id.as_deref());
     let saved = match persisted {
         Ok(_) => true,
         Err(e @ store::CognitionStoreError::Durability { .. }) => {
@@ -236,7 +350,7 @@ mod tests {
         append(live, tool.sanitize().unwrap());
         append(live, end.sanitize().unwrap());
         let turn = aggregate(live, &format!("end-{n}")).unwrap();
-        mark(live, &turn);
+        mark(live, &turn, &mut Vec::new());
     }
 
     fn fixture() -> (tempfile::TempDir, PathBuf) {
@@ -247,6 +361,111 @@ mod tests {
         turn(&mut live, "qoder-hook", "C:/fixtures/local/web", Some(1));
         write(&dir.join("events.log"), &live).unwrap();
         (root, dir)
+    }
+
+    #[test]
+    fn a_long_session_can_close_then_recover_its_check_at_the_row_limit() {
+        let (root, dir) = fixture();
+        let log = dir.join("events.log");
+        let key = project_key(PROJECT);
+        let mut pair = ProjectLive::default();
+        read(&log, &key, &mut pair);
+        let mut live = ProjectLive::default();
+        let mut message = pair.events[0].clone();
+        message.execution = None;
+        message.event_type = "message.updated".into();
+        for i in 0..=ROLLING_LIMIT {
+            message.id = format!("message-{i}");
+            append(&mut live, message.clone());
+        }
+        live.event_file = write(&log, &live).unwrap();
+        assert!(commit(&log, &mut live, &pair.events[0]).unwrap().is_none());
+        let completed = commit(&log, &mut live, &pair.events[1]).unwrap().unwrap();
+        assert_eq!(completed.source_events.len(), ROLLING_LIMIT);
+        let _guard = protect(&mut live).unwrap();
+        let before = fs::read(&log).unwrap();
+        message.id = "rejected".into();
+        assert!(commit(&log, &mut live, &message).is_err());
+        assert_eq!(fs::read(&log).unwrap(), before);
+        let mut restarted = load_persisted(root.path()).unwrap().0.projects.remove(&key).unwrap();
+        assert_eq!(restarted.snapshot(&key).unresolved().groups.len(), 1);
+        assert_eq!(restarted.work_units[0].id, completed.work_unit.id);
+        assert!(restarted.receipts.iter().all(|r| r.pending.is_none()));
+        commit(&log, &mut restarted, &message).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_worker_releases_byte_pressure_without_claiming_a_saved_snapshot() {
+        let (_root, dir) = fixture();
+        let key = project_key(PROJECT);
+        let log = dir.join("events.log");
+        let mut live = ProjectLive::default();
+        read(&log, &key, &mut live);
+        let previous = fs::read(&log).unwrap();
+        let guard = protect(&mut live).unwrap();
+        let worker = async move {
+            std::future::pending::<()>().await;
+            drop(guard);
+        };
+        let mut large = live.events[0].clone();
+        large.id = "large".into();
+        large.excerpt.files = vec![String::new()];
+        let mut receipt = Receipt::default();
+        receipt.encode(&large);
+        large.excerpt.files[0] = "x".repeat(LOG_BYTES - receipt.line.len());
+        assert!(commit(&log, &mut live, &large).is_err());
+        assert_eq!(fs::read(&log).unwrap(), previous);
+        drop(worker);
+        assert!(live.receipts[1].pending.is_some());
+        assert!(store::load(&dir, &key).unwrap().is_none());
+        commit(&log, &mut live, &large).unwrap();
+        assert_eq!(live.events.len(), 1);
+        assert_eq!(fs::metadata(&log).unwrap().len(), LOG_BYTES as u64);
+    }
+
+    #[test]
+    fn failed_publish_restores_every_evicted_event_and_pending_receipt() {
+        let (_root, dir) = fixture();
+        let log = dir.join("events.log");
+        let mut live = ProjectLive::default();
+        read(&log, &project_key(PROJECT), &mut live);
+        let events = live.events.clone();
+        let previous = fs::read(&log).unwrap();
+        let mut next = events[0].clone();
+        next.id = "oversized".into();
+        next.excerpt.files = vec!["x".repeat(LOG_BYTES)];
+        assert!(commit(&log, &mut live, &next).is_err());
+        assert_eq!(live.events, events);
+        assert_eq!(live.receipts.len(), events.len());
+        assert!(live.receipts[1].pending.is_some());
+        assert_eq!(fs::read(&log).unwrap(), previous);
+        next.excerpt.files.clear();
+        commit(&log, &mut live, &next).unwrap();
+        assert!(fs::read(&log).unwrap().starts_with(&previous));
+    }
+
+    #[test]
+    fn unreadable_startup_cannot_truncate_a_journal_after_permissions_return() {
+        let (_root, dir) = fixture();
+        let log = dir.join("events.log");
+        let copy = dir.join("saved");
+        let previous = fs::read(&log).unwrap();
+        let key = project_key(PROJECT);
+        let mut live = ProjectLive::default();
+        fs::rename(&log, &copy).unwrap();
+        fs::create_dir(&log).unwrap();
+        read(&log, &key, &mut live);
+        fs::rename(&log, dir.join("aside")).unwrap();
+        fs::rename(&copy, &log).unwrap();
+        let mut fresh = ProjectLive::default();
+        read(&log, &key, &mut fresh);
+        let mut next = fresh.events[0].clone();
+        next.id = "new".into();
+        assert!(commit(&log, &mut live, &next).is_err());
+        assert!(live.events.is_empty());
+        assert_eq!(fs::read(&log).unwrap(), previous);
+        commit(&log, &mut fresh, &next).unwrap();
+        assert!(fs::read(&log).unwrap().starts_with(&previous));
     }
 
     #[test]

@@ -85,7 +85,7 @@ async fn usb_reader() {
     let url = issued.link.unwrap().text;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let usb = Usb::open(listener.local_addr().unwrap().port());
-    let server = tokio::spawn(async move { axum::serve(listener, rss::router(service)).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(listener, rss::router(&service)).await.unwrap() });
     let first = usb.get(&url, None, 200);
     assert!(first.contains("结果未知") && !first.contains(SECRET) && !first.contains("/feeds/"));
     assert_eq!(first.matches("<item>").count(), 2);
@@ -111,13 +111,12 @@ async fn usb_reader() {
         println!("Temporary fictional feed URL file: {}", file.display());
     }
     step(interactive, "Initial feed: 2 entries. GET 200, conditional 304, anonymous 401, ingestion absent.");
-    let update = |snapshot: &CognitionSnapshot| {
-        cognition_store::save(&p.directory, KEY, snapshot).unwrap();
+    let update = |snapshot: &mut CognitionSnapshot| {
+        publish_revision(&p, snapshot);
         p.refresh().unwrap();
     };
     s.work_units[0].change_set.files[0].additions += 5;
-    s.saved_at = Utc::now().timestamp_millis();
-    update(&s);
+    update(&mut s);
     let edited = usb.get(&url, Some(etag), 200);
     assert!(edited.contains("+7"));
     assert_eq!(edited.matches("<item>").count(), 2);
@@ -126,12 +125,11 @@ async fn usb_reader() {
     extra.start_at = now - 60;
     extra.end_at = now;
     s.work_units.push(extra);
-    update(&s);
+    update(&mut s);
     assert_eq!(usb.get(&url, None, 200).matches("<item>").count(), 3);
     step(interactive, "New topic: 3 entries including a UI change.");
     s.work_units[0].tests[0].status = TestStatus::Failed;
-    s.saved_at = Utc::now().timestamp_millis();
-    update(&s);
+    update(&mut s);
     let corrected = usb.get(&url, None, 200);
     assert!(corrected.contains("更正") && corrected.contains("失败"));
     assert_eq!(corrected.matches("<item>").count(), 4);

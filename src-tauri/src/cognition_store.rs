@@ -6,6 +6,9 @@
 use crate::prelude::*;
 use std::io::Write;
 
+mod interrupted;
+pub(crate) use interrupted::cleanup_interrupted_writes;
+
 pub const COGNITION_FILE: &str = "cognition.json";
 pub const COGNITION_SCHEMA_VERSION: u32 = 3;
 pub const LEGACY_WORK_UNITS_FILE: &str = "work-units.json";
@@ -75,7 +78,21 @@ pub(crate) fn read_bytes(path: &Path) -> StoreResult<Option<Vec<u8>>> {
     // dangling link also reports NotFound, and a linked migration backup
     // could point back to the very snapshot about to be replaced.
     match fs::symlink_metadata(path) {
-        Ok(info) if info.is_file() => fs::read(path).map(Some).map_err(|e| CognitionStoreError::io("read", path, e)),
+        Ok(info) if info.is_file() => {
+            use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+            use std::io::Read;
+            let read = |e| CognitionStoreError::io("read", path, e);
+            let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let name = path.file_name().ok_or_else(|| CognitionStoreError::InvalidState { path: path.into() })?;
+            let options = &mut cap_std::fs::OpenOptions::new();
+            options.read(true).follow(FollowSymlinks::No);
+            let mut file = project::open(dir).and_then(|dir| dir.open_with(name, options)).map_err(read)?;
+            let entry = file.metadata().map_err(read)?;
+            reject_if!(!entry.is_file() || entry.nlink() != 1, CognitionStoreError::InvalidState { path: path.into() });
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(read)?;
+            Ok(Some(bytes))
+        }
         Ok(_) => Err(CognitionStoreError::InvalidState { path: path.into() }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(CognitionStoreError::io("inspect", path, e)),
@@ -88,7 +105,57 @@ pub fn load(dir: &Path, key: &str) -> StoreResult<Option<CognitionSnapshot>> {
 
 /// Only startup may migrate. Read-only projections never race the project writer.
 pub(crate) fn restore(dir: &Path, key: &str) -> StoreResult<Option<CognitionSnapshot>> {
+    return_if!(missing_directory(dir), Ok(None));
+    let _writer = project_writer(dir)?;
+    if let Err(error) = cleanup_interrupted_writes(dir) {
+        log::warn!("认知临时文件未能清理，保留原件并继续校验快照。{:?}", error.kind());
+    }
     read_snapshot(dir, key, true)
+}
+
+fn missing_directory(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+fn project_writer(dir: &Path) -> StoreResult<crate::state::lease::Writer> {
+    fs::create_dir_all(dir).map_err(|e| CognitionStoreError::io("create directory for", dir, e))?;
+    crate::state::lease::exclusive(dir).map_err(|e| CognitionStoreError::io("lock writer for", dir, e))
+}
+
+// The public store also supports independent ledgers. A ledger in the
+// application's projects/<key> layout belongs to its profile: take that
+// lock first, even on a first save where the project doesn't yet exist.
+fn profile_writer(dir: &Path, key: &str) -> StoreResult<Option<crate::state::lease::Writer>> {
+    use crate::state::lease;
+    let error = |e| CognitionStoreError::io("lock profile for", dir, e);
+    let absolute = std::path::absolute(dir).map_err(error)?;
+    if let Some(parent) = absolute.parent()
+        && parent.file_name().is_some_and(|s| s.eq_ignore_ascii_case("projects"))
+        && !missing_directory(parent)
+    {
+        lease::check_directory(parent).map_err(error)?;
+    }
+    let mut path = absolute.as_path();
+    let existing;
+    if !missing_directory(path) {
+        lease::check_directory(path).map_err(error)?;
+        existing = path.canonicalize().map_err(error)?;
+        path = &existing;
+    }
+    let Some(parent) = path.parent() else { return Ok(None) };
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else { return Ok(None) };
+    return_if!(name.len() != 16 || !name.bytes().all(|b| b.is_ascii_hexdigit()), Ok(None));
+    let projects = if missing_directory(parent) {
+        parent.to_owned()
+    } else {
+        lease::check_directory(parent).map_err(error)?;
+        parent.canonicalize().map_err(error)?
+    };
+    return_if!(!projects.file_name().is_some_and(|s| s.eq_ignore_ascii_case("projects")), Ok(None));
+    let Some(root) = projects.parent() else { return Ok(None) };
+    reject_if!(key != name, CognitionStoreError::ProjectKeyMismatch { path: dir.into(), expected: name.into(), found: key.into() });
+    fs::create_dir_all(root).map_err(error)?;
+    lease::exclusive(root).map(Some).map_err(error)
 }
 
 // Check the schema before applying any serde defaults. Some fields may be
@@ -147,7 +214,12 @@ fn decode(path: &Path, key: &str, bytes: &[u8]) -> StoreResult<(u32, CognitionSn
 pub(crate) fn backup_checked(backup: &Path, original: &[u8]) -> StoreResult<()> {
     let mut copy = read_bytes(backup)?;
     if copy.is_none() {
-        write_atomic(backup, original)?;
+        // A concurrent creator may have installed a different backup since
+        // the read. Publish without replacement, then verify the winner.
+        match write_atomic_using(backup, original, publish_new_file) {
+            Err(CognitionStoreError::Io { operation: "replace", source, .. }) if source.kind() == io::ErrorKind::AlreadyExists => {}
+            result => result?,
+        }
         copy = read_bytes(backup)?;
     }
     reject_if!(copy.as_deref() != Some(original), CognitionStoreError::InvalidState { path: backup.into() });
@@ -164,7 +236,7 @@ fn read_snapshot(dir: &Path, key: &str, migrate: bool) -> StoreResult<Option<Cog
         // A different process could have written a newer snapshot while
         // the backup was being created. Never replace that revision.
         reject_if!(read_bytes(&path)?.as_deref() != Some(original.as_slice()), CognitionStoreError::InvalidState { path });
-        replace_snapshot(dir, key, &snapshot)?;
+        publish_snapshot(dir, key, &snapshot, replace_file)?;
     }
     Ok(Some(snapshot))
 }
@@ -184,32 +256,57 @@ pub fn load_legacy(project_dir: &Path) -> StoreResult<Option<LegacyArtifacts>> {
 }
 
 /// Normal writes never perform a schema migration or overwrite a broken file.
-fn current_id(dir: &Path, key: &str) -> StoreResult<Option<String>> {
+fn current_snapshot(dir: &Path, key: &str) -> StoreResult<Option<CognitionSnapshot>> {
     let path = dir.join(COGNITION_FILE);
     let Some(bytes) = read_bytes(&path)? else { return Ok(None) };
     let (version, snapshot) = decode(&path, key, &bytes)?;
     reject_if!(version != COGNITION_SCHEMA_VERSION, CognitionStoreError::InvalidState { path });
-    Ok(Some(snapshot.snapshot_id))
+    Ok(Some(snapshot))
 }
 
-/// Replace a complete snapshot when the caller exclusively owns the project.
-/// Concurrent writers must serialize commits and use [`save_if_current`]
-/// with the snapshot ID their updates were based on.
+/// Replace a complete snapshot unconditionally, after validating the previous
+/// file under the project lease. Read-modify-write callers use [`save_if_current`].
 pub fn save(project_dir: &Path, expected_project_key: &str, snapshot: &CognitionSnapshot) -> StoreResult<PathBuf> {
-    current_id(project_dir, expected_project_key)?;
-    replace_snapshot(project_dir, expected_project_key, snapshot)
+    let _profile = profile_writer(project_dir, expected_project_key)?;
+    let _writer = project_writer(project_dir)?;
+    let current = current_snapshot(project_dir, expected_project_key)?;
+    commit(project_dir, expected_project_key, snapshot, current)
 }
 
-/// Check the persisted ID while holding the project writer. Pass `None` for a
-/// first write. The ID check assumes callers share a writer lock. Only startup
-/// can replace an older schema.
+/// Hold the project lease from the persisted ID check through publication.
+/// Pass `None` for a first write. Changed data must have a fresh snapshot ID.
 pub fn save_if_current(dir: &Path, key: &str, snapshot: &CognitionSnapshot, expected: Option<&str>) -> StoreResult<PathBuf> {
-    reject_if!(current_id(dir, key)?.as_deref() != expected, CognitionStoreError::InvalidState { path: dir.join(COGNITION_FILE) });
-    replace_snapshot(dir, key, snapshot)
+    reject_if!(expected.is_some() && missing_directory(dir), CognitionStoreError::InvalidState { path: dir.join(COGNITION_FILE) });
+    let _profile = profile_writer(dir, key)?;
+    save_under_lease(dir, key, snapshot, expected)
 }
 
-fn replace_snapshot(project_dir: &Path, expected_project_key: &str, snapshot: &CognitionSnapshot) -> StoreResult<PathBuf> {
-    fs::create_dir_all(project_dir).map_err(|error| CognitionStoreError::io("create directory for", project_dir, error))?;
+/// Startup recovery and runtime writers already hold the profile lock.
+pub(crate) fn save_under_lease(dir: &Path, key: &str, snapshot: &CognitionSnapshot, expected: Option<&str>) -> StoreResult<PathBuf> {
+    let stale = || CognitionStoreError::InvalidState { path: dir.join(COGNITION_FILE) };
+    reject_if!(expected.is_some() && missing_directory(dir), stale());
+    let _writer = project_writer(dir)?;
+    let current = current_snapshot(dir, key)?;
+    reject_if!(current.as_ref().map(|s| s.snapshot_id.as_str()) != expected, stale());
+    commit(dir, key, snapshot, current)
+}
+
+fn commit(dir: &Path, key: &str, snapshot: &CognitionSnapshot, current: Option<CognitionSnapshot>) -> StoreResult<PathBuf> {
+    if current.as_ref().is_some_and(|s| s.snapshot_id == snapshot.snapshot_id) {
+        reject_if!(current.as_ref() != Some(snapshot), CognitionStoreError::InvalidState { path: dir.join(COGNITION_FILE) });
+        return Ok(dir.join(COGNITION_FILE));
+    }
+    let first = current.is_none();
+    drop(current);
+    // Even a creator outside the lease protocol must not lose its file
+    // between our first-write check and publication (including legacy import).
+    let publish = if first { publish_new_file } else { replace_file };
+    publish_snapshot(dir, key, snapshot, publish)
+}
+
+fn publish_snapshot(
+    project_dir: &Path, expected_project_key: &str, snapshot: &CognitionSnapshot, publish: fn(&Path, &Path) -> io::Result<()>,
+) -> StoreResult<PathBuf> {
     let target = project_dir.join(COGNITION_FILE);
     validate_snapshot(&target, expected_project_key, snapshot)?;
 
@@ -218,7 +315,7 @@ fn replace_snapshot(project_dir: &Path, expected_project_key: &str, snapshot: &C
     let mut payload = serde_json::to_vec_pretty(snapshot).map_err(|e| CognitionStoreError::json("encode", &target, e))?;
     payload.push(b'\n');
 
-    write_atomic(&target, &payload)?;
+    write_atomic_using(&target, &payload, publish)?;
     Ok(target)
 }
 
@@ -256,8 +353,12 @@ fn validate_records(path: &Path, key: &str, units: &[WorkUnit], insights: &[Insi
 }
 
 pub(crate) fn write_atomic(target: &Path, payload: &[u8]) -> StoreResult<()> {
-    let temp = target.with_file_name(format!(".kvba.{}.tmp", uuid::Uuid::new_v4().simple()));
-    write_and_replace_using(&temp, target, payload, replace_file).inspect_err(|err| {
+    write_atomic_using(target, payload, replace_file)
+}
+
+fn write_atomic_using(target: &Path, payload: &[u8], publish: impl FnOnce(&Path, &Path) -> io::Result<()>) -> StoreResult<()> {
+    let temp = target.with_file_name(interrupted::temporary_name(uuid::Uuid::new_v4()));
+    write_and_replace_using(&temp, target, payload, publish).inspect_err(|err| {
         when!(matches!(err, CognitionStoreError::Io { operation, .. } if *operation != "create temporary") => _ = fs::remove_file(temp));
     })
 }
@@ -270,7 +371,11 @@ fn write_and_replace_using(temp: &Path, target: &Path, data: &[u8], replace: imp
     file.sync_all().map_err(error("sync temporary"))?;
     drop(file);
 
+    #[cfg(test)]
+    crate::state::process_tests::checkpoint(target, "synced");
     replace(temp, target).map_err(|e| CognitionStoreError::io("replace", target, e))?;
+    #[cfg(test)]
+    crate::state::process_tests::checkpoint(target, "replaced");
     // Windows uses MOVEFILE_WRITE_THROUGH. Unix also persists the parent entry.
     #[cfg(unix)]
     sync_parent_directory(target).map_err(|source| CognitionStoreError::Durability { path: target.to_owned(), source })?;
@@ -282,8 +387,27 @@ fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
     fs::rename(temp, target)
 }
 
+#[cfg(not(windows))]
+fn publish_new_file(temp: &Path, target: &Path) -> io::Result<()> {
+    fs::hard_link(temp, target)?;
+    // The backup is committed. A leftover second name is safe to reap on
+    // restart and must not prevent syncing the directory entry.
+    let _ = fs::remove_file(temp);
+    Ok(())
+}
+
 #[cfg(windows)]
 fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
+    move_file(temp, target, true)
+}
+
+#[cfg(windows)]
+fn publish_new_file(temp: &Path, target: &Path) -> io::Result<()> {
+    move_file(temp, target, false)
+}
+
+#[cfg(windows)]
+fn move_file(temp: &Path, target: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
@@ -292,7 +416,7 @@ fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
     let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect_vec();
 
     let (from, to) = (wide(temp), wide(target));
-    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    let flags = MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
     // Windows readers can hold a short-lived sharing lock. Retain all four attempts.
     for delay in [10, 20, 40, 0] {
         return_if!(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } != 0, Ok(()));
@@ -316,6 +440,8 @@ mod tests {
     use crate::insight::{Evidence, EvidenceKind, InsightType, RiskLevel};
     use crate::workunit::{ChangeSet, WorkUnitMode};
 
+    mod contention;
+
     struct TestDir(PathBuf);
 
     impl TestDir {
@@ -327,6 +453,12 @@ mod tests {
 
         fn path(&self) -> &Path {
             &self.0
+        }
+
+        fn data_files(&self) -> usize {
+            let lock = fs::symlink_metadata(self.path().join(crate::state::lease::LOCK_NAME)).unwrap();
+            assert!(lock.is_file() && lock.len() == 0);
+            fs::read_dir(self.path()).unwrap().count() - 1
         }
     }
 
@@ -403,7 +535,7 @@ mod tests {
                 assert!(restore(dir.path(), "project-a").is_err());
                 assert!(save(dir.path(), "project-a", &good).is_err());
                 assert_eq!(fs::read(&path).unwrap(), bytes);
-                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+                assert_eq!(dir.data_files(), 1);
             }
             let pair = LegacyArtifacts { work_units: s.work_units, insights: s.insights, work_units_present: true, insights_present: true };
             assert!(pair.validate(dir.path(), "project-a").is_err());
@@ -427,7 +559,7 @@ mod tests {
             assert!(restore(dir.path(), "project-a").is_err());
             assert!(save(dir.path(), "project-a", &snapshot("project-a", "new")).is_err());
             assert_eq!(fs::read(&path).unwrap(), bytes);
-            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            assert_eq!(dir.data_files(), 1);
         }
     }
 
@@ -560,7 +692,7 @@ mod tests {
         fs::write(&path, &data).unwrap();
         assert!(restore(dir.path(), "project-a").is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), data);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(dir.data_files(), 1);
     }
 
     fn old_v2() -> Value {
@@ -656,7 +788,7 @@ mod tests {
         assert_eq!(restore(dir.path(), "project-a").unwrap(), Some(s.clone()));
         assert_eq!(fs::read(&backup).unwrap(), bytes);
         assert_eq!(restore(dir.path(), "project-a").unwrap(), Some(s));
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(dir.data_files(), 2);
     }
 
     #[test]
@@ -699,7 +831,7 @@ mod tests {
             assert!(save(dir.path(), "project-a", &empty).is_err());
             assert!(save_if_current(dir.path(), "project-a", &empty, Some(&s.snapshot_id)).is_err());
             assert_eq!(fs::read(&path).unwrap(), bytes);
-            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            assert_eq!(dir.data_files(), 1);
         }
     }
 
@@ -719,7 +851,7 @@ mod tests {
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert_ne!(fs::read(&path).unwrap(), original);
         assert_eq!(restore(dir.path(), "project-a").unwrap(), Some(preview));
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(dir.data_files(), 2);
     }
 
     #[test]

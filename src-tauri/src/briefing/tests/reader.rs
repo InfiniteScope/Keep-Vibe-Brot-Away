@@ -109,7 +109,7 @@ async fn a_curated_direct_link_tracks_the_same_edition_as_pages_and_keeps_legacy
     p.refresh().unwrap();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, rss::router(service)).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(listener, rss::router(&service)).await.unwrap() });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let fetch = |link: &rss::Issued| client.get(link.link.as_ref().unwrap().text.replace(&format!("http://{}", rss::ADDRESS), &base));
     let first = fetch(&issued).send().await.unwrap();
@@ -123,7 +123,7 @@ async fn a_curated_direct_link_tracks_the_same_edition_as_pages_and_keeps_legacy
     let settings = || p.preview(Proposal::Preferences { preferences: book.preferences.clone() }).unwrap();
     assert_eq!(settings()["rss"]["selectedCount"], 1);
     data.work_units.push(unit(3, "README.md"));
-    cognition_store::save(&p.directory, KEY, &data).unwrap();
+    publish_revision(&p, &mut data);
     p.refresh().unwrap();
     assert_eq!(fetch(&issued).header(IF_NONE_MATCH, tag).send().await.unwrap().status(), 304);
     p.apply(Action::Revoke { id: issued.id.clone() }).unwrap();
@@ -162,7 +162,7 @@ async fn reader_links_are_isolated_revocable_and_not_basic_passwords() {
     let feed = book.rss.as_ref().unwrap();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, rss::router(service)).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(listener, rss::router(&service)).await.unwrap() });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let link = |v: &rss::Issued| v.link.as_ref().unwrap().text.replace(&format!("http://{}", rss::ADDRESS), &base);
     let url = link(&issued);

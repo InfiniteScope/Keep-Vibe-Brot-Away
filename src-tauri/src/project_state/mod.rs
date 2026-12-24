@@ -13,6 +13,8 @@ mod relationships;
 pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, windows))]
+pub(crate) use tests::windows::HandoffStep;
 pub(crate) mod timeline;
 mod verification;
 use crate::prelude::*;

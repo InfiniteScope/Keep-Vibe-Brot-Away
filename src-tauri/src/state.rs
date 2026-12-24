@@ -3,10 +3,12 @@
 //! 数据目录布局(KVBA 所有用户数据):
 //! ```text
 //! <dataDir>/
+//! ├─ .kvba-writer.lock   仅作文件锁锚点，进程退出由操作系统解锁
 //! ├─ settings.json        设置(非机密)
 //! ├─ secrets.enc          密钥(AES-256-GCM 加密,密钥由 HKDF(机器指纹,salt) 派生)
 //! ├─ queue.json           待答队列
 //! ├─ history.json         已归档卡片
+//! ├─ .kvba-resolution.json 发卡、回答或静默中断时用于幂等恢复的短期记录
 //! ├─ cooldown.json        主题冷却矩阵
 //! ├─ budget.json          当日 LLM 调用预算快照
 //! ├─ stats.json           运行统计(当日 + 历史累计)
@@ -24,6 +26,12 @@
 
 use crate::prelude::*;
 use crate::queue::restore_cards;
+mod batch;
+pub(crate) use batch::save_batch;
+pub(crate) mod lease;
+#[cfg(test)]
+pub(crate) mod process_tests;
+
 pub type App<'a> = tauri::State<'a, Arc<AppState>>;
 
 /// 项目路径归一化。
@@ -57,6 +65,7 @@ pub struct ProjectLive {
     /// Rolling mirror of events.log. The opener bypass applies once per session.
     pub events: VecDeque<NormalizedEvent>, pub opener_session: Option<String>,
     pub(crate) receipts: VecDeque<crate::events::recovery::Receipt>,
+    pub(crate) event_file: crate::events::recovery::Journal,
     pub facts: Option<Facts>, pub(crate) memory: crate::memory::Refresh,
     pub work_units: VecDeque<WorkUnit>, pub insights: VecDeque<Insight>,
     pub(crate) project: ProjectState,
@@ -91,13 +100,14 @@ pub struct Core {
     pub settings: Settings,
     /// Project keyed by its normalized path. Activity and Codex sessions are transient.
     pub projects: HashMap<String, ProjectLive>, pub active_project: Option<String>,
-    pub(crate) codex: crate::codex::Activity, pub capsule_state: String,
+    pub(crate) codex: crate::codex::Activity, pub(crate) codex_pending: usize, pub capsule_state: String,
     pub(crate) connection: crate::codex::Connection,
     pub queue: VecDeque<Card>, pub history: Vec<Card>, pub last_card_at: Option<i64>,
     pub(crate) card_files: queue::CardFiles,
     pub cooldowns: CooldownMap, pub stats: Stats,
-    /// Rolling gate history and deferred work share the snapshot cadence.
+    /// Rolling gate history and deferred work have separate commit points.
     pub decision_log: VecDeque<crate::gate::DecisionEntry>, pub pending_batch: VecDeque<BatchItem>,
+    pub(crate) batch: batch::File,
     pub budget: DailyBudget, pub budget_toast_shown: bool, pub(crate) budget_write_failed: bool,
     /// Accepted events distinguish a quiet session from a broken adapter.
     pub last_event_in: Option<i64>, pub events_ingested: u64,
@@ -152,6 +162,7 @@ metrics! {
         pub codex_all_sessions: bool = self.settings.codex_all_sessions,
         pub codex_show_names: bool = self.settings.codex_show_names,
         pub codex_check: Option<&'static str> = crate::codex::last_check(self),
+        pub codex_pending: usize = self.codex_pending,
         pub paused: bool = self.settings.paused,
         pub last_agent: Option<String> = last.map(|ev| crate::events::agent_family(&ev.emitter).to_owned()),
         pub last_event_in: Option<i64> = self.last_event_in,
@@ -179,6 +190,7 @@ impl Core {
 pub struct AppState {
     pub(crate) briefings: Arc<crate::briefing::Briefings>,
     pub core: Mutex<Core>,
+    pub(crate) key_writer: Mutex<()>,
     pub data_dir: PathBuf,
     pub app: AppHandle,
     /// 本次进程的真实端点:HTTP 服务绑定成功后写一次,此前为空
@@ -186,6 +198,8 @@ pub struct AppState {
     /// 权威快照损坏或旧文件不完整时保护原件。仅恢复到内存，避免写入
     /// 一份空缺的快照后，下次启动再也读不到修复后的旧文件。
     pub(crate) cognition_blocked: HashSet<String>,
+    // Also held by any detached task that may outlive its parent future.
+    pub(crate) lease: Arc<lease::Writer>,
 }
 
 impl AppState {
@@ -199,18 +213,17 @@ impl AppState {
     }
 
     pub(crate) fn init_in(app: &AppHandle, data_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
-        fs::create_dir_all(&data_dir)?;
+        let (data_dir, lease) = lease::acquire(&data_dir)?;
         let (core, cognition_blocked) = load_persisted(&data_dir)?;
-        let (app, core, endpoint, briefings) = (app.clone(), Mutex::new(core), Default::default(), Arc::default());
-        Ok(Arc::new(Self { app, data_dir, core, cognition_blocked, endpoint, briefings }))
+        let briefings = Arc::new(crate::briefing::Briefings::with_lease(lease.clone()));
+        let (app, core, endpoint) = (app.clone(), Mutex::new(core), Default::default());
+        Ok(Arc::new(Self { app, data_dir, core, cognition_blocked, endpoint, briefings, lease, key_writer: Mutex::new(()) }))
     }
 
     queries! { pub project_dir(&self, path: &str) -> PathBuf = self.data_dir.join("projects").join(project_key(path)); }
 
-    pub fn ensure_project_dir(&self, project_path: &str) -> PathBuf {
-        let dir = self.project_dir(project_path);
-        let _ = fs::create_dir_all(&dir);
-        dir
+    pub fn ensure_project_dir(&self, project_path: &str) -> io::Result<PathBuf> {
+        lease::project_directory(&self.data_dir, &project_key(project_path))
     }
 }
 
@@ -237,9 +250,14 @@ fn complete_rows(bytes: &[u8]) -> &[u8] {
 }
 
 pub(crate) fn log_tail(path: &Path) -> io::Result<Vec<u8>> {
+    use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = fs::File::open(path)?;
-    let len = file.metadata()?.len();
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = project::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let mut file = parent.open_with(name, cap_std::fs::OpenOptions::new().read(true).follow(FollowSymlinks::No))?;
+    let info = file.metadata()?;
+    reject_if!(!info.is_file() || info.nlink() != 1, io::ErrorKind::InvalidData.into());
+    let len = info.len();
     let start = len.saturating_sub(LOG_BYTES as u64 + 1);
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = vec![0; (len - start) as usize];
@@ -261,27 +279,32 @@ fn write_log<T: Serialize>(path: &Path, log: &VecDeque<T>) -> anyhow::Result<()>
 }
 
 pub(crate) fn append_log<T: Serialize>(path: &Path, log: &VecDeque<T>, limit: usize) -> anyhow::Result<()> {
-    use std::io::{Read, Write};
     let Some(value) = log.back() else { return Ok(()) };
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
     anyhow::ensure!(bytes.len() <= LOG_BYTES, "单条决策记录超过日志上限");
-    let mut file = fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
-    let size = file.metadata()?.len();
-    if size <= (LOG_BYTES - bytes.len()) as u64 {
-        let mut prior = vec![0; size as usize];
-        file.read_exact(&mut prior)?;
-        if (prior.is_empty() || prior.ends_with(b"\n")) && prior.iter().filter(|&&c| c == b'\n').count() < limit {
-            file.write_all(&bytes)?;
-            return Ok(());
+    // Appending in place can leave a valid but truncated JSON value on a
+    // forced exit. Keep the longer disk window until the normal compaction.
+    let mut prior = match log_tail(path) {
+        Ok(prior) => prior,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => {
+            Vec::new()
         }
+        Err(e) => return Err(e.into()),
+    };
+    if prior.len() <= LOG_BYTES - bytes.len()
+        && (prior.is_empty() || prior.ends_with(b"\n"))
+        && prior.iter().filter(|&&c| c == b'\n').count() < limit
+    {
+        prior.extend_from_slice(&bytes);
+        return store::write_atomic(path, &prior).map_err(Into::into);
     }
     // An interrupted line must never be joined to the next JSON value.
-    drop(file);
     write_log(path, log)
 }
 
 // Optional UI caches may be missing. Cognition has its own checked loader below.
+#[cfg(test)]
 pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Option<T> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
@@ -326,7 +349,7 @@ fn load_cognition(dir: &Path, key: &str) -> Result<Option<(store::CognitionSnaps
 
 fn migrate_legacy(dir: &Path, key: &str, legacy: store::LegacyArtifacts) -> (store::CognitionSnapshot, Recovery) {
     let (complete, snapshot) = (legacy.is_complete(), legacy.into_snapshot(key.to_owned()));
-    let recovery = match complete.then(|| store::save_if_current(dir, key, &snapshot, None)) {
+    let recovery = match complete.then(|| store::save_under_lease(dir, key, &snapshot, None)) {
         Some(Ok(path)) => {
             log::info!("已迁移 WorkUnit/Insight 到原子快照，{}", path.display());
             Recovery::Persisted
@@ -352,29 +375,26 @@ pub(crate) fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String
     use crate::events::recovery;
     use anyhow::Context;
 
+    crate::queue::recover_resolution(dir)?;
     let (mut blocked, mut core) = (HashSet::new(), Core::empty(crate::settings::load_settings(dir)?));
     let now = now_ts();
-    restore_cards(&mut core, dir, now);
-    core.cooldowns = read_json(dir.join("cooldown.json")).unwrap_or_default();
+    let (delivered, withheld) = restore_cards(&mut core, dir, now);
     if let Err(error) = llm::budget::refresh(&mut core, dir) {
         log::warn!("{error}");
     }
-    core.stats = read_json(dir.join("stats.json")).unwrap_or_else(Stats::today);
     core.stats.roll_to_today();
-    core.pending_batch = read_json(dir.join("batch.json")).unwrap_or_default();
-    core.pending_batch.retain(BatchItem::fresh(now));
+    batch::restore(dir, &mut core, now, delivered, withheld)?;
     core.decision_log = recent(dir.join("decision-log.jsonl"), crate::gate::DECISION_LOG_KEEP);
     // A failed listing must not look like a first launch. Check every project
     // directory before migrating any legacy data, including errors mid-listing.
     let projects = dir.join("projects");
     let listing_error = || format!("无法读取项目数据目录 {}", projects.display());
-    // A dangling directory link also makes read_dir report NotFound.
-    let missing = || fs::symlink_metadata(&projects).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
-    let entries = match fs::read_dir(&projects) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && missing() => return Ok((core, blocked)),
+    match lease::check_directory(&projects) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((core, blocked)),
         Err(e) => return Err(e).with_context(listing_error),
-    };
+    }
+    let entries = fs::read_dir(&projects).with_context(listing_error)?;
     let mut folders = Vec::new();
     for entry in entries {
         let entry = entry.with_context(listing_error)?;
@@ -383,8 +403,7 @@ pub(crate) fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String
             log::warn!("忽略无法识别的项目数据目录 {}", path.display());
             continue;
         }
-        let metadata = fs::metadata(&path).with_context(|| format!("无法检查项目数据目录 {}", path.display()))?;
-        anyhow::ensure!(metadata.is_dir(), "项目数据路径应为目录 {}", path.display());
+        lease::check_directory(&path).with_context(|| format!("无法检查项目数据目录 {}", path.display()))?;
         folders.push((path, key));
     }
     let (mut newest_event, mut newest_cognition) = (None, None);
@@ -421,6 +440,7 @@ pub(crate) fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String
         }
         core.projects.insert(key, live);
     }
+    crate::memory::restore_answers(&mut core);
     core.active_project = select_active_project(newest_event, newest_cognition);
     Ok((core, blocked))
 }
@@ -449,24 +469,20 @@ fn select_active_project(event: Option<(i64, String)>, saved: Option<(i64, Strin
 }
 
 /// 持有核心锁时保存当前状态。
-pub fn save_core_locked(dir: &Path, core: &mut Core) {
+pub(crate) fn save_core_locked(dir: &Path, core: &mut Core) {
     let _ = crate::queue::persist_queue(core, dir);
     save_auxiliary(dir, core);
 }
 
-pub(crate) fn save_auxiliary(dir: &Path, core: &Core) {
-    // Settings changes have their own writers. A queue sweep must not
-    // replace a damaged settings file with the fallback defaults.
-    let _ = write_json(dir.join("cooldown.json"), &core.cooldowns);
-    let _ = write_json(dir.join("stats.json"), &core.stats);
-    let _ = write_json(dir.join("batch.json"), &core.pending_batch);
-
-    // 决策日志滚动写
-    let _ = write_log(&dir.join("decision-log.jsonl"), &core.decision_log);
+pub(crate) fn save_auxiliary(dir: &Path, core: &mut Core) {
+    // Only a decision can append/compact its log. A sweep must not replace
+    // an unreadable or just repaired log with an empty in-memory window.
+    crate::queue::save_metrics(dir, core);
+    let _ = save_batch(dir, core);
 }
 
 // 历史卡片列表(设置面板「历史」Tab)
-state_command!(history_list -> Vec<Card>, |state| state.core.lock().history.iter().cloned().map(Card::presented).collect());
+state_command!(history_list -> Vec<Card>, |state| queue::present_history(&state.core.lock()));
 
 // Only the running process can report an endpoint. The previous one may be on disk.
 state_command!(endpoint_info -> EndpointInfo, |state| state.endpoint.get().cloned().unwrap_or_default());
@@ -482,7 +498,7 @@ queries! {
 // 运行统计(设置面板诊断:适配器是否在打通 + §1.5 成功度量本地埋点)
 state_command!(stats_info -> StatsInfo, |state| {
     let mut core = state.core.lock();
-    when!(core.stats.roll_to_today() => _ = write_json(state.data_dir.join("stats.json"), &core.stats));
+    when!(core.stats.roll_to_today() => crate::queue::save_metrics(&state.data_dir, &mut core));
     core.stats_info()
 });
 
@@ -493,6 +509,7 @@ mod tests {
     #[test]
     fn all_metrics_roll_once_and_keep_the_old_flat_wire_keys() {
         let mut core = Core {
+            codex_pending: 2,
             stats: Stats {
                 date: "old".into(),
                 cards_created: 10,
@@ -511,6 +528,8 @@ mod tests {
         assert!(!core.stats.roll_to_today());
         let rolled = serde_json::to_value(core.stats_info()).unwrap();
         let on_disk = serde_json::to_value(&core.stats).unwrap();
+        assert_eq!(rolled["codexPending"], 2);
+        assert!(on_disk.get("codexPending").is_none());
         assert_eq!(rolled["total"]["answerRate"], 80.0);
         for key in ["cardsCreated", "answers", "unsatisfied", "cardsLlm", "cardsTemplate", "cardsEvidence"] {
             assert_eq!(rolled[key], 0);
@@ -676,6 +695,19 @@ mod tests {
     }
 
     #[test]
+    fn log_rollover_rejects_shared_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("external");
+        let log = tmp.path().join("decision-log.jsonl");
+        fs::write(&original, b"42\n").unwrap();
+        fs::hard_link(&original, &log).unwrap();
+        assert!(log_tail(&log).is_err());
+        assert!(append_log(&log, &VecDeque::from([7]), 4).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"42\n");
+        assert_eq!(fs::read(&log).unwrap(), b"42\n");
+    }
+
+    #[test]
     fn a_missing_final_newline_cannot_merge_the_next_decision() {
         let dir = tempfile::tempdir().unwrap();
         for bytes in [b"1\n2".as_slice(), b"1\n2\n{\"cut\":"] {
@@ -826,6 +858,19 @@ mod tests {
         assert_eq!(fs::read(&backup).unwrap(), b"prior data");
         assert_eq!(fs::read(dir.join("history.json")).unwrap(), bytes);
         assert!(!dir.join("queue.json").exists());
+    }
+
+    #[test]
+    fn saving_cards_leaves_repaired_decision_logs_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let log = dir.join("decision-log.jsonl");
+        fs::create_dir(&log).unwrap();
+        let (mut core, _) = load_persisted(dir).unwrap();
+        fs::remove_dir(&log).unwrap();
+        fs::write(&log, b"{\"restored\":true}\n").unwrap();
+        save_core_locked(dir, &mut core);
+        assert_eq!(fs::read(&log).unwrap(), b"{\"restored\":true}\n");
     }
 
     #[test]

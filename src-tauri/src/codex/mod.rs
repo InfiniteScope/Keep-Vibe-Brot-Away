@@ -18,9 +18,13 @@ fn apply_settings(core: &mut Core, settings: Settings) {
             old.openings.clear();
         }
         core.connection = Connection { generation: core.connection.generation.wrapping_add(1), since_ms: Utc::now().timestamp_millis() };
+        core.codex_pending = 0;
     }
     core.settings = settings;
     core.codex = Activity::default();
+    if core.codex_pending > 0 {
+        core.codex.phase = Phase::Unavailable;
+    }
 }
 
 /// Explain an empty queue without inferring success from a boundary alone.
@@ -87,7 +91,7 @@ pub(crate) fn codex_set_project(
     settings.codex_all_sessions = project.is_some() && show_all.unwrap_or(false);
     settings.codex_show_names = settings.codex_all_sessions && show_names.unwrap_or(false);
     settings.codex_project = project;
-    crate::settings::save_settings(&state.data_dir, &settings).map_err(|_| "无法保存接入设置。")?;
+    crate::settings::save_profile(&state, &settings).map_err(|_| "无法保存接入设置。")?;
     apply_settings(&mut core, settings);
     drop(core);
     crate::briefing::recover(&state);
@@ -109,6 +113,9 @@ struct Observer {
     show_all: bool,
     show_names: bool,
     source: kvba_codex_local::Observer,
+    // The adapter advances its cursors when polled. Keep at most one poll's
+    // unacknowledged suffix, scoped to the same project and connection.
+    pending: Vec<NormalizedEvent>,
 }
 
 #[derive(Default)]
@@ -118,8 +125,15 @@ struct Batch<'a> {
     show_all: bool,
     show_names: bool,
     complete: bool,
+    waiting: usize,
     activity: Activity,
     events: Vec<NormalizedEvent>,
+}
+
+impl Batch<'_> {
+    fn current(&self, core: &Core) -> bool {
+        core.connection == self.connection && core.settings.codex_project.as_deref() == Some(self.project)
+    }
 }
 
 impl From<kvba_codex_local::Event> for NormalizedEvent {
@@ -142,7 +156,7 @@ impl From<kvba_codex_local::Event> for NormalizedEvent {
 impl Observer {
     fn new(project: String, since: i64) -> Self {
         let source = kvba_codex_local::Observer::new(project.clone(), since);
-        Self { project, connection: Connection::default(), show_all: false, show_names: false, source }
+        Self { project, connection: Connection::default(), show_all: false, show_names: false, source, pending: Vec::new() }
     }
 
     fn resume(last: Option<Self>, project: String, connection: Connection, now: i64) -> Self {
@@ -165,9 +179,17 @@ impl Observer {
             connection: self.connection,
             show_all: self.show_all,
             show_names: self.show_names,
+            waiting: self.pending.len(),
             ..Default::default()
         };
         if validate_project(&self.project).is_err() {
+            batch.activity.phase = Phase::Unavailable;
+            return batch;
+        }
+        if !self.pending.is_empty() {
+            // Do not advance another cursor, retire openers or replay an
+            // old visibility snapshot while retrying a blocked batch.
+            batch.events = std::mem::take(&mut self.pending);
             batch.activity.phase = Phase::Unavailable;
             return batch;
         }
@@ -177,11 +199,37 @@ impl Observer {
         batch.events = result.events.into_iter().map(Into::into).collect();
         batch
     }
+
+    fn dispatch(&mut self, sessions: &Path, now: i64, deliver: impl FnOnce(Batch<'_>) -> Vec<NormalizedEvent>) {
+        let pending = deliver(self.poll(sessions, now));
+        // A temporarily missing checkout returns an empty status poll and
+        // leaves the outstanding events in place until it is valid again.
+        if !pending.is_empty() {
+            self.pending = pending;
+        }
+    }
 }
 
-fn deliver(state: &Arc<AppState>, batch: Batch<'_>) {
+fn uncommitted(
+    mut events: Vec<NormalizedEvent>, mut ingest: impl FnMut(NormalizedEvent) -> anyhow::Result<Option<NormalizedEvent>>,
+) -> Vec<NormalizedEvent> {
+    for (index, event) in events.iter().enumerate() {
+        if let Err(error) = ingest(event.clone()) {
+            if error.is::<crate::events::StoreUnavailable>() {
+                events.drain(..index);
+                events.shrink_to_fit();
+                return events;
+            }
+            // An invalid record cannot become valid by retrying it.
+            log::warn!("Codex 本地回合记录无效，已跳过");
+        }
+    }
+    Vec::new()
+}
+
+fn deliver(state: &Arc<AppState>, mut batch: Batch<'_>) -> Vec<NormalizedEvent> {
     let mut core = state.core.lock();
-    return_if!(core.connection != batch.connection || core.settings.codex_project.as_deref() != Some(batch.project));
+    return_if!(!batch.current(&core), Vec::new());
     // An archived rollout or a change of turn_context may have no final
     // event. Keep real endings until ingestion has consumed their openers.
     if batch.complete
@@ -192,11 +240,27 @@ fn deliver(state: &Arc<AppState>, batch: Batch<'_>) {
                 || batch.events.iter().any(|e| e.session_id == *session && matches!(e.event_type.as_str(), "turn.ended" | "turn.aborted"))
         });
     }
+    drop(core);
+    // Local metadata goes through the same store and completion pipeline,
+    // but never through HTTP's optional model-based project discovery.
+    let attempted = !batch.events.is_empty();
+    let pending = uncommitted(std::mem::take(&mut batch.events), |event| EventStore::ingest_if_current(state, event, Some(batch.connection)));
+    let mut core = state.core.lock();
+    return_if!(!batch.current(&core), Vec::new());
+    let waiting = if attempted { pending.len() } else { batch.waiting };
+    let count_changed = core.codex_pending != waiting;
+    core.codex_pending = waiting;
+    if waiting > 0 {
+        batch.activity = Activity { phase: Phase::Unavailable, ..Default::default() };
+    } else if batch.waiting > 0 {
+        batch.activity = Activity::default();
+    }
     // A stale list must never re-expose anonymous sessions after opt-out.
     // Only linked events can be present, so a visibility toggle need not
     // discard a local completion that arrived during the poll.
     let all = core.settings.codex_all_sessions;
-    let changed = (all, all && core.settings.codex_show_names) == (batch.show_all, batch.show_names) && core.codex != batch.activity;
+    let current_visibility = (all, all && core.settings.codex_show_names) == (batch.show_all, batch.show_names);
+    let changed = (current_visibility || waiting > 0) && core.codex != batch.activity;
     if changed {
         // A long turn can remain active without emitting tool events. Only
         // timestamps of the attached repository affect its quiet window.
@@ -207,12 +271,8 @@ fn deliver(state: &Arc<AppState>, batch: Batch<'_>) {
         core.codex = batch.activity;
     }
     drop(core);
-    when!(changed => emit(&state.app, "activity:changed", &()));
-    for event in batch.events {
-        // Local metadata goes through the same store and completion pipeline,
-        // but never through HTTP's optional model-based project discovery.
-        let _ = EventStore::ingest_if_current(state, event, Some(batch.connection)).inspect_err(|_| log::warn!("Codex 本地回合记录无法入库"));
-    }
+    when!(changed || count_changed => emit(&state.app, "activity:changed", &()));
+    pending
 }
 
 fn tick(state: &Arc<AppState>, last: Option<Observer>) -> Option<Observer> {
@@ -224,15 +284,15 @@ fn tick(state: &Arc<AppState>, last: Option<Observer>) -> Option<Observer> {
     let now = Utc::now().timestamp_millis();
     let mut watcher = Observer::resume(last, project, connection, now);
     watcher.set_visibility(all, names);
-    deliver(state, watcher.poll(&sessions_path().unwrap_or_default(), now));
+    watcher.dispatch(&sessions_path().unwrap_or_default(), now, |batch| deliver(state, batch));
     Some(watcher)
 }
 
 pub(crate) fn start(state: Arc<AppState>) {
+    let state = Arc::downgrade(&state);
     spawn(async move {
         let mut observer = None;
-        loop {
-            let state = state.clone();
+        while let Some(state) = state.upgrade() {
             observer = spawn_blocking(move || tick(&state, observer)).await.ok().flatten();
             tokio::time::sleep(Duration::from_secs(2)).await;
         }

@@ -424,6 +424,48 @@ test("接手页按需读取渠道，窄屏切换项目和 QQ 入口，处理中�
 });
 
 for (const scheme of ["light", "dark"]) {
+  test("尚未写入的 Codex 事件在暂停时仍有提醒，重试成功后清除 · " + scheme, async t => {
+    const errors = [];
+    const title = "2 条 Codex 事件尚未保存";
+    const pending = async (page, count) => page.evaluate(async count => {
+      const { stats } = window.mock;
+      stats.codex = { phase: count ? "unavailable" : "waiting", sessions: [], recent: [], lastActivityAt: null };
+      stats.codexPending = count;
+      stats.paused = true;
+      await window.mock.fire("activity:changed");
+    }, count);
+    const panel = await openView(t, "capsule-panel", scheme, errors);
+    await panel.getByText("2 个会话进行中").waitFor();
+    await pending(panel, 2);
+    await panel.getByText(title).waitFor();
+    await panel.getByText(/保持连接会自动重试/).waitFor();
+    assert.doesNotMatch(await panel.locator(".empty").innerText(), /已暂停|其他目录/);
+    assert.ok(await panel.locator(".empty").evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight));
+    await capture(panel, scheme, "codex-pending");
+    await pending(panel, 0);
+    await panel.getByText("等待 Codex 回合").waitFor();
+    await panel.getByText(/提问已暂停/).waitFor();
+    assert.equal(await panel.getByText(title).count(), 0);
+
+    const settings = await openView(t, "settings", scheme, errors);
+    await settings.getByText("2 个会话进行中").waitFor();
+    await pending(settings, 2);
+    await settings.getByText(title).waitFor();
+    await settings.getByText(/断开或退出会丢失这些事件/).waitFor();
+    await capture(settings, scheme, "settings-pending");
+    await pending(settings, 0);
+    await settings.getByText("等待 Codex 回合").waitFor();
+    assert.equal(await settings.getByText(/保持连接会自动重试/).count(), 0);
+    const dot = await openView(t, "capsule-dot", scheme, errors);
+    await dot.locator(".kvba-dot.live").waitFor();
+    await pending(dot, 2);
+    await dot.locator(".kvba-dot:not(.live)").waitFor();
+    assert.equal(await dot.locator(".kvba-dot").getAttribute("title"), title);
+    await pending(dot, 0);
+    await dot.locator(".kvba-dot[title='KVBA 项目伴读']").waitFor();
+    assert.deepEqual(errors, []);
+  });
+
   test("主会话名称、项目变更卡、阅读与独立练习 · " + scheme, async t => {
     const errors = [];
     const panel = await openView(t, "capsule-panel", scheme, errors);

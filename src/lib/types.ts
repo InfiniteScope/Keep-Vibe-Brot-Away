@@ -69,6 +69,7 @@ interface Counts {
   cardsCreated: number; answers: number; unsatisfied: number; cardsLlm: number; cardsTemplate: number; cardsEvidence: number;
 }
 export interface StatsInfo extends Counts, ActivitySettings {
+  codexPending: number;
   codexCheck: "checking" | "gitError" | "clean" | "delivered" | "filtered" | "noFinding" | "unchanged" | null;
   codex: {
     phase: SessionStatus["phase"] | "waiting" | "unavailable"; lastActivityAt: number | null;

@@ -55,18 +55,25 @@ impl CognitionSnapshot {
 }
 
 pub(crate) fn persist(dir: &Path, snapshot: &CognitionSnapshot, expected: Option<&str>) -> Result<(), store::CognitionStoreError> {
-    store::save_if_current(dir, &snapshot.project_key, snapshot, expected).map(|_| ())
+    store::save_under_lease(dir, &snapshot.project_key, snapshot, expected).map(|_| ())
 }
 
 pub(crate) async fn write(state: &Arc<AppState>, snapshot: CognitionSnapshot, allow_volatile: bool) -> Result<bool, &'static str> {
     let key = snapshot.project_key.clone();
-    let (dir, blocked) = (state.data_dir.join("projects").join(&key), state.cognition_blocked.contains(&key));
+    let blocked = state.cognition_blocked.contains(&key);
     let expected = state.core.lock().projects.get(&key).and_then(|l| l.persisted_id.clone());
     let (snapshot, saved) = if blocked {
         (snapshot, false)
     } else {
-        let target = dir.clone();
+        let (root, lease) = (state.data_dir.clone(), state.lease.clone());
         spawn_blocking(move || {
+            // Cancellation of the caller must not release the profile while
+            // this blocking write is still running.
+            let _lease = lease;
+            let Ok(target) = crate::state::lease::project_directory(&root, &snapshot.project_key) else {
+                log::error!("无法安全打开项目目录，跳过快照写入。");
+                return (snapshot, false);
+            };
             let result = persist(&target, &snapshot, expected.as_deref());
             let saved = match result {
                 Ok(()) => true,

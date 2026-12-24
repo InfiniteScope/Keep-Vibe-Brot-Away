@@ -165,7 +165,7 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
                 <span>{{ label }}</span>
               </label>
             </template>
-          <p>其他目录不显示完整路径或会话标题，不读对话正文，不生成卡片。断开会停止检测，保留已有记录。</p>
+          <p>其他目录不显示完整路径或会话标题，不读对话正文，不生成卡片。断开会停止检测，已保存的记录会保留。</p>
         </template>
         <template v-else-if="stats">
           <p>连接一个 Git 仓库。在本机核对会话目录、回合和时间，跳过对话正文。回合结束后检查仓库变更。</p>

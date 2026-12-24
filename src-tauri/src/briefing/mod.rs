@@ -144,6 +144,9 @@ records! { runtime struct Project {
     simulation: Mutex<Option<qq::Session>>, fetched: Mutex<BTreeMap<String, model::Time>>,
     pairing: Mutex<Option<qq::Pending>>, bot: qq::Bot,
     publisher: pages::Publisher, holds: Mutex<BTreeMap<String, (i64, i64)>>,
+    // Export, recovery and publication jobs may own the last Project after
+    // both the desktop state and the scheduling service have been dropped.
+    lease: Option<Arc<crate::state::lease::Writer>>,
 } }
 
 impl Project {
@@ -157,9 +160,20 @@ impl Project {
         when!(current.as_ref().is_some_and(|book| book.granted(id)) => self.fetched.lock().insert(id.to_owned(), time));
     }
 
+    // The profile lock covers that physical profile, not a directory linked
+    // into it after startup. Check both components before reading or writing.
+    fn check_directory(&self) -> io::Result<()> {
+        if self.lease.is_some() {
+            let projects = self.directory.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            crate::state::lease::check_directory(projects)?;
+            crate::state::lease::check_directory(&self.directory)?;
+        }
+        Ok(())
+    }
+
     fn read_disk(&self) -> Result<Option<Vec<u8>>> {
         let path = self.directory.join(STORE);
-        match fs::symlink_metadata(&path) {
+        match self.check_directory().and_then(|_| fs::symlink_metadata(&path)) {
             Ok(info) if info.is_file() => fs::read(path).map(Some).map_err(|_| INVALID),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             _ => Err(INVALID),
@@ -197,6 +211,10 @@ impl Project {
     fn persist(&self, mut book: Book) -> Result<()> {
         reject_if!(!book.valid(&self.key), INVALID);
         let bytes = serde_json::to_vec(&book).map_err(|_| WRITE_ERROR)?;
+        if self.check_directory().is_err() {
+            self.pause();
+            return Err(INVALID);
+        }
         match cognition_store::write_atomic(&self.directory.join(STORE), &bytes) {
             Ok(()) => {}
             Err(cognition_store::CognitionStoreError::Durability { .. }) => {
@@ -224,6 +242,7 @@ impl Project {
         reject_if!(old.as_ref().is_some_and(|b| !b.valid(&self.key)), INVALID);
         let (new, mut book) = (old.is_none(), old.unwrap_or_else(|| Book::new(&self.key)));
         when!(new => *self.preview.lock() = None);
+        self.check_directory().map_err(|_| INVALID)?;
         let snapshot = cognition_store::load(&self.directory, &self.key).map_err(|_| INVALID)?;
         reject_if!(snapshot.is_none() && !book.items.is_empty(), INVALID);
         let prior = std::mem::take(&mut book.items);
@@ -292,10 +311,22 @@ impl Project {
 
 records! { runtime pub(crate) struct Briefings {
     projects: RwLock<BTreeMap<String, Arc<Project>>>, listener: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
-    qq_grant: Mutex<()>,
+    qq_grant: Mutex<()>, lease: Option<Arc<crate::state::lease::Writer>>,
 } }
 
+impl Drop for Briefings {
+    fn drop(&mut self) {
+        if let Some(task) = self.listener.get_mut().take() {
+            task.abort();
+        }
+    }
+}
+
 impl Briefings {
+    pub(crate) fn with_lease(lease: Arc<crate::state::lease::Writer>) -> Self {
+        Self { projects: Default::default(), listener: Default::default(), qq_grant: Default::default(), lease: Some(lease) }
+    }
+
     queries! { projects(&self) -> Vec<Arc<Project>> = self.projects.read().values().cloned().collect(); }
 
     // A missing view during startup or a failed refresh is not a revocation.
@@ -321,7 +352,8 @@ impl Briefings {
 
     fn project(&self, key: &str, directory: PathBuf) -> Result<Arc<Project>> {
         reject_if!(!hex(key, 16), "无效项目。");
-        Ok(self.projects.write().entry(key.to_owned()).or_insert_with(|| Arc::new(Project::new(key.to_owned(), directory))).clone())
+        let create = || Arc::new(Project { lease: self.lease.clone(), ..Project::new(key.to_owned(), directory) });
+        Ok(self.projects.write().entry(key.to_owned()).or_insert_with(create).clone())
     }
 
     fn sync_listener(self: &Arc<Self>) -> Result<()> {
@@ -332,10 +364,11 @@ impl Briefings {
             let listener = std::net::TcpListener::bind(rss::ADDRESS)
                 .and_then(|l| l.set_nonblocking(true).map(|_| l))
                 .map_err(|_| "RSS 本机端口不可用，请检查端口占用后重试。")?;
-            let service = self.clone();
+            let service = Arc::downgrade(self);
+            let router = rss::router(self);
             *running = Some(spawn(async move {
-                when!(let Ok(l) = tokio::net::TcpListener::from_std(listener) => _ = axum::serve(l, rss::router(service.clone())).await);
-                *service.listener.lock() = None;
+                when!(let Ok(l) = tokio::net::TcpListener::from_std(listener) => _ = axum::serve(l, router).await);
+                when!(let Some(service) = service.upgrade() => *service.listener.lock() = None);
                 log::warn!("briefing target=rss error=listener");
             }));
         }

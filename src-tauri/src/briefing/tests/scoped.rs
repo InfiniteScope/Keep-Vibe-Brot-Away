@@ -177,6 +177,7 @@ fn local_decisions_and_execution_details_never_enter_channel_views() {
     for compact in [false, true] {
         if compact {
             snapshot.project.retire(&snapshot.work_units.remove(0));
+            snapshot.snapshot_id = uuid::Uuid::new_v4().to_string();
         }
         let project = project_for(&service, &dir, &snapshot);
         let book = project.view().unwrap();

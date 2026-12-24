@@ -18,22 +18,36 @@ queries! { pub settings_path(dir: &Path) -> PathBuf = dir.join("settings.json");
 /// 文件缺失或损坏时回退默认值，损坏的原件在下一次实际修改前备份。
 /// `capsuleHidden` 是运行期状态,不落盘生效——每次启动强制显示胶囊。
 pub fn load_settings(dir: &Path) -> anyhow::Result<Settings> {
-    let mut settings: Settings = read_json(settings_path(dir)).unwrap_or_default();
+    let mut settings: Settings =
+        store::read_bytes(&settings_path(dir))?.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
     settings.capsule_hidden = false;
     Ok(settings)
 }
 
+/// Standalone callers must not overwrite a live profile's settings.
 pub fn save_settings(dir: &Path, s: &Settings) -> anyhow::Result<()> {
+    let _writer = crate::state::lease::exclusive(dir)?;
+    write_settings(dir, s)
+}
+
+/// Desktop updates share the profile lease and the core lock.
+pub(crate) fn save_profile(state: &AppState, s: &Settings) -> anyhow::Result<()> {
+    write_settings(&state.data_dir, s)
+}
+
+fn write_settings(dir: &Path, s: &Settings) -> anyhow::Result<()> {
     let path = settings_path(dir);
-    if let Some(bytes) = store::read_bytes(&path)?
-        && serde_json::from_slice::<Settings>(&bytes).is_err()
+    let original = store::read_bytes(&path)?;
+    if let Some(bytes) = &original
+        && serde_json::from_slice::<Settings>(bytes).is_err()
     {
-        let copy = dir.join(format!("settings.invalid-{}.json", short_id(&bytes, 16)));
-        store::backup_checked(&copy, &bytes)?;
-        anyhow::ensure!(store::read_bytes(&path)?.as_ref() == Some(&bytes), "本机设置已经变化，请重新加载。");
+        let copy = dir.join(format!("settings.invalid-{}.json", short_id(bytes, 16)));
+        store::backup_checked(&copy, bytes)?;
         log::warn!("原设置文件无法解析，已在设置目录保留副本。");
     }
-    store::write_atomic(&path, &serde_json::to_vec_pretty(s)?).map_err(Into::into)
+    let next = serde_json::to_vec_pretty(s)?;
+    anyhow::ensure!(store::read_bytes(&path)? == original, "本机设置已经变化，请重新加载。");
+    store::write_atomic(&path, &next).map_err(Into::into)
 }
 
 // Tray and drag operations take effect immediately, even if the file is temporarily unavailable.
@@ -41,7 +55,7 @@ pub(crate) fn adjust(app: &AppHandle, f: impl FnOnce(&mut Settings)) {
     let state = app.state::<Arc<AppState>>();
     let mut core = state.core.lock();
     f(&mut core.settings);
-    save_settings(&state.data_dir, &core.settings).unwrap_or_else(|e| log::warn!("无法保存窗口设置，{e}"));
+    save_profile(&state, &core.settings).unwrap_or_else(|e| log::warn!("无法保存窗口设置，{e}"));
 }
 
 impl Settings {
@@ -63,7 +77,7 @@ state_command!(settings_get -> Settings, |state| state.core.lock().settings.clon
 state_command!(settings_put -> Result<(), String>, |state, patch: Value| {
     let mut core = state.core.lock();
     let next = core.settings.patched(patch)?;
-    save_settings(&state.data_dir, &next).map_err(|_| "无法写入设置，请检查数据目录权限。")?;
+    save_profile(&state, &next).map_err(|_| "无法写入设置，请检查数据目录权限。")?;
     let enable = next.autostart;
     core.settings = next;
     drop(core);
@@ -76,6 +90,28 @@ state_command!(settings_put -> Result<(), String>, |state, patch: Value| {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn standalone_settings_cannot_replace_or_repair_a_leased_profile() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
+        let lock = crate::state::lease::exclusive(dir).unwrap();
+        let settings = Settings { paused: true, ..Settings::default() };
+        let damaged = b"{";
+        fs::write(settings_path(dir), damaged).unwrap();
+        let backup = dir.join(format!("settings.invalid-{}.json", short_id(damaged, 16)));
+        let err = save_settings(dir, &settings).unwrap_err();
+        assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::WouldBlock);
+        assert!(!backup.exists());
+        assert_eq!(fs::read(settings_path(dir)).unwrap(), damaged);
+        write_settings(dir, &settings).unwrap();
+        assert_eq!(fs::read(backup).unwrap(), damaged);
+        assert!(save_settings(dir, &Settings::default()).is_err());
+        assert!(load_settings(dir).unwrap().paused);
+        drop(lock);
+        save_settings(dir, &Settings::default()).unwrap();
+        assert!(!load_settings(dir).unwrap().paused);
+    }
+
     #[test]
     fn fallback_settings_do_not_replace_corrupt_input_without_a_verified_copy() {
         let work = tempfile::tempdir().unwrap();
