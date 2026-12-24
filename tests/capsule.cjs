@@ -239,6 +239,39 @@ test("接手页等待初次快照时收到 QQ 入口，读取结束后仍会打�
   assert.deepEqual(errors, []);
 });
 
+test("初次 QQ 入口等待简报时改点接手，只有再点 QQ 才会为接手项目启动配对", async t => {
+  const errors = [];
+  const { page, calls, other, payload } = await handoffDesktop(t, "light", errors);
+  await page.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    bridge.invoke = async (cmd, args) => {
+      const reply = await prior(cmd, args);
+      if (cmd === "briefing_view") return { ...reply, qq:null, vault:null };
+      if (cmd === "briefing_qq" && args.action.kind === "start")
+        return { ticket:"sample", bot:"0000", code:"KVBA 00000000", ttlSeconds:300 };
+      return reply;
+    };
+  });
+  const release = await holdReply(page, "briefing_view");
+  await page.evaluate(() => window.mock.fire("settings:qqbot"));
+  await page.waitForFunction(() => !!window.mock.releaseReply);
+  assert.equal(await page.locator(".bar select").inputValue(), other);
+  await page.evaluate(() => window.mock.launch());
+  await release();
+  await page.waitForFunction(() => window.mock.calls.some(([cmd]) => cmd === "project_handoff"));
+  const history = await calls();
+  assert.deepEqual(history.filter(([cmd]) => cmd === "briefing_qq"), []);
+  assert.deepEqual(history.filter(([cmd]) => cmd === "briefing_view").map(([,args]) => args.key), [other]);
+  await page.getByRole("heading", { name:payload.name, exact:true }).waitFor();
+  assert.equal(await page.locator(".bar select").inputValue(), payload.projectKey);
+  // A fresh QQ shortcut can still start pairing for this same project.
+  await page.evaluate(() => window.mock.fire("settings:qqbot"));
+  await page.getByRole("timer").waitFor();
+  const starts = (await calls()).filter(([cmd, args]) => cmd === "briefing_qq" && args.action.kind === "start");
+  assert.deepEqual(starts.map(([,args]) => args.key), [payload.projectKey]);
+  assert.deepEqual(errors, []);
+});
+
 test("接手入口从胶囊直达已接入项目，重复打开保留草稿，确认只提交正在阅读的版本", async t => {
   const errors = [];
   const { page, click, payload, other, calls, check } = await handoffDesktop(t, "light", errors);

@@ -159,9 +159,9 @@ async function openChannels(next: "read" | "manage" | "qq") {
   autoConnect.value = next === "qq" && !dirty.value;
 }
 
-// Window focus can trigger a refresh just before the native shortcut arrives.
-// Serialize the two without dropping that shortcut or replacing a live draft.
-let pending: "handoff" | "qq" | undefined;
+// Initial loading and focus refreshes can overlap a native shortcut.
+// Queue the initial QQ request first so a later shortcut can replace it.
+let pending: "handoff" | "qq" | undefined = props.openQqOnLaunch ? "qq" : undefined;
 const loading = computed(() => busy.value || !!handoffPanel.value?.reading);
 async function launch(next: "handoff" | "qq") {
   refocus();
@@ -207,7 +207,7 @@ async function copy(value: string) {
 }
 
 watch(filter, top);
-onMounted(async () => { await refresh(undefined, !!props.openHandoffOnLaunch); if (props.openQqOnLaunch) await launch("qq"); });
+onMounted(() => refresh(undefined, !!props.openHandoffOnLaunch));
 useWindow("focus", () => {
   // settings_open focuses the resident window immediately before it names
   // its destination. Give that event a chance to cancel a channel refresh.
