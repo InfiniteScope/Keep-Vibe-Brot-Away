@@ -25,9 +25,20 @@ const { data, error: loadError, refresh: loadAll } = useSnapshot(async () => {
     api.settingsGet(), api.secretsTest(), api.budgetInfo(), api.factsGet(), api.endpointInfo().catch(() => null),
   ]);
   const endpoint = ep?.port ? `127.0.0.1:${ep.port}` : "未启动";
-  return { settings: reactive(settings), providers, budget, facts, endpoint };
+  return { settings: reactive(settings), original: { ...settings }, providers, budget, facts, endpoint };
 }, null, true);
 const s = computed(() => data.value?.settings);
+// Focus refreshes should pick up tray changes without replacing form edits.
+// Compare with the last read (or submitted) values when the reply arrives.
+const editable = ["provider", "model", "baseUrl", "dailyBudget", "autostart", "p0ReplaceQueue", "paused"] as const;
+watch(data, (fresh, previous) => {
+  if (!fresh || !previous) return;
+  for (const field of editable) {
+    if (previous.settings[field] !== previous.original[field]) {
+      Object.assign(fresh.settings, { [field]: previous.settings[field] });
+    }
+  }
+}, { flush: "sync" });
 watch(loadError, message => { if (message) noteSaved("载入失败：" + message); });
 const { data: history, refresh: loadHistory } = useSnapshot(api.historyList, []);
 const { data: decisions, refresh: loadDecisions } = useSnapshot(api.decisionLogList, []);
@@ -54,10 +65,13 @@ watch(tab, refreshTab);
 const [saving, submit] = useAction(message => noteSaved("保存失败：" + message));
 const save = submit(async (test: boolean = false) => {
   if (!s.value) return;
-  const { provider, model, baseUrl, dailyBudget, autostart, p0ReplaceQueue, paused } = s.value;
+  const submitted = { ...s.value };
+  const submittedKeys = Object.entries(keys);
+  const { provider, model, baseUrl, dailyBudget, autostart, p0ReplaceQueue, paused } = submitted;
   await api.settingsPut({ provider, model, baseUrl: baseUrl || null, autostart, p0ReplaceQueue, paused,
     dailyBudget: Number(dailyBudget) || DEFAULT_DAILY_BUDGET });
-  for (const [name, key] of Object.entries(keys)) {
+  if (data.value) data.value.original = submitted;
+  for (const [name, key] of submittedKeys) {
     if (!key) continue;
     await api.secretsPut(name, key);
     if (keys[name] === key) keys[name] = "";

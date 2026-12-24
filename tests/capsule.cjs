@@ -175,6 +175,66 @@ async function handoffDesktop(browser, scheme, errors) {
   return { page, click, payload, other, calls, check };
 }
 
+// Delay exactly one IPC reply so a user action can land between the request
+// and its continuation without relying on timers or a slow machine.
+async function holdReply(page, command) {
+  await page.evaluate(command => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    window.mock.releaseReply = undefined;
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === command) {
+        bridge.invoke = prior;
+        await new Promise(resolve => { window.mock.releaseReply = resolve; });
+      }
+      return prior(cmd, args);
+    };
+  }, command);
+  return () => page.evaluate(() => window.mock.releaseReply());
+}
+
+test("接手快捷键等待项目列表时开始编辑，迟到的列表不能切走项目或丢弃草稿", async t => {
+  const browser = await chromium.launch({headless:true, channel:process.env.KVBA_BROWSER || undefined});
+  t.after(() => browser.close());
+  const errors = [];
+  const { page, payload, other, click, calls } = await handoffDesktop(browser, "light", errors);
+  await page.evaluate(() => window.mock.launch());
+  await page.locator(".handoff h2").first().waitFor();
+  const release = await holdReply(page, "briefing_projects");
+  await page.evaluate(other => {
+    window.mock.linked = other;
+    window.mock.opening = window.mock.launch();
+  }, other);
+  await page.waitForFunction(() => !!window.mock.releaseReply);
+  await click("记录决策");
+  const body = page.getByLabel("内容", {exact:true});
+  await body.fill("新建中的决定");
+  await release();
+  await page.evaluate(() => window.mock.opening);
+  assert.equal(await page.locator(".bar select").inputValue(), payload.projectKey);
+  assert.equal(await body.inputValue(), "新建中的决定");
+  assert.ok((await calls()).every(([, args]) => !args?.projectKey || args.projectKey === payload.projectKey));
+  await click("取消");
+  await page.evaluate(() => window.mock.launch());
+  await page.getByRole("heading", {name:"旧项目",exact:true}).waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test("接手页等待初次快照时收到 QQ 入口，读取结束后仍会打开", async t => {
+  const browser = await chromium.launch({headless:true, channel:process.env.KVBA_BROWSER || undefined});
+  t.after(() => browser.close());
+  const errors = [];
+  const { page, calls } = await handoffDesktop(browser, "dark", errors);
+  const release = await holdReply(page, "project_handoff");
+  await page.evaluate(() => window.mock.launch());
+  await page.waitForFunction(() => !!window.mock.releaseReply);
+  await page.evaluate(() => window.mock.fire("settings:qqbot"));
+  assert.ok(!(await calls()).some(([cmd]) => cmd === "briefing_view"));
+  await release();
+  await page.getByRole("heading", {name:"QQ 私聊",exact:true}).waitFor();
+  await page.getByText("已绑定的测试账号").waitFor();
+  assert.deepEqual(errors, []);
+});
+
 test("接手入口从胶囊直达已接入项目，重复打开保留草稿，确认只提交正在阅读的版本", async t => {
   const browser = await chromium.launch({headless:true,channel:process.env.KVBA_BROWSER || undefined});
   t.after(() => browser.close());
@@ -600,6 +660,31 @@ for (const scheme of ["light", "dark"]) {
   });
 }
 
+test("QQ 配对期间窗口失焦，迟来的配对码保持遮挡", async t => {
+  const browser = await chromium.launch({headless:true, channel:process.env.KVBA_BROWSER || undefined});
+  t.after(() => browser.close());
+  const errors = [];
+  const page = await openView(browser, "settings", "light", errors);
+  await page.getByText("暂停提问").waitFor();
+  await page.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    bridge.invoke = async (cmd, args) => cmd === "briefing_qq" && args.action.kind === "start"
+      ? {ticket:"sample", bot:"0000", code:"KVBA 00000000", ttlSeconds:300} : prior(cmd, args);
+  });
+  const release = await holdReply(page, "briefing_qq");
+  await page.evaluate(() => window.mock.fire("settings:qqbot"));
+  await page.waitForFunction(() => !!window.mock.releaseReply);
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await release();
+  await page.getByRole("timer").waitFor();
+  const code = page.getByLabel("QQ 私聊配对码");
+  assert.equal(await code.count(), 0);
+  assert.doesNotMatch(await page.locator(".qq").innerText(), /KVBA 00000000/);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  assert.equal(await code.textContent(), "KVBA 00000000");
+  assert.deepEqual(errors, []);
+});
+
 for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
   test("手机订阅预览、授权、失焦遮罩、撤销与状态 · " + scheme, async t => {
     const browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });
@@ -803,6 +888,93 @@ test("切换项目马上隐藏凭证，未确认的预览不会带到另一个�
   await page.getByRole("heading",{name:"一号"}).waitFor();
   assert.equal(await page.getByText("确认创建凭证").count(), 0);
   assert.deepEqual(await page.evaluate(() => window.mock.writes), ["a"]);
+  assert.deepEqual(errors, []);
+});
+
+test("关闭订阅只更新渠道状态，不会覆盖同一项目尚未确认的阅读设置", async t => {
+  const browser = await chromium.launch({headless:true,channel:process.env.KVBA_BROWSER || undefined});
+  t.after(() => browser.close());
+  const errors = [];
+  const page = await openView(browser, "settings", "dark", errors);
+  await page.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    let rss = {path:"/feed", listening:true, credentials:[]};
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === "briefing_view") return {...await prior(cmd, args), rss};
+      if (cmd === "briefing_apply" && args.action.kind === "disableRss") rss = null;
+      return prior(cmd, args);
+    };
+  });
+  const click = name => page.getByRole("button", {name, exact:true}).click();
+  await page.getByRole("tab",{name:"项目简报"}).click();
+  await click("管理渠道");
+  const alias = page.getByLabel("公开别名");
+  await alias.fill("未发布的别名");
+  await click("关闭订阅");
+  await page.getByText(/已停止后续投递/).waitFor();
+  assert.equal(await alias.inputValue(), "未发布的别名");
+  await click("预览设置");
+  await page.getByRole("heading", {name:"确认输出 · 未发布的别名"}).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.mock.writes.map(([,args]) => args.action.kind)), ["disableRss"]);
+  assert.deepEqual(errors, []);
+});
+
+test("从接手页回到设置时保留未保存的模型配置，托盘状态仍会更新", async t => {
+  const browser = await chromium.launch({headless:true, channel:process.env.KVBA_BROWSER || undefined});
+  t.after(() => browser.close());
+  const errors = [];
+  const { page } = await handoffDesktop(browser, "light", errors);
+  await page.getByLabel("Provider").selectOption("anthropic");
+  await page.getByLabel("模型名").fill("draft-model");
+  await page.getByLabel("自定义 BaseURL").fill("https://example.invalid/api");
+  await page.getByLabel("每日 LLM 调用上限").fill("12");
+  await page.evaluate(() => window.mock.launch());
+  await page.locator(".handoff h2").first().waitFor();
+  await page.evaluate(async () => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    bridge.invoke = async (cmd, args) => cmd === "settings_get"
+      ? {...await prior(cmd, args), paused:true} : prior(cmd, args);
+    await window.mock.fire("tauri://focus");
+  });
+  await page.getByRole("tab", {name:"设置", exact:true}).click();
+  await page.waitForFunction(() => [...document.querySelectorAll(".switch-row")].some(
+    el => el.textContent.includes("暂停提问") && el.querySelector("input").checked));
+  assert.equal(await page.getByLabel("Provider").inputValue(), "anthropic");
+  assert.equal(await page.getByLabel("模型名").inputValue(), "draft-model");
+  assert.equal(await page.getByLabel("自定义 BaseURL").inputValue(), "https://example.invalid/api");
+  assert.equal(await page.getByLabel("每日 LLM 调用上限").inputValue(), "12");
+  assert.deepEqual(errors, []);
+});
+
+test("保存只提交点击时的设置和密钥，等待期间输入的下一个草稿不会丢失", async t => {
+  const browser = await chromium.launch({headless:true, channel:process.env.KVBA_BROWSER || undefined});
+  t.after(() => browser.close());
+  const errors = [];
+  const page = await openView(browser, "settings", "dark", errors);
+  const key = page.locator("input[type=password]"), model = page.getByLabel("模型名");
+  await model.fill("submitted-model");
+  await key.fill("first-fake-key");
+  await page.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    let submitted;
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === "settings_put") submitted = args.patch;
+      if (cmd === "settings_get" && submitted) return {...await prior(cmd, args), ...submitted};
+      if (cmd === "secrets_put") window.mock.writes.push(args);
+      return prior(cmd, args);
+    };
+  });
+  const release = await holdReply(page, "settings_put");
+  await page.getByRole("button",{name:"保存",exact:true}).click();
+  await page.waitForFunction(() => !!window.mock.releaseReply);
+  await model.fill("next-draft");
+  await key.fill("later-fake-key");
+  await release();
+  await page.getByText("已保存", {exact:true}).waitFor();
+  await page.waitForFunction(() => !document.querySelector(".save-row .primary").disabled);
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), [{provider:"openai",key:"first-fake-key"}]);
+  assert.equal(await key.inputValue(), "later-fake-key");
+  assert.equal(await model.inputValue(), "next-draft");
   assert.deepEqual(errors, []);
 });
 

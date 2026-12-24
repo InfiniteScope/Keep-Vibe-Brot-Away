@@ -109,9 +109,18 @@ watch([view, mode, filter, busy], ([data, section, selected, working], _, cleanu
   cleanup(() => { stale = true; clearInterval(timer); });
 });
 
-async function read(reset: boolean) {
+async function read(reset: boolean, approved?: Preview) {
   const data = await briefing.view(key.value);
-  if (reset) Object.assign(draft, form(data));
+  if (reset) {
+    const next = form(data);
+    // A retry, revocation or channel shutdown doesn't submit reading settings.
+    // Keep edits made before or during that request, only for this project.
+    const base = approved ?? view.value?.preferences;
+    if (view.value?.key === data.key && base && preferenceKeys.some(k => prefs.value[k] !== base[k])) {
+      next.prefs = prefs.value;
+    }
+    Object.assign(draft, next);
+  }
   if (!data.preferences.learning && filter.value === "learning") filter.value = "selected";
   view.value = data;
 }
@@ -120,6 +129,9 @@ const refresh = perform(async (chosen?: string, handoff = false) => {
   // Selecting a known project must hide the previous credentials before any I/O.
   if (chosen == null) {
     const { active, projects, linked } = await briefing.projects();
+    // The handoff can still begin editing while the native shortcut is
+    // resolving its destination. Do not replace the selection or its draft.
+    if (editing.value) return;
     names.value = projects;
     handoff = handoff || (!key.value && !props.openQqOnLaunch && !!linked);
     chosen = (handoff ? linked ?? active : key.value in projects ? key.value : active) ?? Object.keys(projects)[0] ?? "";
@@ -150,16 +162,17 @@ async function openChannels(next: "read" | "manage" | "qq") {
 // Window focus can trigger a refresh just before the native shortcut arrives.
 // Serialize the two without dropping that shortcut or replacing a live draft.
 let pending: "handoff" | "qq" | undefined;
+const loading = computed(() => busy.value || !!handoffPanel.value?.reading);
 async function launch(next: "handoff" | "qq") {
   refocus();
-  if (busy.value) { pending = next; return; }
+  if (loading.value) { pending = next; return; }
   if (editing.value) return;
   if (next === "qq") return mode.value === "qq" ? qqPanel.value?.reopen() : openChannels("qq");
   const previous = handoffPanel.value, previousKey = key.value;
   await refresh(undefined, true);
   if (!error.value && previousKey === key.value && previous && previous === handoffPanel.value) await previous.refresh();
 }
-watch(busy, working => {
+watch(loading, working => {
   if (working || !pending) return;
   const next = pending;
   pending = undefined;
@@ -174,12 +187,13 @@ const propose = perform(async (value: Proposal) => {
 });
 
 const apply = perform(async (action: Action) => {
+  const approved = action.kind === "confirm" && proposal.value === "preferences" ? preview.value : undefined;
   preview.value = undefined;
   const { link, password } = await briefing.apply(key.value, action);
   if (link) proposal.value = undefined;
   const code = link ?? password;
   if (code) show(code);
-  await read(true);
+  await read(true, approved);
   feedback.value = action.kind === "disableQq" ? "已解绑，QQ 中的历史消息仍会保留。" :
     action.kind === "retry" || action.kind === "retryQq" ? "已请求重试，请查看对应渠道的状态。" :
     action.kind === "confirm" ? "已保存到当前项目。" : "已停止后续投递。已缓存的副本和笔记仍会保留。";
