@@ -211,6 +211,13 @@ node tools/vendor-codex-local.mjs --check ../kvba-adapters
 
 [Qoder 钩子](adapters.md#qoder)、安装工具和合成转录样本都在 `kvba-adapters`。在该仓库根目录运行 `npm run test:qoder`，参见[安装与旧路径迁移](https://github.com/nisconder/kvba-adapters/blob/main/docs/qoder.md)。桌面测试 `migrated_qoder_events_close_only_the_retried_directory` 用 `tests/fixtures/qoder-v1.jsonl` 回放归一化事件，验证 README 中两个目录的复查示例。
 
+Windows 上可再使用同级仓库的钩子做一次端到端检查。下面的测试在临时 Git 仓库实际执行三次 Node 测试，把退出码和输出写入模拟的 Qoder 转录，用指定的钩子向隔离的桌面回环端点投递。`web` 失败、`desktop` 通过、`web` 修复并通过后，接手页待确认数应依次为 1、1、0。测试还会重复发送每个回合的 `Stop`，并从磁盘恢复后核对结果。无需安装钩子或启动 Qoder，不会读取现有会话。
+
+```powershell
+$env:KVBA_TEST_QODER_HOOK = (Resolve-Path -LiteralPath ../kvba-adapters/adapters/qoder-hook/kvba-qoder-hook.mjs -ErrorAction Stop).Path
+cargo test --locked --offline --manifest-path src-tauri/Cargo.toml --lib project_state::tests::qoder::windows_qoder_check_round_trip -- --ignored --exact --nocapture
+```
+
 仅当共用端点结构或辅助宏有变化时，从本仓库同步 `shared/agent.rs` 到适配器仓库同名位置。下面的检查还会比对本机已安装的 opencode 插件，未安装时跳过该项。
 
 ```powershell

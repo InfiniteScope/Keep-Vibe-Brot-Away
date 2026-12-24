@@ -11,6 +11,8 @@ const NOW: i64 = 1797667200;
 
 mod acceptance;
 mod connections;
+#[cfg(windows)]
+mod qoder;
 mod readback;
 mod scale;
 #[cfg(windows)]
