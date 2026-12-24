@@ -283,6 +283,27 @@ records! { runtime pub(crate) struct Briefings {
 impl Briefings {
     queries! { projects(&self) -> Vec<Arc<Project>> = self.projects.read().values().cloned().collect(); }
 
+    // A missing view during startup or a failed refresh is not a revocation.
+    // Check the saved binding without rebuilding the project or starting I/O
+    // on any channel. Only a new grant needs the disk fallback.
+    fn check_qq_owner(&self, project: &Project, app: &str, granting: bool) -> Result<()> {
+        for other in self.projects().into_iter().filter(|p| p.key != project.key) {
+            let claimed = if let Some(book) = other.view() {
+                book.qq.as_ref().is_some_and(|q| q.app == app)
+            } else if granting {
+                const UNVERIFIED: &str = "无法核对其他项目的 QQ 授权，请先检查本机简报记录。";
+                let Some(bytes) = other.read_disk().map_err(|_| UNVERIFIED)? else { continue };
+                let book: Book = serde_json::from_slice(&bytes).map_err(|_| UNVERIFIED)?;
+                reject_if!(!book.valid(&other.key), UNVERIFIED);
+                book.qq.is_some_and(|q| q.app == app)
+            } else {
+                false
+            };
+            reject_if!(claimed, "该 QQ 机器人已绑定其他项目，请在那里解绑后重试。");
+        }
+        Ok(())
+    }
+
     fn project(&self, key: &str, directory: PathBuf) -> Result<Arc<Project>> {
         reject_if!(!hex(key, 16), "无效项目。");
         Ok(self.projects.write().entry(key.to_owned()).or_insert_with(|| Arc::new(Project::new(key.to_owned(), directory))).clone())
@@ -307,7 +328,7 @@ impl Briefings {
     }
 
     fn sync_channels(self: &Arc<Self>, project: &Arc<Project>) {
-        project.bot.schedule(project, false);
+        project.bot.schedule(self, project, false);
         let _ = self.sync_listener().inspect_err(|_| log::warn!("briefing target=rss error=bind"));
         project.schedule_export();
     }

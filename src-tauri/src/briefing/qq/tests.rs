@@ -77,6 +77,52 @@ fn prevent_cross_project_reuse_and_restore_or_revoke_locally() {
 }
 
 #[test]
+fn a_paused_or_loading_project_keeps_its_confirmed_bot_until_revocation() {
+    let (service, dir) = (Briefings::default(), tempfile::tempdir().unwrap());
+    let p = project_for(&service, &dir, &snap(vec![unit(1, "login.rs")]));
+    let other = service.project(OTHER_KEY, dir.path().join(OTHER_KEY)).unwrap();
+    fs::create_dir(&other.directory).unwrap();
+    other.refresh().unwrap();
+    let grant = |service: &Briefings, p: &Arc<Project>, bot| {
+        let channel = Channel::seal(&p.key, 3001, bot, OWNER, TOKEN.into()).unwrap();
+        let preview = p.preview(Proposal::Qq { channel }).unwrap();
+        service.apply_channel(p, Action::Confirm { token: preview["token"].as_str().unwrap().to_owned() })
+    };
+    grant(&service, &p, BOT).unwrap();
+    let original = fs::read(p.directory.join(STORE)).unwrap();
+    p.pause();
+    assert!(grant(&service, &other, BOT).is_err());
+    assert!(p.view().is_none() && other.view().unwrap().qq.is_none());
+    assert_eq!(fs::read(p.directory.join(STORE)).unwrap(), original);
+    // A registered project may still be waiting for its first refresh.
+    let restarted = Briefings::default();
+    let waiting = restarted.project(KEY, p.directory.clone()).unwrap();
+    let ready = restarted.project(OTHER_KEY, other.directory.clone()).unwrap();
+    ready.refresh().unwrap();
+    assert!(grant(&restarted, &ready, BOT).is_err());
+    assert!(waiting.view().is_none());
+    fs::write(waiting.directory.join(STORE), "{unfinished").unwrap();
+    assert!(grant(&restarted, &ready, BOT).is_err());
+    assert!(ready.view().unwrap().qq.is_none());
+    fs::write(waiting.directory.join(STORE), original).unwrap();
+    grant(&restarted, &ready, BOT + 1).unwrap();
+    ready.apply(Action::DisableQq).unwrap();
+    waiting.refresh().unwrap();
+    waiting.apply(Action::DisableQq).unwrap();
+    grant(&restarted, &ready, BOT).unwrap();
+
+    // Reproduce two saved bindings from an older version. Both checks
+    // fail before creating a background worker. No live connection here.
+    let channel = bind(KEY);
+    let preview = waiting.preview(Proposal::Qq { channel: channel.clone() }).unwrap();
+    waiting.apply(Action::Confirm { token: preview["token"].as_str().unwrap().to_owned() }).unwrap();
+    assert!(restarted.check_qq_owner(&waiting, &channel.app, false).is_err());
+    assert!(restarted.check_qq_owner(&ready, &channel.app, false).is_err());
+    waiting.apply(Action::DisableQq).unwrap();
+    restarted.check_qq_owner(&ready, &channel.app, false).unwrap();
+}
+
+#[test]
 fn mobile_detail_spacing_and_full_width_digits_are_unambiguous() {
     for command in ["详情1", "详情 1", "详情　１", "详情  １", "详情\u{a0}1", "详情\u{202f}1"] {
         assert_eq!(detail_index(command), Some(0));

@@ -198,14 +198,13 @@ impl Briefings {
                 .and_then(|p| p.next.qq.as_ref())
                 .map(|c| c.app.clone());
             if let Some(app) = app {
-                let claimed = |p: Arc<Project>| p.key != project.key && p.view().is_some_and(|b| b.qq.as_ref().is_some_and(|q| q.app == app));
-                reject_if!(self.projects().into_iter().any(claimed), "该 QQ 机器人已绑定其他项目，请在那里解绑后重试。");
+                self.check_qq_owner(project, &app, true)?;
             }
         }
         let retry = matches!(action, Action::RetryQq);
         let issued = project.apply(action)?;
         if retry {
-            project.bot.schedule(project, true);
+            project.bot.schedule(self, project, true);
         }
         Ok(issued)
     }
