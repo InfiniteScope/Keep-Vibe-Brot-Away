@@ -20,6 +20,50 @@ fn previous_bytes_need_not_be_text_or_end_with_a_newline() {
 }
 
 #[test]
+fn an_empty_existing_file_can_receive_its_first_prompt() {
+    let (root, dir) = fixture();
+    dir.write(TARGET, []).unwrap();
+    append_prompt(root.path().to_str().unwrap(), "first").unwrap();
+    assert!(dir.read(TARGET).unwrap().ends_with(b"\nfirst\n"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_named_data_stream_survives_an_attempted_append() {
+    let (root, dir) = fixture();
+    dir.write(TARGET, b"original").unwrap();
+    let notes = root.path().join(".kvba").join("next-prompt.md:kvba-test-notes");
+    fs::write(&notes, b"notes").unwrap();
+    let error = append_prompt(root.path().to_str().unwrap(), "no").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(fs::read(notes).unwrap(), b"notes");
+    assert_eq!(dir.read(TARGET).unwrap(), b"original");
+    assert_eq!(dir.entries().unwrap().count(), 2);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn attached_attributes_survive_even_if_added_after_copying() {
+    use rustix::fs::{XattrFlags, fgetxattr, fsetxattr};
+
+    let (root, dir) = fixture();
+    dir.write(TARGET, b"original").unwrap();
+    let key = "user.kvba-test-notes";
+    let path = root.path().to_str().unwrap();
+    let result = append_using(path, "no", || {
+        let file = dir.open_with(TARGET, OpenOptions::new().write(true)).unwrap();
+        fsetxattr(&file, key, b"notes", XattrFlags::CREATE).unwrap();
+    });
+    assert!(result.is_err());
+    assert!(append_prompt(path, "no").is_err());
+    let mut value = [0; 32];
+    let len = fgetxattr(dir.open(TARGET).unwrap(), key, &mut value[..]).unwrap();
+    assert_eq!(&value[..len], b"notes");
+    assert_eq!(dir.read(TARGET).unwrap(), b"original");
+    assert_eq!(dir.entries().unwrap().count(), 2);
+}
+
+#[test]
 fn refuse_a_readonly_file_even_if_the_parent_is_writable() {
     let (root, dir) = fixture();
     dir.write(TARGET, b"private").unwrap();

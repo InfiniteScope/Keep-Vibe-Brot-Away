@@ -8,6 +8,8 @@ use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+mod attachments;
+
 const TARGET: &str = "next-prompt.md";
 const LOCK: &str = ".next-prompt.lock";
 const DENIED: io::ErrorKind = io::ErrorKind::PermissionDenied;
@@ -179,6 +181,7 @@ fn copy_source(dir: &Dir, dest: &mut File) -> io::Result<Option<(File, Metadata)
     }
     let source = dir.open_with(TARGET, &opts)?;
     reject_if!(!matches_source(&source.metadata()?, &before)?, DENIED.into());
+    attachments::check(&source, dest)?;
     let copied = io::copy(&mut (&source).take(before.len()), dest)?;
     reject_if!(copied != before.len(), io::ErrorKind::UnexpectedEof.into());
     Ok(Some((source, before)))
@@ -268,7 +271,7 @@ fn append_using(root: &str, prompt: &str, staged: impl FnOnce()) -> io::Result<(
         reject_if!(!staged.is_file() || staged.nlink() != 1 || identity(&staged)? != identity(&file.metadata()?)?, DENIED.into());
         reject_if!(identity(&checkout(root)?.open_dir_nofollow(".kvba")?.dir_metadata()?)? != location, DENIED.into());
         reject_if!(identity(&dir.symlink_metadata(LOCK)?)? != (dev, ino), DENIED.into());
-        if let Some((_source, before)) = source {
+        if let Some((original, before)) = source {
             reject_if!(!matches_source(&dir.symlink_metadata(TARGET)?, &before)?, DENIED.into());
             #[cfg(unix)]
             {
@@ -276,6 +279,7 @@ fn append_using(root: &str, prompt: &str, staged: impl FnOnce()) -> io::Result<(
                 file.set_permissions(Permissions::from_mode(before.permissions().mode() & 0o777))?;
                 file.sync_all()?;
             }
+            attachments::check(&original, &file)?;
             dir.rename(&name, &dir, TARGET)?;
         } else {
             dir.hard_link(&name, &dir, TARGET)?;
