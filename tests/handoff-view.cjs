@@ -385,6 +385,38 @@ test("刷新后旧风险已解决，保留原文供参考但禁止转给其他�
   assert.equal((await last(page)).name, "project_handoff");
 });
 
+test("同一风险编号在重试后仍保留，旧草稿须重新核对本版依据", async t => {
+  const page = await open(t, 320, "dark");
+  await click(page, "接受当前风险");
+  const form = page.getByRole("dialog");
+  const submit = button(form, "确认接受风险");
+  await form.getByLabel("理由").fill("只在测试环境放行");
+  for (const version of [13, 14]) {
+    await page.evaluate(v => {
+      window.mock.conflict = true;
+      window.mock.report.pending[0].evidence = [{ kind: "execution", path: "", line: null, label: "复查记录 " + v }];
+    }, version);
+    await submit.click();
+    await click(form, "刷新当前版本");
+    await form.getByText("第 " + version + " 版，仅保存在本机。", { exact: false }).waitFor();
+    assert.ok(await submit.isDisabled());
+    assert.equal(await form.getByLabel("理由").inputValue(), "只在测试环境放行");
+    await form.locator(".citations summary").click();
+    await form.getByText("复查记录 " + version, { exact: false }).waitFor();
+    const confirmation = form.getByRole("checkbox", { name: "我已核对第 " + version + " 版的风险依据" });
+    assert.ok(!await confirmation.isChecked());
+    await confirmation.check();
+    assert.ok(await submit.isEnabled());
+  }
+  await submit.click();
+  await form.waitFor({state:"hidden"});
+  const { args } = await last(page);
+  assert.equal(args.version, 14);
+  assert.equal(args.entry.subject, "f1");
+  assert.equal(args.entry.reason, "只在测试环境放行");
+  await fits(page);
+});
+
 const preview = async page => {
   await page.locator(".analysis-control summary").click();
   await click(page, "本地预览");
