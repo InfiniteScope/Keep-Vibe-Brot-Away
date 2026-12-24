@@ -2,7 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "../lib/api";
-import { useAction, useFocus, useFlash, useWindow, useEvent, usePages, useQueue, useSnapshot, useTimer } from "../lib/ui";
+import { useAction, useFocus, useFlash, useWindow, useEvent, useQueue, useSnapshot, useTimer } from "../lib/ui";
 import { projectName, useActivity } from "../lib/activity";
 import SessionList from "./SessionList.vue";
 import PracticeView from "./PracticeView.vue";
@@ -17,7 +17,12 @@ const { data: cards, error: queueFailed, refresh } = useQueue();
 const { data: preview, error: previewError, loading, reset, refresh: inspect } = useSnapshot(api.reviewWorktree, null);
 const [toast, showToast] = useFlash(2800);
 const scheduleHide = useTimer();
-const { index: current, item: currentCard, step: go } = usePages(() => cards.value);
+// Queue refreshes can remove preceding cards or arrive after the notification.
+// An absent target has no actions. Never transfer a reply to the next index.
+const selectedId = ref<string>();
+const current = computed(() => cards.value.findIndex(c => c.id === selectedId.value));
+const currentCard = computed(() => cards.value[current.value]);
+let navigation = 0;
 const mode = ref<CapsuleState>("idle");
 const page = ref<"queue" | "practice" | "changes">("queue");
 const expanded = ref(false);
@@ -30,9 +35,8 @@ const asking = computed(() => currentCard.value?.type === "awareness" && !curren
 
 function clearAnswer() { customText.value = ""; customOpen.value = false; }
 watch(() => currentCard.value?.id, clearAnswer);
-watch(cards, list => { current.value = Math.min(current.value, Math.max(0, list.length - 1)); });
-watch(() => stats.value?.codexProject, (_, old) => {
-  if (old !== undefined && mode.value !== "idle") showQueue();
+watch(() => stats.value?.codexProject, (next, old) => {
+  if (old !== undefined && next !== undefined && mode.value !== "idle") showQueue();
 });
 watch(mode, m => void api.capsuleSetState(m).catch(() => {}));
 
@@ -66,8 +70,17 @@ function submitCustom() {
   if (text) return answer(asking.value ? text : `自定义: ${text}`);
 }
 
-function openCard(index: number) { current.value = index; mode.value = "active"; }
+function openCard(id: string) {
+  navigation++;
+  selectedId.value = id;
+  mode.value = "active";
+}
+function go(delta: number) {
+  const count = cards.value.length;
+  if (current.value >= 0) openCard(cards.value[(current.value + delta + count) % count].id);
+}
 function resetPanel(next: CapsuleState, target: "queue" | "changes" = "queue") {
+  navigation++;
   reset();
   page.value = target;
   mode.value = next;
@@ -96,15 +109,21 @@ useFocus(focused => {
   }, 400);
 });
 
-useEvent<{ mode: string }>("panel:show", async ({ mode: next }) => {
-  if (next === "practice") page.value = "practice";
-  mode.value = next === "active" && page.value !== "practice" ? "active" : "popup";
-  await Promise.all([refresh(), refreshActivity()]);
-  if (mode.value === "active") current.value = 0;
-  else if (mode.value === "popup" && page.value === "queue") {
-    const first = cards.value.findIndex(c => c.review?.items.length && c.projectPath === stats.value?.codexProject);
-    if (first >= 0) openCard(first);
+useEvent<{ mode: string; cardId?: string | null }>("panel:show", async ({ mode: next, cardId }) => {
+  const request = ++navigation;
+  const editing = mode.value === "active" && (customOpen.value || customText.value || document.activeElement instanceof HTMLTextAreaElement);
+  if (next === "active" && (page.value !== "queue" || editing || working.value)) {
+    await Promise.all([refresh(), refreshActivity()]);
+    return;
   }
+  if (next === "practice") page.value = "practice";
+  if (next === "active" && cardId) openCard(cardId);
+  else mode.value = "popup";
+  await Promise.all([refresh(), refreshActivity()]);
+  if (request !== navigation || page.value !== "queue" || queueFailed.value) return;
+  const first = next === "active" ? cards.value[0]
+    : cards.value.find(c => c.review?.items.length && c.projectPath === stats.value?.codexProject);
+  if (first) openCard(first.id);
 });
 </script>
 
@@ -236,7 +255,7 @@ useEvent<{ mode: string }>("panel:show", async ({ mode: next }) => {
           {{ failed || queueFailed ? "重试" : stats?.codexProject ? "管理接入" : "连接 Codex" }}
         </button>
       </div>
-      <button v-for="(c, i) in shownCards" :key="c.id" class="queue-item pressable grid gap" @click="openCard(i)">
+      <button v-for="c in shownCards" :key="c.id" class="queue-item pressable grid gap" @click="openCard(c.id)">
         <span class="q-kind" :class="cardKindPresentation(c).className">{{ cardKindPresentation(c).label }}</span>
         <span class="q-sev" :class="cardSeverityClass(c)">{{ cardSeverityLabel(c) }}</span>
         <span class="q-text">{{ cardDisplayText(c) }}</span>

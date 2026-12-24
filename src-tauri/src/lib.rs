@@ -214,6 +214,7 @@ pub fn run() {
         w.visible = true;
         w.center = true;
     }
+    let startup_windows = windows::defer_startup(&mut context.config_mut().app.windows);
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if argv.iter().any(|arg| arg == "--qqbot") {
@@ -227,7 +228,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
         .plugin(tauri_plugin_log::Builder::new().level(log::LevelFilter::Info).build())
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle();
 
             // 初始化全局状态(数据目录、设置、队列、记忆、统计等)
@@ -243,6 +244,11 @@ pub fn run() {
             // manage 会移动所有权,这里留一份 Arc 给启动期的 facts 补生成
             app.manage(state_arc.clone());
 
+            for config in &startup_windows {
+                tauri::WebviewWindowBuilder::from_config(handle, config)?.build()?;
+            }
+            windows::setup(handle);
+
             // 启动本地 HTTP 摄入服务(127.0.0.1 随机端口 + 随机 token)
             crate::http::start_server(handle);
 
@@ -256,8 +262,6 @@ pub fn run() {
             crate::briefing::recover(&state_arc);
             crate::memory::kick_facts_for_active(&state_arc);
             crate::codex::start(state_arc.clone());
-
-            windows::setup(handle);
 
             // 创建系统托盘
             crate::tray::build_tray(handle)?;

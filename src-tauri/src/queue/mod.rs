@@ -345,7 +345,7 @@ fn deliver(state: &AppState, card: Card, source: Origin) -> Option<InsertOutcome
         if hidden {
             state.notify(if matches!(source, Origin::Evidence(true)) { "KVBA 高置信风险" } else { "KVBA 新卡片" }, &card.text);
         } else {
-            crate::windows::show_panel_mode(app, "active");
+            crate::windows::show_card(app, &card.id);
         }
     }
     Some(outcome)

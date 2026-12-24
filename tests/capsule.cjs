@@ -17,7 +17,7 @@ async function capture(page, scheme, name) {
   if (out) await page.screenshot({path: path.join(out, "desktop-" + name + "-" + scheme + ".png"), animations:"disabled"});
 }
 
-function mockDesktop(label) {
+function mockDesktop({ label, queue }) {
   const callbacks = [], listeners = new Map();
   const project = "C:\\dev\\TestProject";
   const now = Math.floor(Date.now() / 1000);
@@ -33,7 +33,7 @@ function mockDesktop(label) {
     explanation: "Vue 3 把组件渲染成界面。", source: "package.json · dependencies.vue",
   };
   window.mock = {
-    stats, queue: [], writes: [],
+    stats, queue, writes: [],
     review: {fileCount: 5, comparedTo: null, items: [
       { kind: "display", title: "会话列表可以直接显示项目文件夹名",
         impact: "同时跑两个项目时，可以看出哪一个还在工作。其他项目只显示状态，不会生成变更卡。",
@@ -77,7 +77,7 @@ function mockDesktop(label) {
           return structuredClone(window.mock.review);
         case "queue_mark_read":
           window.mock.writes.push([cmd, args]);
-          window.mock.queue = [];
+          window.mock.queue = window.mock.queue.filter(card => card.id !== args.cardId);
           return;
         case "codex_set_project":
           stats.codexAllSessions = args.showAll;
@@ -97,7 +97,7 @@ function mockDesktop(label) {
   };
 }
 
-async function openView(t, label, colorScheme, errors) {
+async function openView(t, label, colorScheme, errors, queue = []) {
   const [width, height] = { "capsule-panel": [344, 452], settings: [460, 600], "capsule-dot": [48, 48] }[label];
   const page = await browser.newPage({ viewport: { width, height }, locale: "zh-CN", colorScheme });
   t.after(() => page.close());
@@ -109,7 +109,7 @@ async function openView(t, label, colorScheme, errors) {
     if (!/^(index\.html|assets\/index-[\w-]+\.(js|css))$/.test(asset)) return route.abort();
     return route.fulfill({ path: path.join(process.env.KVBA_TEST_DIST || path.join(__dirname, "../dist"), asset) });
   });
-  await page.addInitScript(mockDesktop, label);
+  await page.addInitScript(mockDesktop, { label, queue });
   await page.goto("http://kvba.test/");
   return page;
 }
@@ -1208,6 +1208,107 @@ test("回答未能保存时保留输入和待答卡，重试同一份内容", as
   await submit.click();
   await page.getByText("队列 0/3").waitFor();
   assert.deepEqual(await page.evaluate(() => window.mock.writes), Array(2).fill({ cardId:"retry", answer:"留给下次检查" }));
+  assert.deepEqual(errors, []);
+});
+
+test("胶囊首次加载就显示恢复的待处理数量，无需点开再收起", async t => {
+  const errors = [];
+  const dot = await openView(t, "capsule-dot", "light", errors, [{ id: "restored", status: "pending" }]);
+  assert.equal(await dot.locator(".dot-badge").textContent(), "1");
+  assert.deepEqual(await dot.evaluate(() => window.mock.writes), []);
+  assert.deepEqual(errors, []);
+});
+
+test("主动展开按通知的卡片编号定位，前一张过时不改变答复对象", async t => {
+  const errors = [];
+  const page = await openView(t, "capsule-panel", "light", errors);
+  await page.getByText("队列 0/3").waitFor();
+  await page.evaluate(async () => {
+    const { mock } = window;
+    mock.queue = ["older", "tip", "urgent"].map(id => ({
+      id, type: id === "urgent" ? "review" : "tips", status: "pending", text: id, refFiles: [],
+      severity: id === "urgent" ? "P0" : "info", projectPath: mock.stats.codexProject,
+    }));
+    await mock.fire("card:new");
+    await mock.fire("panel:show", { mode: "active", cardId: "urgent" });
+  });
+  const text = page.locator(".card-text");
+  assert.equal(await text.textContent(), "urgent");
+  await page.getByRole("button", { name: "自定义…" }).click();
+  await page.getByLabel("自定义反馈").fill("只针对紧急审查");
+  await page.evaluate(async () => {
+    const { mock } = window;
+    mock.queue.shift();
+    mock.queue.push({ ...mock.queue[0], id: "extra", text: "extra" });
+    await mock.fire("card:updated");
+    await mock.fire("panel:show", { mode: "active", cardId: "extra" });
+  });
+  assert.equal(await text.textContent(), "urgent");
+  assert.equal(await page.getByLabel("自定义反馈").inputValue(), "只针对紧急审查");
+  await page.getByRole("button", { name: "提交", exact: true }).click();
+  await page.waitForFunction(() => window.mock.writes.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), [
+    ["queue_answer", { cardId: "urgent", answer: "自定义: 只针对紧急审查" }],
+  ]);
+  await page.evaluate(() => window.mock.fire("panel:show", { mode: "active", cardId: "gone" }));
+  await page.locator(".queue-item").first().waitFor();
+  assert.equal(await text.count(), 0);
+  assert.equal(await page.getByRole("button", { name: "不满意" }).count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test("主动展开期间刷新乱序，变更卡选择、翻页和已读仍归属于原卡", async t => {
+  const errors = [];
+  const page = await openView(t, "capsule-panel", "light", errors);
+  await page.getByText("队列 0/3").waitFor();
+  await page.evaluate(async () => {
+    const { mock, __TAURI_INTERNALS__: bridge } = window, prior = bridge.invoke;
+    const card = { type: "tips", status: "pending", refFiles: [], projectPath: mock.stats.codexProject, severity: "info" };
+    mock.queue = [{ ...card, id: "a", text: "第一张" }, { ...card, id: "b", text: "要看的变更", review: mock.review },
+      { ...card, id: "c", text: "第三张" }];
+    let release;
+    bridge.invoke = (cmd, args) => cmd === "stats_info" ? new Promise(r => { release = r; }) : prior(cmd, args);
+    const slow = mock.fire("panel:show", { mode: "active", cardId: "a" });
+    bridge.invoke = prior;
+    await mock.fire("panel:show", { mode: "active", cardId: "b" });
+    release(mock.stats);
+    await slow;
+  });
+  await page.getByRole("button", { name: "下一项变化" }).click();
+  await page.getByText("更新依赖 Vue").waitFor();
+  await page.evaluate(() => { window.mock.queue.shift(); return window.mock.fire("card:dismissed"); });
+  await page.getByText("更新依赖 Vue").waitFor();
+  await page.getByRole("button", { name: "已读", exact: true }).click();
+  await page.getByText("队列 1/3").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), [["queue_mark_read", { cardId: "b" }]]);
+  assert.deepEqual(await page.evaluate(() => window.mock.queue.map(c => c.id)), ["c"]);
+  assert.deepEqual(errors, []);
+});
+
+test("主动展开先于最新队列回包时仍按编号选卡，目标退场后不能把草稿交给相邻卡", async t => {
+  const errors = [];
+  const old = { id: "old", text: "旧问题", type: "awareness", status: "pending", severity: "info", refFiles: [] };
+  const page = await openView(t, "capsule-panel", "light", errors, [old]);
+  await page.getByText("队列 1/3").waitFor();
+  await page.evaluate(async () => {
+    const { mock, __TAURI_INTERNALS__: bridge } = window, prior = bridge.invoke;
+    const reads = [];
+    bridge.invoke = (cmd, args) => cmd === "queue_listen" ? new Promise(r => reads.push(r)) : prior(cmd, args);
+    const show = mock.fire("panel:show", { mode: "active", cardId: "new" });
+    const update = mock.fire("card:new");
+    bridge.invoke = prior;
+    reads[0](mock.queue);
+    await show;
+    mock.queue.push({ ...mock.queue[0], id: "new", text: "新问题" });
+    reads[1](mock.queue);
+    await update;
+  });
+  assert.equal(await page.locator(".card-text").textContent(), "新问题");
+  await page.getByLabel("你的回答").fill("只针对新问题");
+  await page.evaluate(() => { window.mock.queue.pop(); return window.mock.fire("card:dismissed"); });
+  await page.locator(".queue-item").click();
+  assert.equal(await page.getByLabel("你的回答").inputValue(), "");
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), []);
   assert.deepEqual(errors, []);
 });
 
