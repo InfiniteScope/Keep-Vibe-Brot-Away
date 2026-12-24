@@ -1,5 +1,38 @@
 use super::*;
 
+#[test]
+fn previous_clients_version_queries_are_not_evidence_of_running_tests() {
+    let mut s = snapshot();
+    let mut execution = unit(1, 0);
+    execution.tests[0].name = "node --test -v".into();
+    execution.executions[0].command = "node --test -v".into();
+    let mut legacy = unit(2, 0);
+    legacy.tests[0].name = "$ node --test -v".into();
+    legacy.executions.clear();
+    let mut real = unit(3, 0);
+    real.tests[0].name = "cargo test -v".into();
+    real.executions[0].command = "cargo test -v".into();
+    s.work_units.extend([execution, legacy, real]);
+    let view = s.handoff(Period::Checkpoint, true, true, NOW + 4);
+    assert_eq!(view["passed"].as_array().unwrap().len(), 1);
+    assert_eq!(view["passed"][0]["label"], "Rust 测试");
+    assert_eq!(s.work_units[0].tests[0].status, TestStatus::Passed, "preserve the original record");
+}
+
+#[test]
+fn a_stored_summary_cannot_close_a_failure_against_its_own_evidence() {
+    for (source, code) in [("transcript", Some(1)), ("unknown", Some(0)), ("adapter", None)] {
+        let mut s = snapshot();
+        let mut inconsistent = unit(2, 0);
+        inconsistent.executions[0].result_source = source.into();
+        inconsistent.executions[0].exit_code = code;
+        s.work_units.extend([unit(1, 1), inconsistent]);
+        let view = s.handoff(Period::Checkpoint, true, true, NOW + 3);
+        assert_eq!(view["passed"], json!([]), "{source} {code:?}");
+        assert_eq!(view["pending"].as_array().unwrap().len(), 1);
+    }
+}
+
 const DAY: i64 = 86_400;
 
 #[test]

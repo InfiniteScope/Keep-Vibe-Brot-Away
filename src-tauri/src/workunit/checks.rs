@@ -252,6 +252,17 @@ impl WorkUnit {
         let mut latest = BTreeMap::<CheckKey, CheckOutcome>::new();
         for test in self.tests.iter().filter(|t| !t.evidence.is_empty() && events.get(&t.evidence) == Some(&1)) {
             let execution = executions.get(&test.evidence).copied();
+            // Retained turns may come from an older classifier. Never use a
+            // summary to overrule its original evidence or upgrade an unknown.
+            if matches!(test.status, TestStatus::Passed | TestStatus::Failed) {
+                let supported = match execution {
+                    Some(e) => evidence_status(&e.command, &e.result_source, e.exit_code) == test.status,
+                    None => !inspection_only(test.name.strip_prefix("$ ").unwrap_or(&test.name)),
+                };
+                if !supported {
+                    continue;
+                }
+            }
             let key = CheckKey::new(test, execution, anonymous, &self.id);
             let ended_at = execution
                 .and_then(|e| ((1..=self.end_at).contains(&e.ended_at) && (0..=e.ended_at).contains(&e.started_at)).then_some(e.ended_at));

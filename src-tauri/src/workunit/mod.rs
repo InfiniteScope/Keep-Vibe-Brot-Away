@@ -178,11 +178,15 @@ fn extract_executions(events: &[NormalizedEvent]) -> Vec<ExecutionRecord> {
     records
 }
 
-fn evidence_status(exec: &crate::events::ExecutionEvidence) -> TestStatus {
-    if !crate::events::RELIABLE_RESULT_SOURCES.contains(&exec.result_source.as_str()) {
+fn evidence_status(command: &str, source: &str, exit: Option<i32>) -> TestStatus {
+    // Truncation can land on spaces before an unseen shell operator.
+    if !crate::events::RELIABLE_RESULT_SOURCES.contains(&source)
+        || command.chars().count() >= crate::events::MAX_COMMAND_CHARS
+        || standalone(command.trim()).is_none()
+    {
         return TestStatus::Unknown;
     }
-    match exec.exit_code {
+    match exit {
         Some(0) => TestStatus::Passed,
         Some(_) => TestStatus::Failed,
         None => TestStatus::Unknown,
@@ -199,10 +203,7 @@ fn extract_tests(events: &[NormalizedEvent]) -> Vec<TestResult> {
             if !seen.insert(id) {
                 continue;
             }
-            let cmd = exec.command.trim();
-            // Truncation can land on spaces before an unseen shell operator.
-            let trusted = exec.command.chars().count() < crate::events::MAX_COMMAND_CHARS && standalone(cmd).is_some();
-            (cmd, if trusted { evidence_status(exec) } else { TestStatus::Unknown })
+            (exec.command.trim(), evidence_status(&exec.command, &exec.result_source, exec.exit_code))
         } else {
             (event.excerpt.intent.trim(), check_status(event))
         };

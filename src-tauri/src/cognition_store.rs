@@ -520,6 +520,7 @@ mod tests {
             event_id: "event-1".into(),
             command: "npm test".into(),
             cwd: "C:/repo/web".into(),
+            result_source: "adapter".into(),
             exit_code: Some(1),
             ..Default::default()
         });
