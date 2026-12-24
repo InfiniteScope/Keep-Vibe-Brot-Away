@@ -6,6 +6,7 @@ use chrono::{Duration, Utc};
 use model::{Time, Topic, Verification};
 
 mod android;
+mod integrity;
 pub(super) mod mobile;
 mod reader;
 mod scoped;

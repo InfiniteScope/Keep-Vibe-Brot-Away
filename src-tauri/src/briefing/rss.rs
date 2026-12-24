@@ -17,7 +17,7 @@ pub(super) const ADDRESS: &str = "127.0.0.1:17864";
 const KEEP: usize = 50;
 const WEBSITE: &str = "https://github.com/InfiniteScope/Keep-Vibe-Brot-Away";
 
-records! { derive(Copy, Default, PartialEq, Eq) pub(super) enum Kind { #[default] Basic, Link, Selected } }
+records! { derive(Copy, Default, PartialEq, Eq, Hash) pub(super) enum Kind { #[default] Basic, Link, Selected } }
 
 impl Kind {
     queries! { basic(&self) -> bool = *self == Self::Basic; }
@@ -51,7 +51,9 @@ impl Feed {
     queries! {
         pub new() -> Self = Self { id: super::nonce(), credentials: vec![], published: vec![] };
         pub valid(&self) -> bool =
-            hex(&self.id, 32) && (1..=16).contains(&self.credentials.len()) && self.credentials.iter().all(|c| hex(&c.id, 32));
+            hex(&self.id, 32) && (1..=16).contains(&self.credentials.len()) && self.credentials.iter().all(|c| hex(&c.id, 32))
+                && self.credentials.iter().map(|c| &c.id).all_unique()
+                && self.credentials.iter().map(|c| (c.kind, &c.digest)).all_unique();
     }
 
     pub fn issue(&mut self, now: Time, issue: Issue) -> Result<Issued> {

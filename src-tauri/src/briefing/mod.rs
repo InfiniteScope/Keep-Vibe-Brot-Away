@@ -75,21 +75,35 @@ impl Book {
         Self { version: 1, key: key.into(), preferences, ..Default::default() }
     }
 
-    fn valid(&self, key: &str) -> bool {
+    fn valid_items(&self, key: &str) -> bool {
         let project = format!("proj_{key}");
-        let valid_id = |id: &str| match id.split_once("-c") {
-            Some((id, n)) => hex(id, 24) && n.parse::<u32>().is_ok() && n.bytes().all(|b| b.is_ascii_digit()),
-            None => hex(id, 24),
-        };
-        let belongs = |i: &BriefItem| i.project_id == project && (1..u32::MAX).contains(&i.revision);
-        let entries = || self.items.iter().all(|i| belongs(i) && i.brief_id.strip_prefix("brief-").is_some_and(valid_id));
+        let mut originals = HashMap::new();
+        for item in &self.items {
+            return_if!(item.project_id != project || !(1..u32::MAX).contains(&item.revision), false);
+            if item.correction_of.is_none() {
+                return_if!(!item.brief_id.strip_prefix("brief-").is_some_and(|id| hex(id, 24)), false);
+                return_if!(originals.insert(&item.brief_id, item.revision).is_some(), false);
+            }
+        }
+        // Rebuild keeps one notice per original. Its GUID retains the revision
+        // that first issued it, even when the original is subsequently edited.
+        for item in &self.items {
+            let Some(parent) = &item.correction_of else { continue };
+            let Some(current) = originals.remove(parent) else { return false };
+            let Some((id, n)) = item.brief_id.rsplit_once("-c") else { return false };
+            return_if!(id != parent || n.starts_with(['0', '+']) || !n.parse::<u32>().is_ok_and(|v| (2..=current).contains(&v)), false);
+        }
+        true
+    }
+
+    fn valid(&self, key: &str) -> bool {
         let identity = self.version == 1 && self.key == key && self.preferences.validate().is_ok();
         let feeds = || self.rss.as_ref().is_none_or(rss::Feed::valid) && self.pages.as_ref().is_none_or(pages::Channel::valid);
         identity
             && feeds()
             && self.qq.as_ref().is_none_or(qq::Channel::valid)
             && self.vault.as_ref().is_none_or(|v| v.target.validate() && hex(&v.generation, 32))
-            && entries()
+            && self.valid_items(key)
     }
 
     queries! {
