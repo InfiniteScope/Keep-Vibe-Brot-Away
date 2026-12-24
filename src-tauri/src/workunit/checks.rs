@@ -59,12 +59,44 @@ fn go_switch(arg: &str, name: &str) -> bool {
     key == name && (value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("t"))
 }
 
+// TypeScript accepts either dash prefix, folds case and allows a later
+// explicit false to cancel an earlier Boolean option, including its alias.
+fn tsc_mode(flag: &str) -> Option<&'static str> {
+    let name = flag.strip_prefix("--").or_else(|| flag.strip_prefix('-'))?;
+    match name {
+        "h" | "H" | "?" => Some("help"),
+        "v" | "V" => Some("version"),
+        _ => ["help", "version", "all", "init", "showConfig", "listFilesOnly", "noCheck"].into_iter().find(|f| f.eq_ignore_ascii_case(name)),
+    }
+}
+
+fn unittest_help(flag: &str) -> bool {
+    // Only skip switches that take no argument. In -vkh, h is a filter.
+    matches!(flag, "--h" | "--he" | "--hel")
+        || flag.strip_prefix('-').is_some_and(|s| s.trim_start_matches(['v', 'q', 'f', 'c', 'b']).starts_with('h'))
+}
+
 pub(super) fn inspection_only(cmd: &str) -> bool {
     let mut words = arguments(cmd).peekable();
     let tool = words.next().unwrap_or_default();
+    let unittest = tool == "python" && matches!(test_class(cmd), Some(Class::Python));
+    let mut tsc_modes = BTreeSet::new();
     let mut forwarded = false;
     while let Some(arg) = words.next() {
+        if arg == "--" && (tool == "node" || unittest) {
+            break;
+        }
         let (flag, value) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        if tool == "tsc"
+            && let Some(mode) = tsc_mode(flag)
+        {
+            if words.peek() == Some(&"false") {
+                tsc_modes.remove(mode);
+            } else {
+                tsc_modes.insert(mode);
+            }
+            continue;
+        }
         if matches!(flag, "--help" | "-h" | "--version" | "--dry-run")
             || matches!(flag, "--list" | "--list-tests" | "--listTests" | "--collect-only" | "--collectonly" | "--co")
         {
@@ -72,11 +104,8 @@ pub(super) fn inspection_only(cmd: &str) -> bool {
         }
         forwarded |= matches!(arg, "--" | "-args" | "--args");
         let skip = match tool {
-            "node" => matches!(flag, "-v" | "--v8-options"),
-            "tsc" => {
-                ["--showConfig", "--listFilesOnly", "--noCheck", "-v", "-?"].iter().any(|f| flag.eq_ignore_ascii_case(f))
-                    && words.peek() != Some(&"false")
-            }
+            "node" => matches!(flag, "-v" | "--v8-options" | "--v8_options" | "--completion-bash" | "--completion_bash"),
+            "python" if unittest => unittest_help(flag),
             "go" => matches!(flag, "-list" | "-test.list" | "--test.list") || !forwarded && go_switch(arg, "n"),
             "dotnet" => flag == "-t",
             "pytest" | "python" => matches!(flag, "--fixtures" | "--fixtures-per-test" | "--setup-only" | "--setup-plan"),
@@ -91,7 +120,7 @@ pub(super) fn inspection_only(cmd: &str) -> bool {
             return true;
         }
     }
-    false
+    !tsc_modes.is_empty()
 }
 
 fn test_class(cmd: &str) -> Option<Class> {

@@ -689,9 +689,25 @@ mod tests {
     fn non_running_tool_modes_never_verify_a_test_or_a_build() {
         for cmd in [
             "node --test -v",
+            "node --test --completion-bash",
+            "node --test '--completion_bash'",
+            "node --test --v8_options",
+            "python -m unittest -vh",
+            "python -m unittest -qfh",
+            "python -m unittest discover -bhv",
+            "python -m unittest --he",
             "tsc --noEmit --showConfig",
             "tsc --noEmit --listFilesOnly",
             "tsc --noEmit --noCheck",
+            "tsc --noEmit --all",
+            "tsc --noEmit --init",
+            "tsc --noEmit --HELP",
+            "tsc --noEmit --VERSION",
+            "tsc --noEmit -listFilesOnly",
+            "tsc --noEmit --H",
+            "tsc --noEmit -V",
+            "tsc --noEmit --all false --showConfig",
+            "tsc --noEmit --help --all false",
             "gradle test -m",
             "./gradlew test --test-dry-run",
             "gradlew.bat test -x test",
@@ -725,15 +741,26 @@ mod tests {
             ("go test -args -c", Check::Test),
             ("go test ./... -c=false", Check::Test),
             ("node --test --test-name-pattern '-v example'", Check::Test),
+            ("node --test -- --completion-bash", Check::Test),
+            ("node --test --test-name-pattern=--completion-bash", Check::Test),
+            ("python -m unittest -vkh", Check::Test),
+            ("python -m unittest -khelp", Check::Test),
+            ("python -m unittest -- -vh", Check::Test),
             ("pytest -v -m smoke", Check::Test),
             ("python -m pytest -m integration", Check::Test),
             ("mvn test -DskipTests=false", Check::Test),
             ("./gradlew test -x lint", Check::Test),
             ("tsc --noEmit --listFiles", Check::Types),
+            ("tsc --noEmit --init false", Check::Types),
+            ("tsc --noEmit --help false", Check::Types),
+            ("tsc --noEmit --all false --version false", Check::Types),
+            ("tsc --noEmit --noCheck --nocheck false", Check::Types),
+            ("tsc --noEmit --help -H false", Check::Types),
+            ("tsc --noEmit --listFilesOnly --listFilesOnly false", Check::Types),
         ] {
             let e = exec_event("exec", "a", 9, cmd, "one", Some(0), "adapter");
             assert_eq!(check(cmd).map(|(_, k)| k), Some(kind), "{cmd}");
-            assert_eq!(extract_tests(&[e])[0].status, TestStatus::Passed, "{cmd}");
+            assert_eq!(extract_tests(&[e]).first().map(|t| t.status), Some(TestStatus::Passed), "{cmd}");
         }
         let events = VecDeque::from([
             exec_event("a", "a", 8, "npm  run\ttest", "one", Some(1), "adapter"),
@@ -741,6 +768,20 @@ mod tests {
             event("end", "turn.ended", "a", 10, "done"),
         ]);
         assert_eq!(aggregate_at_boundary(&events, "end").unwrap().work_unit.checks().count(), 2);
+    }
+
+    #[test]
+    fn older_print_only_results_cannot_reappear_during_replay() {
+        for cmd in ["node --test --completion-bash", "python -m unittest -vh", "tsc --noEmit --all"] {
+            let hook = event("hook", "tool.completed", "a", 9, cmd);
+            for e in [hook, exec_event("exec", "a", 9, cmd, "one", Some(0), "adapter")] {
+                let test = TestResult { name: cmd.into(), status: TestStatus::Passed, evidence: e.id.clone() };
+                let end = event("end", "turn.ended", "a", 10, "done");
+                let mut u = aggregate_at_boundary(&VecDeque::from([e, end]), "end").unwrap().work_unit;
+                u.tests = vec![test];
+                assert_eq!(u.checks().count(), 0, "{cmd}");
+            }
+        }
     }
 
     #[test]

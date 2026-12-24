@@ -54,7 +54,7 @@ pub struct ExecutionEvidence {
     pub output_excerpt: String,
 }
 
-records! { derive(Debug, Default)
+records! { derive(Debug, Default, PartialEq, Eq)
     #[serde(default)] pub struct Excerpt {
         pub files: Vec<String>, pub diff_head: String, pub intent: String,
         pub has_error_path: bool, pub has_api_call: bool, pub todo_or_fixme: bool, pub line_delta: i64,
@@ -79,6 +79,9 @@ impl NormalizedEvent {
         pub(crate) session(&self) -> String =
             if self.session_id.is_empty() { format!("emitter:{}", self.emitter) } else { self.session_id.clone() };
         pub(crate) activity_key(&self) -> String = session_key(&self.emitter, &self.session());
+        legacy_shell_result(&self) -> bool =
+            self.event_type == "tool.completed" && self.execution.is_none() && self.excerpt.exit_code.is_some()
+                && matches!(self.tool_name.as_str(), "bash" | "powershell");
     }
 
     /// 校验 + 截断清洗(容错:适配器可能传脏数据)
@@ -165,16 +168,20 @@ fn fingerprint(seed: String, code: Option<i32>) -> String {
     short_id(if let Some(c) = code { format!("{seed}|exit:{c}") } else { seed }, 16)
 }
 
-/// **emitter 无关**的内容指纹:project|eventType|tool|intent|文件名|事件秒。
+/// 普通事件的内容指纹:project|eventType|tool|intent|文件名|事件秒。
 /// 刻意不含 id / emitter / diff 正文，但包含规范化 Agent 家族与 session：同一
 /// Claude 会话的 bridge/hook/watcher 仍可合并，不同 Agent 或并发会话不会互相
 /// 吞掉工具与测试证据。session 缺失时只能退化到 Agent 家族；边界再使用精确
 /// emitter，避免两个无 session 的适配器互相吞掉收口信号。
 /// 文件名只取 basename,避免一边给绝对路径、一边给相对路径。
+/// 有退出码的旧命令通知须匹配完整的归一化事件，避免吞掉同秒复查。
 pub fn content_fingerprint(e: &NormalizedEvent) -> String {
     // Local Codex records carry a stable id per session/turn/phase. Two short
     // turns with empty excerpts can legitimately end within the same second.
     return_if!(e.emitter == crate::codex::EMITTER, format!("codex-local:{}", e.id));
+    // Older shell hooks have no execution ID. Preserve distinct same-second
+    // retries and require the entire normalized notification to match.
+    return_if!(e.legacy_shell_result(), short_id(serde_json::to_vec(e).unwrap(), 16));
     let NormalizedEvent { project_path, event_type, tool_name, emitter, ts, session_id, excerpt, .. } = e;
     let (files, family) = (excerpt.files.iter().map(|f| base_name(f)).sorted_unstable().dedup().join(","), agent_family(emitter));
     let identity = if session_id.is_empty() { family.to_owned() } else { format!("{family}|{session_id}") };
@@ -228,7 +235,9 @@ fn replayed(live: &ProjectLive, ev: &NormalizedEvent) -> bool {
         || (matches!(ev.emitter.as_str(), "qoder-hook" | "opencode-plugin") && ev.event_type == "turn.ended");
     let execution = ev.execution.as_ref().filter(|e| ev.event_type == "tool.completed" && !e.id.is_empty());
     if !boundary && execution.is_none() {
-        return false;
+        // A WorkUnit retains only a summary, so a reused wrapper ID alone
+        // cannot establish a legacy replay after the raw event has rotated.
+        return ev.legacy_shell_result() && live.events.contains(ev);
     }
     let session = ev.activity_key();
     live.events.iter().rev().any(|e| {
@@ -403,6 +412,85 @@ mod tests {
         assert_eq!(content_fingerprint(&stop), content_fingerprint(&retry));
         retry.session_id = "other".into();
         assert_ne!(content_fingerprint(&stop), content_fingerprint(&retry));
+    }
+
+    // Feed the wire representation through the same two deduplication checks
+    // as ingest, closing each turn synchronously without a desktop runtime.
+    fn receive(live: &mut ProjectLive, recent: &mut VecDeque<(i64, String)>, wire: Value) -> bool {
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let e = serde_json::from_slice::<NormalizedEvent>(&bytes).unwrap().sanitize().unwrap();
+        if replayed(live, &e) || seen_or_record(recent, e.ts, &content_fingerprint(&e)) {
+            return false;
+        }
+        recovery::append(live, e.clone());
+        if workunit::is_completion_boundary(&e) {
+            let turn = recovery::aggregate(live, &e.id).unwrap();
+            assert!(live.record(&turn.work_unit, &[]));
+        }
+        true
+    }
+
+    fn shell(id: &str, ts: i64, code: i32) -> Value {
+        json!({"schema":SCHEMA,"emitter":"qoder-hook","sessionId":"s","projectPath":"C:/repo/app",
+            "eventType":"tool.completed","toolName":"bash","id":id,"ts":ts,
+            "excerpt":{"intent":"npm test","exitCode":code}})
+    }
+
+    fn stop(id: &str, ts: i64) -> Value {
+        json!({"schema":SCHEMA,"emitter":"qoder-hook","sessionId":"s","projectPath":"C:/repo/app",
+            "eventType":"turn.ended","toolName":"Stop","id":id,"ts":ts})
+    }
+
+    #[test]
+    fn a_legacy_shell_replay_after_the_short_window_cannot_clear_a_later_failure() {
+        let (mut live, mut recent) = (ProjectLive::default(), VecDeque::new());
+        let key = project_key("C:/repo/app");
+        let original = shell("a", 1000, 0);
+        for msg in [original.clone(), stop("one", 1001), shell("b", 1010, 1), stop("two", 1011)] {
+            assert!(receive(&mut live, &mut recent, msg));
+        }
+        assert_eq!(live.snapshot(&key).unresolved().groups.len(), 1);
+        let accepted = receive(&mut live, &mut recent, original);
+        assert!(receive(&mut live, &mut recent, stop("three", 1012)));
+        assert_eq!(live.snapshot(&key).unresolved().groups.len(), 1);
+        assert!(!accepted);
+        // Reusing a wrapper ID at a different time is a real retry.
+        assert!(receive(&mut live, &mut recent, shell("a", 1013, 0)));
+        assert!(receive(&mut live, &mut recent, stop("four", 1014)));
+        assert!(live.snapshot(&key).unresolved().groups.is_empty());
+    }
+
+    #[test]
+    fn powershell_replay_requires_the_whole_normalized_event() {
+        let (mut live, mut recent) = (ProjectLive::default(), VecDeque::new());
+        let mut first = shell("shared", 1000, 0);
+        first["toolName"] = json!("powershell");
+        first["excerpt"]["files"] = json!(["web/test.js"]);
+        let mut other = first.clone();
+        other["excerpt"]["files"] = json!(["api/test.js"]);
+        assert!(receive(&mut live, &mut recent, first.clone()));
+        assert!(receive(&mut live, &mut recent, other));
+        recent.clear();
+        assert!(!receive(&mut live, &mut recent, first));
+    }
+
+    #[test]
+    fn distinct_same_second_shell_runs_and_scoped_checks_stay_independent() {
+        let (mut live, mut recent) = (ProjectLive::default(), VecDeque::new());
+        let key = project_key("C:/repo/app");
+        for (id, boundary, code) in [("a", "one", 0), ("a", "two", 1), ("b", "three", 0)] {
+            assert!(receive(&mut live, &mut recent, shell(id, 1000, code)), "{boundary}");
+            assert!(receive(&mut live, &mut recent, stop(boundary, 1000)));
+            assert_eq!(live.snapshot(&key).unresolved().groups.is_empty(), code == 0);
+        }
+        for (id, cwd, code, pending) in [("c", "web", 1, 1), ("d", "api", 0, 1), ("e", "web", 0, 0)] {
+            let mut call = shell("a", 1000, code);
+            call["execution"] =
+                json!({"id":id,"cwd":format!("C:/repo/app/{cwd}"),"command":"npm test","resultSource":"adapter","exitCode":code});
+            assert!(receive(&mut live, &mut recent, call));
+            assert!(receive(&mut live, &mut recent, stop(id, 1000)));
+            assert_eq!(live.snapshot(&key).unresolved().groups.len(), pending);
+        }
     }
 
     #[test]
