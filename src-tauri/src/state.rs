@@ -145,7 +145,10 @@ macro_rules! metrics {
         impl Core {
             fn stats_info(&$core) -> StatsInfo {
                 let (s, $last) = (&$core.stats, $core.active().and_then(|p| p.events.back()));
-                let total = StatsTotals { $($day: s.$total,)+ answer_rate: answer_rate(s.total_answers, s.total_cards_created) };
+                // Persisted totals contain only closed days. Add today's
+                // counters in the view without changing the rollover data.
+                let mut total = StatsTotals { $($day: s.$total.saturating_add(s.$day),)+ answer_rate: 0.0 };
+                total.answer_rate = answer_rate(total.answers, total.cards_created);
                 StatsInfo { $($field: $value,)+ $($day: s.$day,)+ today_answer_rate: answer_rate(s.answers, s.cards_created), total }
             }
         }
@@ -541,6 +544,7 @@ mod tests {
         };
         let today = serde_json::to_value(core.stats_info()).unwrap();
         assert_eq!(today["todayAnswerRate"], 80.0);
+        assert_eq!(today["total"]["answerRate"], 80.0);
         assert!(core.stats.roll_to_today());
         assert!(!core.stats.roll_to_today());
         let rolled = serde_json::to_value(core.stats_info()).unwrap();
@@ -550,9 +554,39 @@ mod tests {
         assert_eq!(rolled["total"]["answerRate"], 80.0);
         for key in ["cardsCreated", "answers", "unsatisfied", "cardsLlm", "cardsTemplate", "cardsEvidence"] {
             assert_eq!(rolled[key], 0);
+            assert_eq!(today["total"][key], today[key]);
             assert_eq!(rolled["total"][key], today[key]);
             let disk_key = format!("total{}{}", key[..1].to_ascii_uppercase(), &key[1..]);
             assert_eq!(on_disk[disk_key], today[key]);
+        }
+    }
+
+    #[test]
+    fn cumulative_stats_include_today_once_without_averaging_daily_rates() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let stats = Stats {
+            cards_created: 4,
+            answers: 3,
+            cards_llm: 1,
+            cards_evidence: 3,
+            total_cards_created: 6,
+            total_answers: 2,
+            total_cards_llm: 2,
+            total_cards_template: 4,
+            ..Stats::today()
+        };
+        write_json(dir.join("stats.json"), &stats).unwrap();
+        for _ in 0..3 {
+            let (mut core, _) = load_persisted(dir).unwrap();
+            let info = core.stats_info();
+            assert_eq!((info.cards_created, info.answers, info.today_answer_rate), (4, 3, 75.0));
+            let total = info.total;
+            assert_eq!((total.cards_created, total.answers, total.answer_rate), (10, 5, 50.0));
+            assert_eq!((total.cards_llm, total.cards_evidence, total.cards_template), (3, 3, 4));
+            save_core_locked(dir, &mut core);
+            let saved: Stats = read_json(dir.join("stats.json")).unwrap();
+            assert_eq!((saved.total_cards_created, saved.total_answers), (6, 2));
         }
     }
 

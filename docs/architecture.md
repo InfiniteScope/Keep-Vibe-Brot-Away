@@ -265,7 +265,7 @@ Windows 默认数据目录为 `%APPDATA%\dev.kvba.app`：
 | `.kvba-resolution.json` | 发卡、回答与静默的短期恢复记录，含文件摘要、主题冷却值与计数，不含卡片正文、回答或路径 |
 | `batch.json` | 暂缓的分析请求与等待投递的已生成稿件，可能含项目路径、卡片正文和相对文件名 |
 | `<文件名>.invalid-<16位摘要>.json` | 重写损坏的设置、卡片记录、冷却、统计或暂存记录前，保留并核对原始字节。备份可能含回答和本机路径 |
-| `cooldown.json` / `budget.json` / `stats.json` | 节奏、预算与运行统计 |
+| `cooldown.json` / `budget.json` / `stats.json` | 节奏、预算与运行统计。磁盘分别保存今天和已结束日期的计数，设置页“累计”包含今天，回答率按合计次数计算 |
 | `decision-log.jsonl` | 旧门控决策日志，保留最近 200 条可读记录，磁盘追加到 400 行或 8 MiB 时整理。文件末尾缺少换行时，先按完整记录重写，单条损坏不影响其他行 |
 | `projects/<project-key>/events.log` | 最多 200 条归一化事件，合计不超过 8 MiB |
 | `projects/<project-key>/facts.json` | 兼容记忆层的项目事实 |
