@@ -86,6 +86,8 @@ struct Counts {
     granted: u64,
     rejected: u64,
     prompts: usize,
+    prompt_retries: usize,
+    prompt_waiters: usize,
     migrations: usize,
     checkpoints: std::collections::BTreeMap<String, usize>,
     interrupted: BTreeMap<&'static str, usize>,

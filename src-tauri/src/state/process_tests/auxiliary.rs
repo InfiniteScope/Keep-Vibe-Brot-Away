@@ -50,22 +50,108 @@ fn budget(phase: &str) {
     assert_clean(&dir);
 }
 
-fn prompt_lock(phase: &str) {
+fn assert_prompt_block(bytes: &[u8], prior: &[u8], id: usize, partial: bool) {
+    let block = bytes.strip_prefix(prior).expect("existing prompt bytes changed");
+    let header = block.strip_prefix(b"\n## ").unwrap().split(|b| *b == b'\n').next().unwrap();
+    let stamp = std::str::from_utf8(header).unwrap();
+    assert_eq!(stamp.len(), 19);
+    chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S").unwrap();
+    let expected = format!("\n## {stamp}\n{}\n", prompt(id));
+    if partial {
+        assert!(block.len().abs_diff(expected.len() / 2) <= 4, "expected half of the new block");
+        assert!(expected.as_bytes().starts_with(block));
+        // A valid prefix ending inside a UTF-8 character has no complete error length.
+        assert_eq!(std::str::from_utf8(block).unwrap_err().error_len(), None);
+    } else {
+        assert!(block == expected.as_bytes(), "incomplete or extra prompt bytes");
+    }
+}
+
+fn staged_prompt(parent: &Path, linked: bool) -> Vec<u8> {
+    use cap_fs_ext::MetadataExt;
+    let entries = fs::read_dir(parent)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|s| !matches!(s.as_str(), ".next-prompt.lock" | "next-prompt.md"))
+        .collect_vec();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let name = &entries[0];
+    let id = name.strip_prefix(".next-prompt.").unwrap().strip_suffix(".tmp").unwrap();
+    assert!(id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    let dir = project::open(parent).unwrap();
+    let staged = project::file(&dir, name).unwrap().metadata().unwrap();
+    if linked {
+        let published = project::file(&dir, "next-prompt.md").unwrap().metadata().unwrap();
+        assert_eq!((staged.nlink(), published.nlink()), (2, 2));
+        assert_eq!((staged.dev(), staged.ino()), (published.dev(), published.ino()));
+    } else {
+        assert_eq!(staged.nlink(), 1);
+    }
+    fs::read(parent.join(name)).unwrap()
+}
+
+fn prompt_lock(phase: &str, existing: bool) {
     let mut lab = Lab::new();
     let path = lab.profile().join(".kvba/next-prompt.md");
     fs::create_dir(path.parent().unwrap()).unwrap();
-    fs::write(&path, b"prior\n").unwrap();
-    let interrupted = lab.one(Action::Prompt, Some(("next-prompt.md", phase)));
+    let prior = "旧稿\r\n未换行".as_bytes();
+    if existing {
+        fs::write(&path, prior).unwrap();
+    }
+    let mut interrupted = lab.one(Action::Prompt, Some(("next-prompt.md", phase)));
     let first = interrupted.id;
+    let contested = existing && matches!(phase, "partial" | "staged");
+    let waiter = contested.then(|| {
+        assert!(interrupted.wait(Some(PAUSED)), "writer did not reach {phase}");
+        // Only a real WouldBlock can pause the second writer here. Keep it
+        // behind the pipe barrier until we inspect the crash residue.
+        let mut worker = lab.one(Action::Prompt, Some(("next-prompt.md", "contended")));
+        assert!(worker.wait(Some(PAUSED)), "second writer did not contend at {phase}");
+        worker
+    });
     interrupted.kill_paused();
-    let next = lab.one(Action::Prompt, None);
+    // The generic profile reader rejects aliases. Here both hard links
+    // are intentional and their identity is verified by staged_prompt.
+    let published = if phase == "linked" { Some(fs::read(&path).unwrap()) } else { store::read_bytes(&path).unwrap() };
+    let prefix = if existing { prior } else { b"" };
+    if matches!(phase, "flushed" | "linked") {
+        assert_prompt_block(published.as_deref().unwrap(), prefix, first, false);
+    } else {
+        let expected = existing.then_some(prior);
+        assert!(
+            published.as_deref() == expected,
+            "unexpected publication at {phase}: expected {:?} bytes, found {:?}",
+            expected.map(<[u8]>::len),
+            published.as_ref().map(Vec::len)
+        );
+    }
+    if matches!(phase, "partial" | "staged" | "linked") {
+        let staged = staged_prompt(path.parent().unwrap(), phase == "linked");
+        assert_prompt_block(&staged, prefix, first, phase == "partial");
+        if phase == "linked" {
+            assert!(published.as_deref() == Some(staged.as_slice()));
+        }
+    }
+
+    let next = if let Some(mut worker) = waiter {
+        worker.release();
+        worker
+    } else {
+        lab.one(Action::Prompt, None)
+    };
     let second = next.id;
     assert_eq!(next.finish(), "appended");
-    let text = fs::read_to_string(&path).unwrap();
-    assert!(text.starts_with("prior\n"));
-    assert_eq!(text.matches(&prompt(first)).count(), usize::from(phase == "flushed"));
-    assert_eq!(text.matches(&prompt(second)).count(), 1);
-    assert_clean(path.parent().unwrap());
+    assert_prompt_block(&fs::read(&path).unwrap(), published.as_deref().unwrap_or_default(), second, false);
+    let mut entries = fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect_vec();
+    entries.sort();
+    assert_eq!(entries, [".next-prompt.lock", "next-prompt.md"]);
+    COUNTS.with_borrow_mut(|counts| {
+        counts.prompt_retries += 1;
+        counts.prompt_waiters += usize::from(contested);
+    });
+    if contested {
+        println!("prompt contended phase={phase} owner=killed waiter=appended_once");
+    }
 }
 
 fn deferred_item() -> BatchItem {
@@ -258,9 +344,12 @@ pub(super) fn interrupt_writes() {
         settings_and_providers(phase);
         budget(phase);
     }
-    for phase in ["locked", "flushed"] {
-        prompt_lock(phase);
+    for phase in ["partial", "locked", "staged", "flushed"] {
+        for existing in [true, false] {
+            prompt_lock(phase, existing);
+        }
     }
+    prompt_lock("linked", false);
     interrupted_deferred();
     #[cfg(windows)]
     {

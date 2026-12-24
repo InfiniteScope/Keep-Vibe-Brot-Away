@@ -49,7 +49,16 @@ export function processProof(output, windows, rounds) {
   const writes = rounds === 1 ? 2 : 16;
   if (![1, 4].includes(rounds) || candidates !== races * 6 || winners !== races
       || prompts !== writes * 6 || granted !== writes * 12 + 1 || rejected !== writes * 12 - 1
-      || finished < candidates + prompts + 6 || migrations !== rounds * 2) return null;
+      || migrations !== rounds * 2) return null;
+
+  // Every interruption is followed by a successful append. Only initial
+  // publication has a hard-link boundary. The rest cover both file states.
+  const cuts = ["locked", "partial", "staged", "flushed"].map(phase => checkpoints["next-prompt.md/" + phase]);
+  const linked = checkpoints["next-prompt.md/linked"];
+  if (!cuts.every(n => n === 2 * rounds) || linked !== rounds
+      || interrupted.prompt !== cuts.reduce((sum, n) => sum + n, linked)
+      || counts.prompt_retries !== interrupted.prompt || counts.prompt_waiters !== 2 * rounds
+      || finished < candidates + prompts + 6 + interrupted.prompt) return null;
   for (const phase of ["synced", "replaced"]) {
     const backups = Object.entries(checkpoints)
       .filter(([name]) => /^cognition\.v2-[0-9a-f]{16}\.json\/(synced|replaced)$/.test(name) && name.endsWith("/" + phase))
@@ -59,7 +68,7 @@ export function processProof(output, windows, rounds) {
 
   const files = ["cognition.json", "queue.json", "history.json", "budget.json", ".kvba-resolution.json",
     "batch.json", "cooldown.json", "stats.json", "secrets.enc", "settings.json", "decision-log.jsonl"];
-  const minimum = { restart: 1, answer: 1, mute: 1, insert: 1, prompt: 2, provider: 2,
+  const minimum = { restart: 1, answer: 1, mute: 1, insert: 1, provider: 2,
     settings: 2, deferred: 1, budget: 2, "decision-log": 2, vault: 2 };
   if (windows) {
     files.push("events.log");
@@ -69,8 +78,7 @@ export function processProof(output, windows, rounds) {
     if (!(interrupted.snapshot >= 3 && checkpoints["cognition.json/linked"] === 1)
         || !Object.keys(checkpoints).some(key => /^settings\.invalid-[0-9a-f]{16}\.json\/linked$/.test(key))) return null;
   }
-  const extra = ["next-prompt.md/locked", "next-prompt.md/flushed", "queue.json/settled", "batch.json/delivered",
-    "vault-note.md/staged", "vault-note.md/linked"];
+  const extra = ["queue.json/settled", "batch.json/delivered", "vault-note.md/staged", "vault-note.md/linked"];
   return interrupted.snapshot >= 2
     && Object.entries(minimum).every(([id, min]) => interrupted[id] >= rounds * min)
     && files.every(file => ["synced", "replaced"].every(phase => checkpoints[file + "/" + phase] >= rounds))

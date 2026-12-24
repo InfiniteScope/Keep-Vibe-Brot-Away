@@ -1,8 +1,11 @@
 //! Shared I/O for project evidence, practice, facts and suggested fixes.
-use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::Path;
+
+mod prompt;
+pub use prompt::append_prompt;
 
 queries! { pub open(root: impl AsRef<Path>) -> io::Result<Dir> = Dir::open_ambient_dir(root, cap_std::ambient_authority()); }
 
@@ -37,39 +40,6 @@ pub fn subdir(dir: &Dir, name: &str) -> io::Result<Dir> {
         reject_if!(e.kind() != io::ErrorKind::AlreadyExists, e);
     }
     dir.open_dir_nofollow(name)
-}
-
-pub fn append_prompt(root: &str, prompt: &str) -> io::Result<()> {
-    use std::time::{Duration, Instant};
-
-    let (dir, mut opts) = (subdir(&open(root)?, ".kvba")?, OpenOptions::new());
-    // Windows cannot lock an append-only handle. Read access is for the lock
-    // only: never inspect, truncate or rewrite existing prompt contents.
-    opts.create(true).read(true).append(true).follow(FollowSymlinks::No);
-    let file = dir.open_with("next-prompt.md", &opts)?;
-    let info = file.metadata()?;
-    reject_if!(!info.is_file() || info.nlink() != 1, io::ErrorKind::PermissionDenied.into());
-    // Different desktop data directories can refer to the same checkout.
-    // Hold the destination lock across short writes and the final flush.
-    let file = file.into_std();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match file.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let mut file = File::from_std(file);
-    reject_if!(file.metadata()?.nlink() != 1, io::ErrorKind::PermissionDenied.into());
-    #[cfg(test)]
-    crate::state::process_tests::checkpoint(Path::new("next-prompt.md"), "locked");
-    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-    file.write_all(format!("\n## {stamp}\n{prompt}\n").as_bytes())?;
-    file.sync_all()?;
-    #[cfg(test)]
-    crate::state::process_tests::checkpoint(Path::new("next-prompt.md"), "flushed");
-    Ok(())
 }
 
 #[cfg(test)]
