@@ -34,18 +34,17 @@ pub(crate) fn load_versioned(dir: &Path) -> anyhow::Result<(Settings, Revision)>
 pub fn save_settings(dir: &Path, s: &Settings) -> anyhow::Result<()> {
     let writer = crate::state::lease::exclusive(dir)?;
     let (_, mut revision) = load_versioned(dir)?;
-    writer.verify_root()?;
-    write_settings(dir, s, &mut revision)
+    write_settings(dir, s, &mut revision, &writer)
 }
 
 /// Desktop updates share the profile lease and the core lock.
 pub(crate) fn save_profile(state: &AppState, s: &Settings) -> anyhow::Result<()> {
     let mut revision = state.settings_revision.lock();
-    state.lease.verify_root()?;
-    write_settings(&state.data_dir, s, &mut revision)
+    write_settings(&state.data_dir, s, &mut revision, &state.lease)
 }
 
-fn write_settings(dir: &Path, s: &Settings, revision: &mut Revision) -> anyhow::Result<()> {
+fn write_settings(dir: &Path, s: &Settings, revision: &mut Revision, writer: &crate::state::lease::Writer) -> anyhow::Result<()> {
+    writer.verify_root()?;
     let path = settings_path(dir);
     let original = store::read_bytes(&path)?;
     anyhow::ensure!(original.as_deref().map(blake3::hash) == revision.0, "设置已在外部更改，请检查设置文件后重启。");
@@ -53,10 +52,13 @@ fn write_settings(dir: &Path, s: &Settings, revision: &mut Revision) -> anyhow::
         && serde_json::from_slice::<Settings>(bytes).is_err()
     {
         let copy = dir.join(format!("settings.invalid-{}.json", short_id(bytes, 16)));
+        #[cfg(unix)]
+        store::finish_backup_link(&copy, bytes, writer)?;
         store::backup_checked(&copy, bytes)?;
         log::warn!("原设置文件无法解析，已在设置目录保留副本。");
     }
     let next = serde_json::to_vec_pretty(s)?;
+    writer.verify_root()?;
     anyhow::ensure!(store::read_bytes(&path)? == original, "本机设置已经变化，请重新加载。");
     store::write_atomic(&path, &next)?;
     revision.0 = Some(blake3::hash(&next));
@@ -116,7 +118,7 @@ mod tests {
         assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::WouldBlock);
         assert!(!backup.exists());
         assert_eq!(fs::read(settings_path(dir)).unwrap(), damaged);
-        write_settings(dir, &settings, &mut load_versioned(dir).unwrap().1).unwrap();
+        write_settings(dir, &settings, &mut load_versioned(dir).unwrap().1, &lock).unwrap();
         assert_eq!(fs::read(backup).unwrap(), damaged);
         assert!(save_settings(dir, &Settings::default()).is_err());
         assert!(load_settings(dir).unwrap().paused);
@@ -126,22 +128,64 @@ mod tests {
     }
 
     #[test]
+    fn standalone_backup_recovery_requires_the_exact_staging_pair_and_original_bytes() {
+        for case in ["published", "different", "other-name", "third-link"] {
+            let work = tempfile::tempdir().unwrap();
+            let dir = work.path();
+            let original = b"{bad";
+            let copied = if case == "different" { b"{new" } else { original };
+            let backup = dir.join(format!("settings.invalid-{}.json", short_id(original, 16)));
+            let staged = || dir.join(format!(".kvba.{}.tmp", uuid::Uuid::new_v4().simple()));
+            let temp = if case == "other-name" { dir.join("user.tmp") } else { staged() };
+            let unrelated = staged();
+            fs::write(settings_path(dir), original).unwrap();
+            fs::write(&temp, copied).unwrap();
+            fs::hard_link(&temp, &backup).unwrap();
+            fs::write(&unrelated, original).unwrap();
+            if case == "third-link" {
+                fs::hard_link(&temp, dir.join("third")).unwrap();
+            }
+            let settings = Settings { paused: true, ..Settings::default() };
+            let writer = crate::state::lease::exclusive(dir).unwrap();
+            assert!(save_settings(dir, &settings).is_err());
+            assert_eq!(fs::read(&temp).unwrap(), copied);
+            // Windows publishes by moving, so exercise the Unix recovery
+            // helper directly on the synthetic link pair under the lease.
+            #[cfg(windows)]
+            assert_eq!(store::finish_backup_link(&backup, original, &writer).is_err(), case == "different");
+            drop(writer);
+            let saved = save_settings(dir, &settings);
+            assert_eq!(saved.is_ok(), case == "published", "{case}: {saved:?}");
+            assert_eq!(fs::read(&unrelated).unwrap(), original);
+            assert_eq!(fs::read(&backup).unwrap(), copied);
+            if case == "published" {
+                assert!(!temp.exists());
+                assert!(load_settings(dir).unwrap().paused);
+            } else {
+                assert_eq!(fs::read(&temp).unwrap(), copied);
+                assert_eq!(fs::read(settings_path(dir)).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
     fn window_updates_do_not_replace_externally_changed_settings() {
         let work = tempfile::tempdir().unwrap();
         let dir = work.path();
+        let lock = crate::state::lease::exclusive(dir).unwrap();
         let (mut settings, mut version) = load_versioned(dir).unwrap();
         settings.dock_x = Some(123);
-        write_settings(dir, &settings, &mut version).unwrap();
+        write_settings(dir, &settings, &mut version, &lock).unwrap();
         settings.dock_x = Some(456);
-        write_settings(dir, &settings, &mut version).unwrap();
+        write_settings(dir, &settings, &mut version, &lock).unwrap();
         let file = settings_path(dir);
         for external in [br#"{"paused":true}"#.as_slice(), b"{"] {
             fs::write(&file, external).unwrap();
-            assert!(write_settings(dir, &settings, &mut version).is_err());
+            assert!(write_settings(dir, &settings, &mut version, &lock).is_err());
             assert_eq!(fs::read(&file).unwrap(), external);
         }
         fs::remove_file(&file).unwrap();
-        assert!(write_settings(dir, &settings, &mut version).is_err());
+        assert!(write_settings(dir, &settings, &mut version, &lock).is_err());
         assert!(!file.exists());
     }
 

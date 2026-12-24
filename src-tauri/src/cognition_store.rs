@@ -237,6 +237,12 @@ pub(crate) fn backup_checked(backup: &Path, original: &[u8]) -> StoreResult<()> 
     Ok(())
 }
 
+// Standalone writers do not own every staging file in the directory.
+#[cfg(any(unix, test))]
+pub(crate) fn finish_backup_link(backup: &Path, original: &[u8], writer: &Writer) -> StoreResult<()> {
+    interrupted::finish_link(backup, writer, |bytes| bytes == original).map_err(|e| CognitionStoreError::io("finish publication of", backup, e))
+}
+
 fn read_snapshot(dir: &Path, key: &str, migrate: Option<&Writer>) -> StoreResult<Option<CognitionSnapshot>> {
     let path = dir.join(COGNITION_FILE);
     let Some(original) = read_bytes(&path)? else { return Ok(None) };
@@ -274,7 +280,8 @@ fn current_snapshot(dir: &Path, key: &str, writer: &Writer) -> StoreResult<Optio
     verify_writer(dir, writer)?;
     let path = dir.join(COGNITION_FILE);
     #[cfg(unix)]
-    interrupted::finish_snapshot_link(dir, key, writer).map_err(|e| CognitionStoreError::io("finish publication of", &path, e))?;
+    interrupted::finish_link(&path, writer, |bytes| decode(&path, key, bytes).is_ok_and(|(version, _)| version == COGNITION_SCHEMA_VERSION))
+        .map_err(|e| CognitionStoreError::io("finish publication of", &path, e))?;
     let Some(bytes) = read_bytes(&path)? else { return Ok(None) };
     let (version, snapshot) = decode(&path, key, &bytes)?;
     reject_if!(version != COGNITION_SCHEMA_VERSION, CognitionStoreError::InvalidState { path });
@@ -414,6 +421,8 @@ fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
 #[cfg(not(windows))]
 fn publish_new_file(temp: &Path, target: &Path) -> io::Result<()> {
     fs::hard_link(temp, target)?;
+    #[cfg(all(test, unix))]
+    crate::state::process_tests::checkpoint(target, "linked");
     // The backup is committed. A leftover second name is safe to reap on
     // restart and must not prevent syncing the directory entry.
     let _ = fs::remove_file(temp);
