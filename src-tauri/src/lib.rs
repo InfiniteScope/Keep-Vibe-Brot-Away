@@ -144,7 +144,7 @@ mod prelude {
         project_state::ProjectState,
         queue::{self, Card, CooldownMap, MAX_PENDING},
         settings::{Settings, adjust, settings_get},
-        state::{App, AppState, BatchItem, Core, ProjectLive, emit, now_ts, project_key, push_recent, read_json, write_log},
+        state::{App, AppState, BatchItem, Core, ProjectLive, emit, now_ts, project_key, push_recent, read_json},
         windows, workflow,
         workunit::{self, ChangeScope, ChangeSet, Check, FileChange, QUIET, TestStatus, WorkUnit, WorkUnitMode, check, review},
     };

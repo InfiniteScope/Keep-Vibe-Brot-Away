@@ -30,6 +30,8 @@ records! { local #[derive(PartialEq)] pub struct LegacyArtifacts {
 
 queries! { in LegacyArtifacts;
     pub is_complete(&self) -> bool = self.work_units_present && self.insights_present;
+    pub(crate) validate(&self, dir: &Path, key: &str) -> StoreResult<()> =
+        validate_records(dir, key, &self.work_units, &self.insights);
     pub into_snapshot(self, project_key: impl Into<String>) -> CognitionSnapshot =
         CognitionSnapshot::new(project_key, self.work_units, self.insights);
 }
@@ -214,6 +216,24 @@ fn validate_snapshot(path: &Path, key: &str, s: &CognitionSnapshot) -> StoreResu
     reject_if!(s.schema_version != supported, UnsupportedSchema { path: path.into(), found: s.schema_version, supported });
     reject_if!(s.project_key != key, ProjectKeyMismatch { path: path.into(), expected: key.into(), found: s.project_key.clone() });
     reject_if!(s.snapshot_id.trim().is_empty() || !s.project.valid(key), InvalidState { path: path.into() });
+    // Before any compaction, every indexed turn must still be in the
+    // snapshot. A segment reset can leave older turns unindexed. Once a
+    // cursor exists a late turn can have been observed again after retirement.
+    let indexed = &s.project.timeline.unit_versions;
+    if s.project.cursor.is_none() && !indexed.is_empty() {
+        let ids = s.work_units.iter().map(|u| &u.id).collect::<HashSet<_>>();
+        reject_if!(indexed.keys().any(|id| !ids.contains(id)), InvalidState { path: path.into() });
+    }
+    validate_records(path, key, &s.work_units, &s.insights)
+}
+
+// A matching envelope cannot establish ownership of individual work units.
+// Check legacy pairs before import, too. A numeric JSON value can overflow an
+// f32 to infinity and then serialize as null, breaking the next startup.
+fn validate_records(path: &Path, key: &str, units: &[WorkUnit], insights: &[Insight]) -> StoreResult<()> {
+    if units.iter().any(|u| u.project_id.strip_prefix("proj_") != Some(key)) || insights.iter().any(|i| !i.confidence.is_finite()) {
+        return Err(CognitionStoreError::InvalidState { path: path.into() });
+    }
     Ok(())
 }
 
@@ -333,7 +353,101 @@ mod tests {
 
     fn snapshot(project_key: &str, suffix: &str) -> CognitionSnapshot {
         let work_unit_id = format!("wu_{suffix}");
-        CognitionSnapshot::new(project_key, vec![work_unit(&work_unit_id)], vec![insight(&format!("ins_{suffix}"), &work_unit_id)])
+        let unit = WorkUnit { project_id: format!("proj_{project_key}"), ..work_unit(&work_unit_id) };
+        CognitionSnapshot::new(project_key, vec![unit], vec![insight(&format!("ins_{suffix}"), &work_unit_id)])
+    }
+
+    #[test]
+    fn nested_foreign_work_units_block_snapshot_replacement_and_migration() {
+        let dir = TestDir::new();
+        let path = dir.path().join(COGNITION_FILE);
+        let mut value = serde_json::to_value(snapshot("project-a", "old")).unwrap();
+        value["workUnits"][0]["projectId"] = json!("proj_project-b");
+        for version in [3, 2, 1] {
+            value["schemaVersion"] = json!(version);
+            if version == 1 {
+                value.as_object_mut().unwrap().remove("project");
+            }
+            let bytes = serde_json::to_vec(&value).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(load(dir.path(), "project-a").is_err());
+            assert!(restore(dir.path(), "project-a").is_err());
+            assert!(save(dir.path(), "project-a", &snapshot("project-a", "new")).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn missing_indexed_turns_are_rejected_only_before_compaction() {
+        let dir = TestDir::new();
+        let path = dir.path().join(COGNITION_FILE);
+        let mut s = snapshot("project-a", "0000000000000001");
+        assert_eq!(s.project.timeline.unit_versions.len(), 1);
+        let good = s.work_units.pop().unwrap();
+        for version in [3, 2] {
+            s.schema_version = version;
+            let bytes = serde_json::to_vec(&s).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(restore(dir.path(), "project-a").is_err());
+            assert!(save(dir.path(), "project-a", &snapshot("project-a", "new")).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        s.schema_version = COGNITION_SCHEMA_VERSION;
+        let mut compacted = s.clone();
+        compacted.project.retire(&good);
+        compacted.project.timeline.observe(&good, 1);
+        assert!(compacted.project.cursor.is_some());
+        fs::write(&path, serde_json::to_vec(&compacted).unwrap()).unwrap();
+        assert_eq!(load(dir.path(), "project-a").unwrap(), Some(compacted));
+        // A branch change may clear the current segment's index while the
+        // preceding segment remains available for historical inspection.
+        s.work_units.push(good);
+        s.project.timeline.unit_versions.clear();
+        fs::write(&path, serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(load(dir.path(), "project-a").unwrap(), Some(s));
+    }
+
+    #[test]
+    fn foreign_legacy_records_stay_out_of_memory_and_never_become_a_snapshot() {
+        let root = TestDir::new();
+        let key = project_key("project-a");
+        let dir = root.path().join("projects").join(&key);
+        fs::create_dir_all(&dir).unwrap();
+        let foreign = snapshot(&project_key("project-b"), "foreign");
+        let bytes = serde_json::to_vec(&foreign.work_units).unwrap();
+        fs::write(dir.join(LEGACY_WORK_UNITS_FILE), &bytes).unwrap();
+        for complete in [false, true] {
+            if complete {
+                fs::write(dir.join(LEGACY_INSIGHTS_FILE), "[]").unwrap();
+            }
+            let (core, blocked) = crate::state::load_persisted(root.path()).unwrap();
+            assert!(blocked.contains(&key));
+            assert!(!core.projects.contains_key(&key));
+            assert_eq!(fs::read(dir.join(LEGACY_WORK_UNITS_FILE)).unwrap(), bytes);
+            assert!(!dir.join(COGNITION_FILE).exists());
+        }
+        let own = snapshot(&key, "own");
+        fs::write(dir.join(LEGACY_WORK_UNITS_FILE), serde_json::to_vec(&own.work_units).unwrap()).unwrap();
+        let (core, blocked) = crate::state::load_persisted(root.path()).unwrap();
+        assert!(blocked.is_empty());
+        assert_eq!(core.projects[&key].work_units[0], own.work_units[0]);
+        assert_eq!(load(&dir, &key).unwrap().unwrap().work_units, own.work_units);
+    }
+
+    #[test]
+    fn invalid_confidence_cannot_turn_a_good_snapshot_into_an_unreadable_one() {
+        let dir = TestDir::new();
+        let good = snapshot("project-a", "original");
+        let path = save(dir.path(), "project-a", &good).unwrap();
+        let before = fs::read(&path).unwrap();
+        for confidence in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad = snapshot("project-a", "bad");
+            bad.insights[0].confidence = confidence;
+            assert!(save_if_current(dir.path(), "project-a", &bad, Some(&good.snapshot_id)).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(load(dir.path(), "project-a").unwrap().as_ref(), Some(&good));
+        }
     }
 
     #[test]
@@ -380,6 +494,20 @@ mod tests {
         old["schemaVersion"] = json!(1);
         old.as_object_mut().unwrap().remove("project");
         serde_json::to_vec_pretty(&old).unwrap()
+    }
+
+    #[test]
+    fn numeric_overflow_during_legacy_read_cannot_migrate_to_a_null_confidence() {
+        let dir = TestDir::new();
+        let path = dir.path().join(COGNITION_FILE);
+        // Valid JSON f64 numbers may overflow an f32. Serializing infinity
+        // produces null, which the next load cannot decode as a confidence.
+        let data = String::from_utf8(legacy_json()).unwrap().replace("\"confidence\": 1.0", "\"confidence\": 1e80");
+        assert!(data.contains("1e80"));
+        fs::write(&path, &data).unwrap();
+        assert!(restore(dir.path(), "project-a").is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), data);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     fn old_v2() -> Value {

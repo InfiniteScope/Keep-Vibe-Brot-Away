@@ -14,7 +14,7 @@
 //! ├─ decision-log.jsonl   门控决策日志(滚动 200 条)
 //! ├─ endpoint.json        本地 HTTP 端点信息(端口 + 握手 token)
 //! └─ projects/<sha256(path)[..16]>/
-//!    ├─ events.log        归一化事件滚动日志(JSONL,最近 200 条)
+//!    ├─ events.log        归一化事件滚动日志(JSONL,最近 200 条且至多 8 MiB)
 //!    ├─ facts.json        项目全局记忆(≤50KB)
 //!    ├─ cognition.json    工作单元、洞察和项目接手记录的原子快照
 //!    └─ briefings.json    简报、独立授权与投递记录
@@ -55,7 +55,7 @@ records! { runtime
 pub struct ProjectLive {
     /// Rolling mirror of events.log. The opener bypass applies once per session.
     pub events: VecDeque<NormalizedEvent>, pub opener_session: Option<String>,
-    pub(crate) pending_checks: VecDeque<Option<crate::events::recovery::Mark>>,
+    pub(crate) receipts: VecDeque<crate::events::recovery::Receipt>,
     pub facts: Option<Facts>, pub(crate) memory: crate::memory::Refresh,
     pub work_units: VecDeque<WorkUnit>, pub insights: VecDeque<Insight>,
     pub(crate) project: ProjectState,
@@ -221,8 +221,7 @@ pub(crate) fn push_recent<T>(list: &mut VecDeque<T>, item: T, keep: usize) {
     list.drain(..list.len().saturating_sub(keep));
 }
 
-// Event history and decision history share one JSONL representation.
-pub(crate) fn write_log<T: Serialize>(path: &Path, log: &VecDeque<T>) -> anyhow::Result<()> {
+fn write_log<T: Serialize>(path: &Path, log: &VecDeque<T>) -> anyhow::Result<()> {
     let mut bytes = Vec::new();
     for value in log {
         serde_json::to_writer(&mut bytes, value)?;
@@ -272,7 +271,9 @@ fn load_cognition(dir: &Path, key: &str) -> Result<Option<(store::CognitionSnaps
     if let Some(snapshot) = store::restore(dir, key)? {
         return Ok(Some((snapshot, Recovery::Persisted)));
     }
-    Ok(store::load_legacy(dir)?.map(|legacy| migrate_legacy(dir, key, legacy)))
+    let Some(legacy) = store::load_legacy(dir)? else { return Ok(None) };
+    legacy.validate(dir, key)?;
+    Ok(Some(migrate_legacy(dir, key, legacy)))
 }
 
 fn migrate_legacy(dir: &Path, key: &str, legacy: store::LegacyArtifacts) -> (store::CognitionSnapshot, Recovery) {
@@ -356,11 +357,9 @@ pub(crate) fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String
         let newest = |slot: &mut Option<(i64, String)>, ts| {
             when!(slot.as_ref().is_none_or(|(t, _)| ts > *t) => *slot = Some((ts, key.clone())));
         };
-        let rows = recent::<recovery::Row<NormalizedEvent>>(path.join("events.log"), crate::events::ROLLING_LIMIT);
-        let (events, pending_checks) = rows.into_iter().map(|row| (row.event, row.pending)).unzip();
-        let mut live = ProjectLive { events, pending_checks, facts: crate::memory::load_facts(&path), ..Default::default() };
+        let mut live = ProjectLive { facts: crate::memory::load_facts(&path), ..Default::default() };
+        recovery::read(&path.join("events.log"), &key, &mut live);
         if let Some(last) = live.events.back() {
-            when!(project_key(&last.project_path) != key => log::error!("项目目录键 {key} 与事件路径不一致，按目录隔离加载"));
             newest(&mut newest_event, last.ts);
         }
         let snapshot = load_cognition(&path, &key).unwrap_or_else(|error| {

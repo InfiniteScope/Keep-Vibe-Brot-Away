@@ -18,7 +18,7 @@ pub fn automatic_route(event: &NormalizedEvent) -> AutomaticRoute {
 // lock. No async operation or Git I/O runs under that lock. A dropped sender
 // (including cancellation) releases the next turn in the same project.
 pub(crate) fn schedule_boundary(state: &Arc<AppState>, live: &mut ProjectLive, event: &NormalizedEvent, link: Option<Connection>) {
-    let Some(turn) = workunit::aggregate_at_boundary(&live.events, &event.id) else { return };
+    let Some(turn) = crate::events::recovery::aggregate(live, &event.id) else { return };
     crate::events::recovery::mark(live, &turn);
     let (done, wait) = tokio::sync::oneshot::channel();
     let (previous, state) = (live.completion.replace(wait), state.clone());

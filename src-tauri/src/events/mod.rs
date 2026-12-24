@@ -1,4 +1,4 @@
-//! 归一化事件 Schema + 摄入 + 滚动落盘(每项目 events.log JSONL,最近 200 条)
+//! 归一化事件 Schema + 摄入 + 滚动落盘(每项目 events.log JSONL,最近 200 条且至多 8 MiB)
 
 use crate::prelude::*;
 
