@@ -183,8 +183,18 @@ impl Process {
     }
 
     fn stop_child(&mut self) {
+        // A worker panic is a failed drill, even if it happens in the
+        // interval between signalling readiness and the parent's kill.
+        if let Some(status) = self.child.try_wait().unwrap() {
+            panic!("worker exited before kill ({status}): {}", fs::read_to_string(&self.log).unwrap());
+        }
         self.child.kill().unwrap();
-        assert!(!self.child.wait().unwrap().success());
+        let status = self.child.wait().unwrap();
+        #[cfg(unix)]
+        let terminated = std::os::unix::process::ExitStatusExt::signal(&status) == Some(9); // SIGKILL
+        #[cfg(windows)]
+        let terminated = status.code() == Some(1); // Child::kill uses TerminateProcess, Rust test failures return 101.
+        assert!(terminated, "unexpected worker exit ({status}): {}", fs::read_to_string(&self.log).unwrap());
         assert!(!self.base.join(format!("{}-result", self.id)).exists());
         COUNTS.with_borrow_mut(|c| c.killed += 1);
     }
@@ -477,7 +487,39 @@ fn one_writer_survives_a_race_and_the_next_process_recovers_after_a_kill() {
     report();
 }
 
+// On Unix creation is a hard link followed by unlink. Neither standalone
+// writer goes through the desktop's startup sweep. A stale first publisher
+// has to finish retiring the staging name without replacing the winner.
+#[cfg(unix)]
+fn interrupted_links() {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut lab = Lab::new();
+    let file = lab.profile().join("projects").join(KEY).join(store::COGNITION_FILE);
+    lab.interrupt(Action::Snapshot(None), store::COGNITION_FILE, "linked");
+    let committed = fs::read(&file).unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().nlink(), 2);
+    assert_eq!(lab.one(Action::Snapshot(None), None).finish(), "stale");
+    assert_eq!(fs::metadata(&file).unwrap().nlink(), 1);
+    assert_eq!(fs::read(&file).unwrap(), committed);
+    assert_clean(file.parent().unwrap());
+
+    let bad = b"{interrupted";
+    let name = format!("settings.invalid-{}.json", short_id(bad, 16));
+    let backup = lab.profile().join(&name);
+    fs::write(lab.profile().join("settings.json"), bad).unwrap();
+    lab.interrupt(Action::Configure, &name, "linked");
+    assert_eq!(fs::metadata(&backup).unwrap().nlink(), 2);
+    assert_eq!(lab.one(Action::Configure, None).finish(), "written");
+    assert_eq!(fs::metadata(&backup).unwrap().nlink(), 1);
+    assert_eq!(fs::read(backup).unwrap(), bad);
+    assert_eq!(settings::load_settings(&lab.profile()).unwrap().daily_budget, 137);
+    assert_clean(&lab.profile());
+}
+
 fn same_base(lab: &mut Lab, rounds: usize) {
+    #[cfg(unix)]
+    interrupted_links();
     let dir = lab.profile().join("projects").join(KEY);
     let mut base = None;
     for _ in 0..rounds {

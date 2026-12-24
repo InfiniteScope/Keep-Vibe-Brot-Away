@@ -16,11 +16,22 @@ function record(output, marker) {
 export function timerProof(output) {
   const data = record(output, "kvba-timers ");
   if (!data) return null;
-  const { started, finished, killed, acknowledged, recovered, committed, journals, temporaries } = data;
+  const { started, finished, killed, acknowledged, recovered, committed, journals, temporaries,
+    receipts, acknowledgedInserts, acknowledgedAnswers } = data;
   const possible = n => Number.isSafeInteger(n) && n >= 0 && n <= killed;
-  return killed === 96 && finished === 1 && started === killed + finished
-    && [acknowledged, committed].every(positive) && [recovered, journals, temporaries].every(possible)
-    && committed === acknowledged + recovered ? data : null;
+  if (killed !== 96 || finished !== 1 || started !== killed + finished
+      || ![acknowledgedInserts, acknowledgedAnswers, recovered, journals].every(positive)
+      || ![recovered, journals, temporaries].every(possible)
+      || typeof receipts !== "string" || receipts.length !== committed || /[^ar]/.test(receipts)) return null;
+
+  // The external witness alternates inserts and answers. A run where
+  // every answer was interrupted has no proof of answer acknowledgement.
+  const counts = [0, 0];
+  for (let i = 0; i < receipts.length; i++) {
+    if (receipts[i] === "a") counts[i % 2]++;
+  }
+  return counts[0] === acknowledgedInserts && counts[1] === acknowledgedAnswers
+    && acknowledged === counts[0] + counts[1] && committed === acknowledged + recovered ? data : null;
 }
 
 export function processProof(output, windows, rounds) {
@@ -53,6 +64,10 @@ export function processProof(output, windows, rounds) {
   if (windows) {
     files.push("events.log");
     Object.assign(minimum, { http: 1, turn: 4, handoff: 4, immediate: 1 });
+  } else {
+    // The Unix no-replace operation has an extra two-name commit point.
+    if (!(interrupted.snapshot >= 3 && checkpoints["cognition.json/linked"] === 1)
+        || !Object.keys(checkpoints).some(key => /^settings\.invalid-[0-9a-f]{16}\.json\/linked$/.test(key))) return null;
   }
   const extra = ["next-prompt.md/locked", "next-prompt.md/flushed", "queue.json/settled", "batch.json/delivered",
     "vault-note.md/staged", "vault-note.md/linked"];

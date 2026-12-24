@@ -16,7 +16,11 @@ function sample(windows = true, rounds = 1) {
     checkpoints[key] = rounds;
   }
   const total = table => Object.values(table).reduce((a, b) => a + b, 0);
-  const interrupted = { snapshot: 2 };
+  if (!windows) {
+    checkpoints["cognition.json/linked"] = 1;
+    checkpoints["settings.invalid-0ab123456789abcd.json/linked"] = 1;
+  }
+  const interrupted = { snapshot: windows ? 2 : 3 };
   for (const name of ["mute", "deferred", "insert", "answer", "prompt", "settings", "provider", "budget", "decision-log",
     "vault", ...(windows ? ["turn", "http", "handoff", "immediate"] : [])]) interrupted[name] = 4 * rounds;
   const killed = total(checkpoints);
@@ -29,14 +33,23 @@ function sample(windows = true, rounds = 1) {
 const log = data => "running 1 test\r\nkvba-processes " + JSON.stringify(data) + "\r\ntest result: ok.\r\n";
 
 test("timed restarts require a final reader and reconcile each acknowledged or recovered operation", () => {
-  const good = { started: 97, finished: 1, killed: 96, acknowledged: 87, recovered: 13, committed: 100, journals: 23, temporaries: 44 };
+  const good = { started: 97, finished: 1, killed: 96, acknowledged: 87, recovered: 13, committed: 100, journals: 23, temporaries: 44,
+    acknowledgedInserts: 44, acknowledgedAnswers: 43, receipts: "a".repeat(87) + "r".repeat(13) };
   const row = data => "kvba-timers " + JSON.stringify(data) + "\r\n";
   assert.deepEqual(timerProof(row(good)), good);
   for (const invalid of [
     "", row(null), row([]), row(good) + row(good), row(good) + "kvba-timers {",
     ...[{ started: 96 }, { finished: 0 }, { killed: 95 }, { recovered: -1 }, { acknowledged: "87" },
-      { acknowledged: 0, committed: 13 }, { committed: 99 }, { journals: 97 }, { temporaries: null }].map(changes => row({ ...good, ...changes })),
+      { acknowledged: 0, committed: 13 }, { committed: 99 }, { journals: 97 }, { temporaries: null },
+      { receipts: "a".repeat(86) + "x" + "r".repeat(13) }, { receipts: null }, { journals: 0 },
+      { acknowledgedInserts: 43, acknowledgedAnswers: 44 },
+      { receipts: "ar", committed: 2, recovered: 1, acknowledged: 1, acknowledgedInserts: 1, acknowledgedAnswers: 0 },
+      { receipts: "ra", committed: 2, recovered: 1, acknowledged: 1, acknowledgedInserts: 0, acknowledgedAnswers: 1 },
+      { receipts: "aa", committed: 2, recovered: 0, acknowledged: 2, acknowledgedInserts: 1, acknowledgedAnswers: 1 },
+    ].map(changes => row({ ...good, ...changes })),
   ]) assert.equal(timerProof(invalid), null);
+  const odd = { ...good, receipts: "aar", committed: 3, recovered: 1, acknowledged: 2, acknowledgedInserts: 1, acknowledgedAnswers: 1 };
+  assert.deepEqual(timerProof(row(odd)), odd);
 });
 
 test("accepts the platform's complete worker proof and a four-round stress proof", () => {
@@ -46,6 +59,15 @@ test("accepts the platform's complete worker proof and a four-round stress proof
   }
   assert.equal(processProof(log(sample(false)), true, 1), null);
   assert.equal(processProof(log(sample()), true, 4), null);
+});
+
+test("Unix first publications interrupt the two-name phase for snapshots and settings backups", () => {
+  for (const key of ["settings.invalid-0ab123456789abcd.json/linked", "cognition.json/linked"]) {
+    const data = sample(false);
+    data.checkpoints["cognition.json/synced"]++;
+    delete data.checkpoints[key];
+    assert.equal(processProof(log(data), false, 1), null);
+  }
 });
 
 test("a successful test line cannot substitute for unique, parseable measurements", () => {

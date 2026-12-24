@@ -47,8 +47,57 @@ fn check(core: &Core) -> u64 {
     cards + answers
 }
 
+// Loading filters duplicate IDs and hides pending copies of retired cards.
+// Check the files before the first write on each boot can repair those rows.
+fn check_files(dir: &Path, core: &Core, progress: u64) -> anyhow::Result<()> {
+    let (cards, answers) = (progress.div_ceil(2), progress / 2);
+    for (name, expected) in [("history.json", json!(core.history)), ("queue.json", json!(core.queue)), ("cooldown.json", json!(core.cooldowns))]
+    {
+        let path = dir.join(name);
+        if cards != 0 || path.try_exists()? {
+            let raw: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+            anyhow::ensure!(raw == expected, "{name} does not match the restored records");
+        }
+    }
+    anyhow::ensure!(core.cooldowns.themes.len() as u64 == cards);
+    for i in 0..cards {
+        let theme = format!("topic-{i}");
+        anyhow::ensure!(core.cooldowns.themes.get(&theme).is_some_and(|row| row.asked_count == 1));
+    }
+    let path = dir.join("stats.json");
+    if cards != 0 || path.try_exists()? {
+        // Startup can roll the in-memory date at midnight. Compare totals.
+        let raw: Stats = serde_json::from_slice(&fs::read(path)?)?;
+        anyhow::ensure!(raw.cards_created + raw.total_cards_created == cards);
+        anyhow::ensure!(raw.cards_evidence + raw.total_cards_evidence == cards);
+        anyhow::ensure!(raw.answers + raw.total_answers == answers);
+    }
+    Ok(())
+}
+
+#[test]
+fn disk_proof_rejects_duplicates_hidden_by_startup() {
+    let root = tempfile::tempdir().unwrap();
+    let (dir, _lease) = lease::acquire(root.path()).unwrap();
+    let mut core = load_persisted(&dir).unwrap().0;
+    let first = card(0);
+    queue::test_insert(&mut core, &dir, first.clone()).unwrap();
+    queue::test_answer(&mut core, &dir, &first.id, Some(&answer(0))).unwrap();
+    check_files(&dir, &core, 2).unwrap();
+    for (name, rows) in [("history.json", json!([core.history[0], core.history[0]])), ("queue.json", json!([first]))] {
+        let path = dir.join(name);
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+        let restored = load_persisted(&dir).unwrap().0;
+        assert_eq!(check(&restored), 2);
+        assert!(check_files(&dir, &restored, 2).is_err(), "{name}");
+        fs::write(path, original).unwrap();
+    }
+}
+
 pub(super) fn run(req: &Request, dir: &Path, core: &mut Core) -> String {
     let mut progress = check(core);
+    check_files(dir, core, progress).unwrap();
     assert_clean(dir);
     let mut witness = fs::OpenOptions::new().append(true).open(RECEIPTS).unwrap();
     let known = witness.metadata().unwrap().len();
@@ -103,7 +152,10 @@ pub(super) fn exercise() {
     let bytes = fs::read(receipts).unwrap();
     let acknowledged = bytes.iter().filter(|&&b| b == b'a').count();
     let recovered = bytes.iter().filter(|&&b| b == b'r').count();
-    assert!(acknowledged > 0 && recovered <= CYCLES);
+    let acknowledged_answers = bytes.iter().skip(1).step_by(2).filter(|&&b| b == b'a').count();
+    let acknowledged_inserts = acknowledged - acknowledged_answers;
+    assert!(acknowledged_inserts > 0 && acknowledged_answers > 0, "missing insert or answer acknowledgements");
+    assert!((1..=CYCLES).contains(&recovered) && journals > 0, "no interrupted transaction observed");
     assert_eq!((committed, bytes.len()), (acknowledged + recovered, committed));
     let counts = COUNTS.take();
     assert_eq!((counts.started, counts.finished, counts.killed), (CYCLES + 1, 1, CYCLES));
@@ -112,6 +164,8 @@ pub(super) fn exercise() {
         json!({
             "started": counts.started, "finished": counts.finished, "killed": counts.killed,
             "committed": committed, "acknowledged": acknowledged, "recovered": recovered,
+            "acknowledgedInserts": acknowledged_inserts, "acknowledgedAnswers": acknowledged_answers,
+            "receipts": std::str::from_utf8(&bytes).unwrap(),
             "journals": journals, "temporaries": temporaries
         })
     );
