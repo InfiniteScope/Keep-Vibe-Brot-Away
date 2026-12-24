@@ -1,7 +1,7 @@
 // Local desktop regression run. Never run the entire ignored Rust suite:
 // some ignored tests require personal sessions, paired devices or live services.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -16,13 +16,42 @@ const base = join(root, ".kvba/verification");
 mkdirSync(base, { recursive: true });
 const out = mkdtempSync(join(base, "gauntlet-"));
 console.log("Local evidence", out);
-const env = { ...process.env, CARGO_TERM_COLOR: "never" };
+const env = { ...process.env, CARGO_TERM_COLOR: "never", GIT_NO_LAZY_FETCH: "1" };
 // Ignore any fixture, profile or output overrides left over from manual runs.
 for (const key of Object.keys(env)) {
   if (/^KVBA_/i.test(key) && key.toUpperCase() !== "KVBA_BROWSER") delete env[key];
 }
 if (values.screenshots) env.KVBA_UI_EVIDENCE = out;
 if (windows) env.KVBA_BROWSER ??= "msedge";
+
+// Keep evidence scoped to this run, including when a child process fails.
+// Record revisions and dirty flags, never the list of private local paths.
+function source(cwd) {
+  const git = (...args) => {
+    const p = spawnSync("git", ["--no-optional-locks", ...args], { cwd, env, encoding: "utf8", windowsHide: true });
+    return p.status === 0 ? p.stdout.trim() : null;
+  };
+  const head = git("rev-parse", "--verify", "HEAD");
+  const changes = head && git("status", "--porcelain", "--ignore-submodules=all");
+  return { head, dirty: changes === null ? null : !!changes };
+}
+const report = {
+  startedAt: new Date().toISOString(), platform: process.platform, arch: process.arch, node: process.version,
+  checkout: source(root), adapters: adapters ? source(adapters) : null,
+  history: !!values.history, screenshots: !!values.screenshots, steps: [],
+};
+let complete = false;
+process.on("exit", code => {
+  report.finishedAt = new Date().toISOString();
+  report.passed = code === 0 && complete;
+  writeFileSync(join(out, "summary.json"), JSON.stringify(report, null, 2) + "\n");
+});
+
+function fail(message) {
+  report.error = message;
+  console.error(message);
+  process.exit(1);
+}
 
 function run(name, command, args, expect) {
   const log = join(out, name + ".log");
@@ -34,16 +63,19 @@ function run(name, command, args, expect) {
   const output = [result.stdout, result.stderr, result.error?.message].filter(Boolean).join("\n");
   writeFileSync(log, output);
   const proof = expect?.exec(output);
-  if (result.status !== 0 || (expect && !proof)) {
+  const passed = result.status === 0 && (!expect || !!proof);
+  const elapsedMs = Date.now() - start;
+  report.steps.push({ name, passed, elapsedMs, log: name + ".log", proof: proof?.[0].trim() });
+  if (!passed) {
     console.error("FAILED", log);
     console.error(output.trim().split(/\r?\n/).slice(-32).join("\n"));
-    if (result.status === 0) console.error("Expected test results missing", expect);
-    process.exit(1);
+    fail(result.status === 0 ? name + " did not report a complete test run" : name + " failed");
   }
-  console.log("ok", proof?.[0].trim() ?? "", Math.round((Date.now() - start) / 100) / 10 + "s");
+  console.log("ok", proof?.[0].trim() ?? "", Math.round(elapsedMs / 100) / 10 + "s");
 }
 const node = (name, ...args) => run(name, process.execPath, args);
-const test = (name, ...files) => run(name, process.execPath, ["--test", "--test-reporter=tap", ...files], /^# pass [1-9]\d*/m);
+const test = (name, ...files) => run(name, process.execPath, ["--test", "--test-reporter=tap", ...files],
+  /^# pass [1-9]\d*(?=\r?\n# fail 0\r?\n# cancelled 0\r?\n# skipped 0\r?\n# todo 0$)/m);
 const manifest = ["--manifest-path", "src-tauri/Cargo.toml"];
 const locked = [...manifest, "--locked", "--offline"];
 const isolated = (name, ...tests) => run(name, "cargo", [
@@ -86,7 +118,17 @@ if (values.history) {
     env.KVBA_EXPORT_LOCAL_HANDOFF = "1";
     isolated("checkout", "project_state::tests::windows::windows_handoff_checkout");
     env.KVBA_UI_CHECKOUT = join(out, "view.json");
+    report.sampledHead = JSON.parse(readFileSync(env.KVBA_UI_CHECKOUT, "utf8")).head;
+    if (!report.sampledHead || report.sampledHead !== report.checkout.head) {
+      fail("Handoff checkout does not match the revision at the start of this run");
+    }
   }
 }
 test("ui", "tests/capsule.cjs", "tests/handoff-view.cjs");
+report.screenshotCount = readdirSync(out).filter(name => name.endsWith(".png")).length;
+if (values.screenshots && !report.screenshotCount) fail("Requested screenshots missing");
+report.finishedCheckout = source(root);
+if (report.finishedCheckout.head !== report.checkout.head) fail("Checkout changed during the run");
+if (adapters && source(adapters).head !== report.adapters.head) fail("Adapter checkout changed during the run");
+complete = true;
 console.log("Passed", out);

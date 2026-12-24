@@ -116,7 +116,7 @@ node tools/gauntlet.mjs
 node tools/gauntlet.mjs --history --screenshots --adapters ../kvba-adapters
 ```
 
-默认依次检查内置 Codex 解析库、前端类型及构建、Rust 格式和 Clippy、离线测试、合成历史压力测试、界面测试。Windows 还会在独立进程验证变更卡、同秒回合、项目接手、解读预览和本机 RSS。任何一步失败或指定的 Rust 集成用例没有运行都会停止。修复后重新运行，每轮日志单独保存在 `.kvba/verification/gauntlet-*`。
+默认依次检查内置 Codex 解析库、前端类型及构建、Rust 格式和 Clippy、离线测试、合成历史压力测试、界面测试。Windows 还会在独立进程验证变更卡、同秒回合、项目接手、解读预览和本机 RSS。命令失败、指定的 Rust 集成用例未运行、Node 测试跳过或取消、未生成请求的截图，以及检测到 Git 提交切换都会使本轮失败。Windows 的本地接手样本还会核对起始提交。修复后重新运行，每轮日志单独保存在 `.kvba/verification/gauntlet-*`。`summary.json` 记录起始版本、是否有本机改动、每步日志名、耗时和通过情况。未提交文件仍需自行保持稳定。
 
 - `--history` 需要本仓库完整历史。回放接手基线、变更卡和简报，生成历史接手样本。Windows 还会只读采样当前工作区，连续核对六次，再把结果交给无头浏览器。请在采样期间保持工作区稳定。
 - `--screenshots` 保存界面截图。与历史回放合用时，截图和样本可能包含当前仓库的文件名、文档片段及提交标题，请留在本机。
