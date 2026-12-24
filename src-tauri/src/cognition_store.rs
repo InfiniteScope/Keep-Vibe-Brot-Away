@@ -66,15 +66,19 @@ queries! { in CognitionStoreError;
 
 /// Missing files are normal on first run. Invalid JSON and permission errors must
 /// remain distinguishable so that a damaged ledger cannot be silently replaced.
-pub(crate) fn read_optional<T: serde::de::DeserializeOwned>(path: &Path) -> StoreResult<Option<T>> {
+fn read_optional<T: serde::de::DeserializeOwned>(path: &Path) -> StoreResult<Option<T>> {
     read_bytes(path)?.map(|bytes| serde_json::from_slice(&bytes).map_err(|e| CognitionStoreError::json("decode", path, e))).transpose()
 }
 
 fn read_bytes(path: &Path) -> StoreResult<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
+    // Only an absent directory entry is a first launch. Reading through a
+    // dangling link also reports NotFound, and a linked migration backup
+    // could point back to the very snapshot about to be replaced.
+    match fs::symlink_metadata(path) {
+        Ok(info) if info.is_file() => fs::read(path).map(Some).map_err(|e| CognitionStoreError::io("read", path, e)),
+        Ok(_) => Err(CognitionStoreError::InvalidState { path: path.into() }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(CognitionStoreError::io("read", path, e)),
+        Err(e) => Err(CognitionStoreError::io("inspect", path, e)),
     }
 }
 
@@ -144,11 +148,12 @@ fn read_snapshot(dir: &Path, key: &str, migrate: bool) -> StoreResult<Option<Cog
     let (version, snapshot) = decode(&path, key, &original)?;
     if migrate && version != COGNITION_SCHEMA_VERSION {
         let backup = dir.join(format!("cognition.v{version}-{}.json", short_id(&original, 16)));
-        if !backup.try_exists().map_err(|e| CognitionStoreError::io("check backup", &backup, e))? {
+        let mut copy = read_bytes(&backup)?;
+        if copy.is_none() {
             write_atomic(&backup, &original)?;
+            copy = read_bytes(&backup)?;
         }
-        let copy = fs::read(&backup).map_err(|e| CognitionStoreError::io("verify backup", &backup, e))?;
-        reject_if!(copy != original, CognitionStoreError::InvalidState { path: backup });
+        reject_if!(copy.as_deref() != Some(original.as_slice()), CognitionStoreError::InvalidState { path: backup });
         // A different process could have written a newer snapshot while
         // the backup was being created. Never replace that revision.
         reject_if!(read_bytes(&path)?.as_deref() != Some(original.as_slice()), CognitionStoreError::InvalidState { path });
@@ -231,7 +236,13 @@ fn validate_snapshot(path: &Path, key: &str, s: &CognitionSnapshot) -> StoreResu
 // Check legacy pairs before import, too. A numeric JSON value can overflow an
 // f32 to infinity and then serialize as null, breaking the next startup.
 fn validate_records(path: &Path, key: &str, units: &[WorkUnit], insights: &[Insight]) -> StoreResult<()> {
-    if units.iter().any(|u| u.project_id.strip_prefix("proj_") != Some(key)) || insights.iter().any(|i| !i.confidence.is_finite()) {
+    // The live recorder already accepts each ID only once. Replaying
+    // conflicting records would associate a single citation with both.
+    if units.iter().any(|u| u.project_id.strip_prefix("proj_") != Some(key))
+        || insights.iter().any(|i| !i.confidence.is_finite())
+        || !units.iter().map(|u| &u.id).all_unique()
+        || !insights.iter().map(|i| &i.id).all_unique()
+    {
         return Err(CognitionStoreError::InvalidState { path: path.into() });
     }
     Ok(())
@@ -355,6 +366,41 @@ mod tests {
         let work_unit_id = format!("wu_{suffix}");
         let unit = WorkUnit { project_id: format!("proj_{project_key}"), ..work_unit(&work_unit_id) };
         CognitionSnapshot::new(project_key, vec![unit], vec![insight(&format!("ins_{suffix}"), &work_unit_id)])
+    }
+
+    #[test]
+    fn duplicate_turns_and_findings_are_not_replayed_as_independent_evidence() {
+        let dir = TestDir::new();
+        let path = dir.path().join(COGNITION_FILE);
+        let good = snapshot("project-a", "0000000000000001");
+        for duplicate_turn in [true, false] {
+            let mut s = good.clone();
+            if duplicate_turn {
+                let mut other = s.work_units[0].clone();
+                other.session_id = "a different session".into();
+                s.work_units.push(other);
+            } else {
+                let mut other = s.insights[0].clone();
+                other.conclusion = "conflicting finding".into();
+                s.insights.push(other);
+            }
+            let mut value = serde_json::to_value(&s).unwrap();
+            for version in [3, 2, 1] {
+                value["schemaVersion"] = json!(version);
+                if version == 1 {
+                    value.as_object_mut().unwrap().remove("project");
+                }
+                let bytes = serde_json::to_vec(&value).unwrap();
+                fs::write(&path, &bytes).unwrap();
+                assert!(load(dir.path(), "project-a").is_err());
+                assert!(restore(dir.path(), "project-a").is_err());
+                assert!(save(dir.path(), "project-a", &good).is_err());
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            }
+            let pair = LegacyArtifacts { work_units: s.work_units, insights: s.insights, work_units_present: true, insights_present: true };
+            assert!(pair.validate(dir.path(), "project-a").is_err());
+        }
     }
 
     #[test]
@@ -667,6 +713,39 @@ mod tests {
         assert_ne!(fs::read(&path).unwrap(), original);
         assert_eq!(restore(dir.path(), "project-a").unwrap(), Some(preview));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn an_unavailable_link_is_not_a_missing_snapshot_or_legacy_file() {
+        for name in [COGNITION_FILE, LEGACY_WORK_UNITS_FILE, LEGACY_INSIGHTS_FILE] {
+            let dir = TestDir::new();
+            let path = dir.path().join(name);
+            let missing = dir.path().join("unavailable");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&missing, &path).unwrap();
+            #[cfg(windows)]
+            if std::os::windows::fs::symlink_file(&missing, &path).is_err() {
+                // A dangling junction also reports NotFound on a regular read.
+                assert!(
+                    std::process::Command::new("cmd")
+                        .args(["/D", "/C", "mklink", "/J"])
+                        .arg(&path)
+                        .arg(&missing)
+                        .output()
+                        .unwrap()
+                        .status
+                        .success()
+                );
+            }
+            if name == COGNITION_FILE {
+                assert!(restore(dir.path(), "project-a").is_err());
+                assert!(save_if_current(dir.path(), "project-a", &snapshot("project-a", "new"), None).is_err());
+            } else {
+                assert!(load_legacy(dir.path()).is_err());
+            }
+            assert!(!fs::symlink_metadata(path).unwrap().is_file());
+            assert!(!missing.exists());
+        }
     }
 
     #[test]

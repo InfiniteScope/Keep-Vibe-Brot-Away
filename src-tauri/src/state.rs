@@ -242,7 +242,7 @@ pub(crate) fn append_log<T: Serialize>(path: &Path, log: &VecDeque<T>, limit: us
 
 // Optional UI caches may be missing. Cognition has its own checked loader below.
 pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Option<T> {
-    store::read_optional(path.as_ref()).ok().flatten()
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
 pub(crate) fn write_json(path: impl AsRef<Path>, data: &impl Serialize) -> anyhow::Result<()> {
