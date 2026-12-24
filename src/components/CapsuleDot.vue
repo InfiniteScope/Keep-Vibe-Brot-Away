@@ -58,7 +58,6 @@ async function onClick() {
 let menu: Menu | undefined;
 async function onContextMenu() {
   menu ??= await Menu.new({ items: [
-    { id: "tip", text: "来一道题", action: () => api.panelOpen("practice") },
     { id: "settings", text: "打开设置…", action: () => api.settingsOpen() },
     { id: "hide", text: "隐藏胶囊(仅托盘)", action: () => api.capsuleHide() },
     { item: "Separator" },

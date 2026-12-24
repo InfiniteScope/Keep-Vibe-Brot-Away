@@ -60,10 +60,6 @@ export interface SessionStatus {
   linked: boolean; projectName?: string; phase: "active" | "quiet" | "ended" | "interrupted";
   startedAt: number; lastActivityAt: number;
 }
-export interface PracticeSet {
-  project: string | null;
-  questions: { prompt: string; choices: [string, string, string]; correct: number; explanation: string; source: string; }[];
-}
 
 interface Counts {
   cardsCreated: number; answers: number; unsatisfied: number; cardsLlm: number; cardsTemplate: number; cardsEvidence: number;

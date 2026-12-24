@@ -182,7 +182,6 @@ pub mod http;
 pub mod insight;
 pub mod llm;
 pub mod memory;
-mod practice;
 mod process;
 mod project;
 mod project_state;
@@ -275,12 +274,11 @@ pub fn run() {
             windows { capsule_set_state, dock_snap, panel_open, panel_close, capsule_hide, capsule_show, settings_open }
             settings { settings_get, settings_put }
             codex { leave::codex_set_project, leave::codex_leave_prompt, leave::codex_resolve_leave, leave::codex_retry }
-            practice { practice_questions }
             project_state { desktop::project_handoff, desktop::acknowledge_handoff, desktop::record_project_decision, orientation::preview_handoff_analysis, orientation::analyze_handoff }
             workunit { review::review_worktree }
             briefing { briefing_projects, briefing_view, briefing_preview, briefing_apply, briefing_pair, briefing_query, briefing_qq }
             queue { queue_listen, queue_mark_read, queue_answer, queue_dismiss, queue_mute_theme }
-            gate { gate_tick, decision_log_list }
+            gate { decision_log_list }
             state { history_list, endpoint_info, facts_get, stats_info }
             workflow { work_units_list, insights_list }
             crypto { secrets_put, secrets_test }

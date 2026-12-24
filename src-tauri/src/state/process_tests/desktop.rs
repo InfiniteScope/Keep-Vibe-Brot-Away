@@ -89,15 +89,24 @@ pub(super) fn immediate(dir: &Path) -> String {
     tauri::async_runtime::block_on(async {
         let server = model_server(&state, true).await;
         state.core.lock().project_live(PROJECT).events.push_back(NormalizedEvent {
+            schema: SCHEMA.into(),
             id: "immediate".into(),
             project_path: PROJECT.into(),
-            event_type: "turn.ended".into(),
+            session_id: "opening".into(),
+            emitter: "claude-code-watcher".into(),
+            event_type: "tool.completed".into(),
+            tool_name: "read".into(),
             ts: now_ts(),
             ..Default::default()
         });
-        let outcome = crate::http::run(state, true, Some(project_key(PROJECT))).await;
+        crate::http::run(state.clone(), project_key(PROJECT)).await;
         server.abort();
-        assert!(matches!(outcome, crate::http::PipelineOutcome::Rejected(_, reason) if reason.contains("已暂存")));
+        let core = state.core.lock();
+        let decision = core.decision_log.back().unwrap();
+        assert!(!decision.pass);
+        assert_eq!(decision.level, "G1");
+        assert_eq!(decision.project, PROJECT);
+        assert!(decision.reason.contains("已暂存"));
         "retained".to_owned()
     })
 }

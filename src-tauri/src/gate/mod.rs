@@ -61,8 +61,8 @@ records! {local
     pub struct GateContext<'a, E = NormalizedEvent> {
         pub events: Vec<E>, pub now: i64, pub queue_len: usize, pub last_card_at: Option<i64>,
         pub cooldowns: &'a CooldownMap, pub facts: Option<&'a Facts>, pub pending_cards: &'a [Card], pub history: &'a [Card],
-        /// Manual and opener requests may bypass pacing. Capacity and explicit mutes still apply.
-        pub force: bool, pub opener: bool,
+        /// Session openers may bypass pacing. Capacity and explicit mutes still apply.
+        pub opener: bool,
     }
 }
 
@@ -154,11 +154,7 @@ pub const TIP_POOL: &[&str] = &["project-mental-model", "tooling-tips", "api-err
 
 queries! { pub pool_pick(seed: &str) -> String = TIP_POOL[blake3::hash(seed.as_bytes()).as_bytes()[0] as usize % TIP_POOL.len()].into(); }
 
-/// 知识分支的候选主题:项目命中主题优先,其后是通用主题池。
-///
-/// 只给一个主题 = 每次出同一句话。实测:本项目 facts 恒推出 `vue-lifecycle`,
-/// 于是同主题冷却与正文去重把知识分支彻底堵死,用户点"来一道"只看到
-/// "刚递过同款内容"。轮换是"多输出"的前置条件,不是锦上添花。
+/// 优先使用项目主题，再从通用主题池轮换，避免每次都命中同一主题。
 pub fn knowledge_candidates(facts: Option<&Facts>) -> Vec<String> {
     let project = facts.filter(|f| !f.framework.trim().is_empty()).map(theme_from_facts);
     project.into_iter().chain(TIP_POOL.iter().copied().map(String::from)).dedup().collect()
@@ -184,10 +180,10 @@ fn route(ctx: &GateContext<impl Borrow<NormalizedEvent>>, s: &Scoring) -> GateVe
     use GateLevel::*;
     use GateVerdict::Reject;
     return_if!(ctx.queue_len >= MAX_PENDING, Reject(G1, format!("队列已满(pending≥{MAX_PENDING}),停止一切触发")));
-    let (bypass, writes) = (ctx.force || ctx.opener, ctx.events.iter().map(Borrow::borrow).any(is_write_event));
+    let writes = ctx.events.iter().map(Borrow::borrow).any(is_write_event);
     let review = writes && s.score >= SCORE_THRESHOLD;
-    let knowledge = !review && (bypass || has_knowledge_signal(&ctx.events));
-    let age = ctx.last_card_at.map(|t| ctx.now - t).filter(|age| !bypass && *age < LAST_CARD_WINDOW_SECS);
+    let knowledge = !review && (ctx.opener || has_knowledge_signal(&ctx.events));
+    let age = ctx.last_card_at.map(|t| ctx.now - t).filter(|age| !ctx.opener && *age < LAST_CARD_WINDOW_SECS);
     return_if!(let Some(age) = age, Reject(G2, format!("距上次弹卡仅 {age}s(<{LAST_CARD_WINDOW_SECS}s 频控)")));
     // An opener may bypass rate limits but never a mute. Avoid asking the
     // framework-awareness question before real project work has started.
@@ -196,18 +192,18 @@ fn route(ctx: &GateContext<impl Borrow<NormalizedEvent>>, s: &Scoring) -> GateVe
         let t = if unknown { "framework-unknown".to_owned() } else { pick_knowledge_theme(ctx.facts, ctx.cooldowns, ctx.now) };
         return_if!(ctx.cooldowns.is_muted(&t, ctx.now), Reject(G2, format!("主题 [{t}] 处于静默期(用户否决)")));
         return_if!(
-            !bypass && !unknown && ctx.cooldowns.recently_asked(&t, ctx.now),
+            !ctx.opener && !unknown && ctx.cooldowns.recently_asked(&t, ctx.now),
             Reject(G2, format!("同主题 [{t}] {}min 内已问过", THEME_COOLDOWN_SECS / 60))
         );
         t
     } else {
         "code-review".into()
     };
-    return_if!(ctx.events.is_empty() && !ctx.force, Reject(G3, "近 90s 无有效 agent 事件,防空转烧钱".into()));
+    return_if!(ctx.events.is_empty(), Reject(G3, "近 90s 无有效 agent 事件,防空转烧钱".into()));
     return_if!(!writes && !knowledge, Reject(G4, "无可路由信号(无写事件/turn.ended/think)".into()));
     return_if!(!review && !knowledge, Reject(G5A, format!("信号分 {} < 阈值 {SCORE_THRESHOLD},且无 turn.ended 可回落", s.score)));
     let (branch, label) = if review { (Branch::Review, "审查") } else { (Branch::Knowledge, "知识卡") };
-    return_if!(!bypass && dedup_hit(ctx, branch, &theme), Reject(G6, format!("{label}指纹与队列/历史重复")));
+    return_if!(!ctx.opener && dedup_hit(ctx, branch, &theme), Reject(G6, format!("{label}指纹与队列/历史重复")));
     let reason = match branch {
         Branch::Review if s.p0 => "P0:网络调用无异常处理或覆盖不完整",
         Branch::Review => "审查分支,信号分达标",
@@ -220,19 +216,6 @@ fn route(ctx: &GateContext<impl Borrow<NormalizedEvent>>, s: &Scoring) -> GateVe
 
 // ---------- Tauri 命令 ----------
 
-/// 手动触发评估("来一道":旁路频控,不破队列上限)
-/// 前置快检 + 等待管线跑完,按真实结局返回(被拦下时返回 Err 并说明层级与原因)
-#[tauri::command]
-pub async fn gate_tick(state: App<'_>, force: Option<bool>) -> Result<String, String> {
-    use crate::http::PipelineOutcome::*;
-    match crate::http::run(state.inner().clone(), force.unwrap_or(true), None).await {
-        CardCreated => Ok("已生成一张新卡,请看胶囊".into()),
-        Rejected(level, reason) => Err(format!("被门控拦下[{level}]:{reason}")),
-        Full(n) => Err(format!("队列已满({n}/{MAX_PENDING}):先回答或跳过卡片,再来一道")),
-        Paused => Err("提问已暂停:托盘或设置中可恢复".into()),
-        NoProject => Err("暂无项目活动:让 Agent 干一点活,或确认适配器已接入".into()),
-    }
-}
 // 决策日志列表(面板展示:Gx 层级、拒绝原因、耗时)
 state_command!(decision_log_list -> Vec<DecisionEntry>, |state| state.core.lock().decision_log.iter().rev().cloned().collect());
 
@@ -278,18 +261,7 @@ mod tests {
         events: Vec<NormalizedEvent>, queue_len: usize, last: Option<i64>, cooldowns: &'a CooldownMap, facts: Option<&'a Facts>,
         pending: &'a [Card], history: &'a [Card], now: i64,
     ) -> GateContext<'a> {
-        GateContext {
-            events,
-            now,
-            queue_len,
-            last_card_at: last,
-            cooldowns,
-            facts,
-            pending_cards: pending,
-            history,
-            force: false,
-            opener: false,
-        }
+        GateContext { events, now, queue_len, last_card_at: last, cooldowns, facts, pending_cards: pending, history, opener: false }
     }
 
     /// 高信号夹具:lineDelta≥20(+30) + 网络调用(+25) + 异常未见保护(+15) + 裸 throw(+12) = 82 分,P0
@@ -573,16 +545,14 @@ mod tests {
         assert!(matches!(v, GateVerdict::Reject(GateLevel::G6, _)));
     }
 
-    /// "来一道"是用户主动授权:G6 只是主题级近似(拿不到 LLM 正文),
-    /// 不该用它把用户的手动请求打死 —— 真实去重由出稿后的正文护栏负责。
     #[test]
-    fn force_bypasses_topic_level_g6() {
+    fn opener_bypasses_topic_level_g6() {
         let cd = CooldownMap::default();
         let pending = vec![card("code-review", "review", "src/app.ts")];
         let mut c = ctx(big_write(), 0, None, &cd, None, &pending, &[], 2000);
-        c.force = true;
+        c.opener = true;
         let (v, _) = evaluate(&c);
-        assert!(matches!(v, GateVerdict::Pass(_)), "force 下主题级近似不应拦截:按它会把「来一道」永久打死");
+        assert!(matches!(v, GateVerdict::Pass(p) if p.branch == Branch::Review));
     }
 
     #[test]
@@ -610,23 +580,11 @@ mod tests {
     }
 
     #[test]
-    fn g1_full_queue_rejects_even_force() {
-        let cd = CooldownMap::default();
-        let mut c = ctx(big_write(), 3, None, &cd, None, &[], &[], 2000);
-        c.force = true;
-        let (v, _) = evaluate(&c);
-        assert!(matches!(v, GateVerdict::Reject(GateLevel::G1, _)));
-    }
-
-    #[test]
-    fn force_with_no_events_routes_knowledge() {
+    fn opener_without_recent_events_cannot_create_a_card() {
         let cd = CooldownMap::default();
         let mut c = ctx(vec![], 0, None, &cd, None, &[], &[], 2000);
-        c.force = true;
+        c.opener = true;
         let (v, _) = evaluate(&c);
-        match v {
-            GateVerdict::Pass(p) => assert_eq!(p.branch, Branch::Knowledge),
-            other => panic!("来一道应强制走知识分支:{other:?}"),
-        }
+        assert!(matches!(v, GateVerdict::Reject(GateLevel::G3, _)));
     }
 }

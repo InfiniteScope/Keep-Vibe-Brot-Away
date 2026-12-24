@@ -1,4 +1,4 @@
-//! Shared I/O for project evidence, practice, facts and suggested fixes.
+//! Shared I/O for project evidence, facts and suggested fixes.
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, File, OpenOptions};
 use std::io::{self, Read};

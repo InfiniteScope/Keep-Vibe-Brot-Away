@@ -5,7 +5,6 @@ import { api } from "../lib/api";
 import { useAction, useFocus, useFlash, useWindow, useEvent, useQueue, useSnapshot, useTimer } from "../lib/ui";
 import { projectName, useActivity } from "../lib/activity";
 import SessionList from "./SessionList.vue";
-import PracticeView from "./PracticeView.vue";
 import ChangeView from "./ChangeView.vue";
 import {
   cardDisplayText, cardKindPresentation, cardSeverityClass, cardSeverityLabel, cardShowsReferenceFiles,
@@ -24,7 +23,7 @@ const current = computed(() => cards.value.findIndex(c => c.id === selectedId.va
 const currentCard = computed(() => cards.value[current.value]);
 let navigation = 0;
 const mode = ref<CapsuleState>("idle");
-const page = ref<"queue" | "practice" | "changes">("queue");
+const page = ref<"queue" | "changes">("queue");
 const expanded = ref(false);
 const [working, perform] = useAction(showToast);
 const shownCards = computed(() => cards.value.slice(0, MAX_PENDING));
@@ -141,13 +140,13 @@ useFocus(focused => {
 });
 
 useEvent<{ mode: string; cardId?: string | null }>("panel:show", async ({ mode: next, cardId }) => {
+  if (next !== "active" && next !== "popup") return;
   const request = ++navigation;
   const editing = mode.value === "active" && (draft.value?.open || draft.value?.text || document.activeElement instanceof HTMLTextAreaElement);
   if (next === "active" && (page.value !== "queue" || editing || working.value)) {
     await Promise.all([refresh(), refreshActivity()]);
     return;
   }
-  if (next === "practice") page.value = "practice";
   if (next === "active" && cardId) openCard(cardId);
   else mode.value = "popup";
   await Promise.all([refresh(), refreshActivity()]);
@@ -160,7 +159,7 @@ useEvent<{ mode: string; cardId?: string | null }>("panel:show", async ({ mode: 
 
 <template>
   <div class="panel stack">
-    <!-- 头部:队列信息 + 来一道 + 关闭;按住空白区域可拖动窗口 -->
+    <!-- 按住头部空白区域可拖动窗口 -->
     <header class="panel-head dragzone spread" @pointerdown="onHeaderPointerDown">
       <button v-if="page !== 'queue'" class="text pressable back" @click="showQueue"><span aria-hidden="true">‹</span> 返回队列</button>
       <div v-else class="line gap">
@@ -172,12 +171,10 @@ useEvent<{ mode: string; cardId?: string | null }>("panel:show", async ({ mode: 
         <span class="queue-info">{{ queueFailed ? "队列未更新" : `队列 ${cards.length}/${MAX_PENDING}` }}</span>
       </div>
       <div class="head-actions line">
-        <button v-if="page !== 'practice' && (stats?.codexProject || stats?.activeProject)" class="text pressable handoff-link" title="查看已接入项目的简报，不中断运行中的会话" :disabled="working" @click="openHandoff">接手</button>
-        <button v-if="page !== 'practice' && stats?.codexProject" class="text pressable head-tip" title="查看当前工作区和最近提交的差异" :disabled="working || (loading && page === 'changes')" @click="showChanges">
+        <button v-if="stats?.codexProject || stats?.activeProject" class="text pressable handoff-link" title="查看已接入项目的简报，不中断运行中的会话" :disabled="working" @click="openHandoff">接手</button>
+        <button v-if="stats?.codexProject" class="text pressable head-tip" title="查看当前工作区和最近提交的差异" :disabled="working || (loading && page === 'changes')" @click="showChanges">
           {{ page === 'changes' ? "刷新" : "看变化" }}
         </button>
-        <button v-if="page === 'queue'" class="text pressable quiz" title="做一道单选题，选完看解析"
-          @click="page = 'practice'" :disabled="working">来一道题</button>
         <button class="text pressable head-close" aria-label="关闭" title="关闭" @click="closePanel">
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
             <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
@@ -186,8 +183,7 @@ useEvent<{ mode: string; cardId?: string | null }>("panel:show", async ({ mode: 
       </div>
     </header>
 
-    <PracticeView v-if="page === 'practice'" />
-    <template v-else-if="page === 'changes'">
+    <template v-if="page === 'changes'">
       <ChangeView v-if="preview" :page="preview" :project="activity.project" preview />
       <div v-else class="empty stack" role="status">
         <p>{{ previewError || "正在对比当前仓库的 Git 变更…" }}</p>
@@ -318,7 +314,7 @@ useEvent<{ mode: string; cardId?: string | null }>("panel:show", async ({ mode: 
 }
 .panel-head { padding: 2px 4px 0; }
 .head-actions { gap: 2px; }
-.head-tip, .quiz, .handoff-link { padding: 0 6px; font-size: 13px; }
+.head-tip, .handoff-link { padding: 0 6px; font-size: 13px; }
 .handoff-link { font-weight: 650; color: var(--primary); }
 .back { padding: 0 8px; }
 .back span { font-size: 22px; line-height: 1; }

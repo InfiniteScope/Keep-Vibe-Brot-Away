@@ -55,9 +55,8 @@ pub fn build_tray(app: &AppHandle) -> anyhow::Result<()> {
     }
     let item = |id: &str, text: &str| MenuItem::with_id(app, id, text, true, None::<&str>);
     let (toggle, pause) = (item("tray-toggle", "隐藏胶囊")?, item("tray-pause", "暂停提问")?);
-    let (tip, settings) = (item("tray-tip", "来一道题")?, item("tray-settings", "打开设置…")?);
-    let exit = item("tray-exit", "退出")?;
-    let menu = Menu::with_items(app, &[&tip, &toggle, &pause, &settings, &exit])?;
+    let (settings, exit) = (item("tray-settings", "打开设置…")?, item("tray-exit", "退出")?);
+    let menu = Menu::with_items(app, &[&toggle, &pause, &settings, &exit])?;
     app.manage(Labels(toggle, pause));
     sync(app);
     TrayIconBuilder::with_id("kvba-tray")
@@ -66,7 +65,6 @@ pub fn build_tray(app: &AppHandle) -> anyhow::Result<()> {
         .show_menu_on_left_click(false)
         .tooltip("KVBA 项目伴读")
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "tray-tip" => windows::show_panel_mode(app, "practice"),
             "tray-toggle" => windows::set_hidden(app, !settings_get(app.state()).capsule_hidden),
             "tray-pause" => {
                 adjust(app, |s| s.paused = !s.paused);
