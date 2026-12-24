@@ -70,7 +70,7 @@ fn read_optional<T: serde::de::DeserializeOwned>(path: &Path) -> StoreResult<Opt
     read_bytes(path)?.map(|bytes| serde_json::from_slice(&bytes).map_err(|e| CognitionStoreError::json("decode", path, e))).transpose()
 }
 
-fn read_bytes(path: &Path) -> StoreResult<Option<Vec<u8>>> {
+pub(crate) fn read_bytes(path: &Path) -> StoreResult<Option<Vec<u8>>> {
     // Only an absent directory entry is a first launch. Reading through a
     // dangling link also reports NotFound, and a linked migration backup
     // could point back to the very snapshot about to be replaced.
@@ -142,18 +142,25 @@ fn decode(path: &Path, key: &str, bytes: &[u8]) -> StoreResult<(u32, CognitionSn
     Ok((version, snapshot))
 }
 
+/// Preserve the exact input, including whitespace and fields this version
+/// cannot interpret. A conflicting backup is never permission to replace it.
+pub(crate) fn backup_checked(backup: &Path, original: &[u8]) -> StoreResult<()> {
+    let mut copy = read_bytes(backup)?;
+    if copy.is_none() {
+        write_atomic(backup, original)?;
+        copy = read_bytes(backup)?;
+    }
+    reject_if!(copy.as_deref() != Some(original), CognitionStoreError::InvalidState { path: backup.into() });
+    Ok(())
+}
+
 fn read_snapshot(dir: &Path, key: &str, migrate: bool) -> StoreResult<Option<CognitionSnapshot>> {
     let path = dir.join(COGNITION_FILE);
     let Some(original) = read_bytes(&path)? else { return Ok(None) };
     let (version, snapshot) = decode(&path, key, &original)?;
     if migrate && version != COGNITION_SCHEMA_VERSION {
         let backup = dir.join(format!("cognition.v{version}-{}.json", short_id(&original, 16)));
-        let mut copy = read_bytes(&backup)?;
-        if copy.is_none() {
-            write_atomic(&backup, &original)?;
-            copy = read_bytes(&backup)?;
-        }
-        reject_if!(copy.as_deref() != Some(original.as_slice()), CognitionStoreError::InvalidState { path: backup });
+        backup_checked(&backup, &original)?;
         // A different process could have written a newer snapshot while
         // the backup was being created. Never replace that revision.
         reject_if!(read_bytes(&path)?.as_deref() != Some(original.as_slice()), CognitionStoreError::InvalidState { path });

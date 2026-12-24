@@ -40,8 +40,8 @@ watch(data, (fresh, previous) => {
   }
 }, { flush: "sync" });
 watch(loadError, message => { if (message) noteSaved("载入失败：" + message); });
-const { data: history, refresh: loadHistory } = useSnapshot(api.historyList, []);
-const { data: decisions, refresh: loadDecisions } = useSnapshot(api.decisionLogList, []);
+const { data: history, refresh: loadHistory, error: historyError, loading: readingHistory } = useSnapshot(api.historyList, [], true);
+const { data: decisions, refresh: loadDecisions, error: logError, loading: readingLog } = useSnapshot(api.decisionLogList, [], true);
 const { stats, activity, failed, now, refreshActivity } = useActivity();
 const codexGroup = ref<HTMLElement>(), projectInput = ref(""), projectError = ref("");
 const [projectBusy, changeProject] = useAction(message => { projectError.value = message; });
@@ -60,7 +60,10 @@ async function changeScope(event: Event, names = false) {
 }
 
 const refreshTab = () => ({ history: loadHistory, log: loadDecisions, settings: null, briefing: null })[tab.value]?.();
-watch(tab, refreshTab);
+watch(tab, next => {
+  if (next === "history") void refreshActivity();
+  return refreshTab();
+});
 
 const [saving, submit] = useAction(message => noteSaved("保存失败：" + message));
 const save = submit(async (test: boolean = false) => {
@@ -89,6 +92,7 @@ const copyText = async (text: string) => noteSaved(await writeClipboard(text) ? 
 
 function fmtTime(ts: number) {
   const d = new Date(ts * 1000);
+  if (!Number.isFinite(d.getTime())) return "时间未知";
   return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, "0")} ${clock.format(d)}`;
 }
 
@@ -237,7 +241,14 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
 
     <!-- 历史 -->
     <section v-else-if="tab === 'history'" class="scroller history stack scrolling">
-      <div v-if="!history.length" class="empty">还没有历史记录。回答过的卡片会出现在这里。</div>
+      <p v-if="stats?.cardWarning" class="warn" role="alert">{{ stats.cardWarning }}</p>
+      <div v-if="historyError" class="warn" role="alert">
+        历史记录读取失败。{{ history.length ? "正在显示上次读取的记录。" : "" }}
+        <button class="text" :disabled="readingHistory" @click="loadHistory(); refreshActivity()">重试</button>
+      </div>
+      <div v-else-if="!history.length && !stats?.cardWarning" class="empty">
+        {{ readingHistory ? "正在读取历史记录…" : "还没有历史记录。回答过的卡片会出现在这里。" }}
+      </div>
       <div v-for="c in history" :key="c.id" class="h-item">
         <div class="spread">
           <span class="chip bauhaus">{{ cardKindPresentation(c).label }}</span>
@@ -267,7 +278,11 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
 
     <!-- 决策日志 -->
     <section v-else class="scroller log stack scrolling">
-      <div v-if="!decisions.length" class="empty">暂无门控评估记录。</div>
+      <div v-if="logError" class="warn" role="alert">
+        决策日志读取失败。{{ decisions.length ? "正在显示上次读取的记录。" : "" }}
+        <button class="text" :disabled="readingLog" @click="loadDecisions()">重试</button>
+      </div>
+      <div v-else-if="!decisions.length" class="empty">{{ readingLog ? "正在读取决策日志…" : "暂无门控评估记录。" }}</div>
       <div v-for="(d, i) in decisions" :key="i" class="d-item" :class="{ pass: d.pass }">
         <div class="line gap">
           <span class="d-level">{{ d.level }}</span>

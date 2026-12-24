@@ -23,6 +23,7 @@
 //! `work-units.json` / `insights.json` 仅作为 v0.2.0 迁移输入保留，不再写入。
 
 use crate::prelude::*;
+use crate::queue::restore_cards;
 pub type App<'a> = tauri::State<'a, Arc<AppState>>;
 
 /// 项目路径归一化。
@@ -93,6 +94,7 @@ pub struct Core {
     pub(crate) codex: crate::codex::Activity, pub capsule_state: String,
     pub(crate) connection: crate::codex::Connection,
     pub queue: VecDeque<Card>, pub history: Vec<Card>, pub last_card_at: Option<i64>,
+    pub(crate) card_files: queue::CardFiles,
     pub cooldowns: CooldownMap, pub stats: Stats,
     /// Rolling gate history and deferred work share the snapshot cadence.
     pub decision_log: VecDeque<crate::gate::DecisionEntry>, pub pending_batch: VecDeque<BatchItem>,
@@ -157,6 +159,7 @@ metrics! {
         pub active_project: String = last.map(|e| e.project_path.clone()).unwrap_or_default(),
         pub capsule_state: String = self.capsule_state.clone(),
         pub batched: usize = self.pending_batch.len(),
+        pub card_warning: Option<&'static str> = self.card_files.warning(),
     }
 }
 
@@ -345,21 +348,6 @@ fn migrate_legacy(dir: &Path, key: &str, legacy: store::LegacyArtifacts) -> (sto
     (snapshot, recovery)
 }
 
-fn restore_cards(core: &mut Core, dir: &Path, now: i64) {
-    // Older versions stored archived cards in the queue. History wins on duplicate IDs.
-    let mut seen = HashSet::new();
-    let load = |name| read_json::<Vec<Card>>(dir.join(name)).unwrap_or_default().into_iter();
-    let mut fresh = |c: &Card| seen.insert(c.id.clone());
-    core.history.extend(load("history.json").filter(&mut fresh));
-    for c in load("queue.json").filter(fresh) {
-        match c.status.as_str() {
-            "pending" if now.saturating_sub(c.created_at) <= queue::TTL_SECS => core.queue.push_back(c),
-            "pending" => {}
-            _ => core.history.push(c),
-        }
-    }
-}
-
 pub(crate) fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
     use crate::events::recovery;
     use anyhow::Context;
@@ -459,9 +447,14 @@ fn select_active_project(event: Option<(i64, String)>, saved: Option<(i64, Strin
 }
 
 /// 持有核心锁时保存当前状态。
-pub fn save_core_locked(dir: &Path, core: &Core) {
-    let _ = crate::settings::save_settings(dir, &core.settings);
+pub fn save_core_locked(dir: &Path, core: &mut Core) {
     let _ = crate::queue::persist_queue(core, dir);
+    save_auxiliary(dir, core);
+}
+
+pub(crate) fn save_auxiliary(dir: &Path, core: &Core) {
+    // Settings changes have their own writers. A queue sweep must not
+    // replace a damaged settings file with the fallback defaults.
     let _ = write_json(dir.join("cooldown.json"), &core.cooldowns);
     let _ = write_json(dir.join("budget.json"), &core.budget);
     let _ = write_json(dir.join("stats.json"), &core.stats);
@@ -761,8 +754,87 @@ mod tests {
             assert_eq!(core.queue.len(), 1);
             assert_eq!(core.queue[0].id, "b");
             assert_eq!(core.history.iter().map(|c| (&*c.id, &*c.status)).collect::<Vec<_>>(), vec![("a", "answered"), ("c", "read")]);
-            crate::queue::persist_queue(&core, dir).unwrap();
+            crate::queue::persist_queue(&mut core, dir).unwrap();
         }
+    }
+
+    #[test]
+    fn card_file_recovery_isolates_a_bad_record_and_suppresses_its_old_pending_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let now = now_ts();
+        let pending = |id: &str| Card { id: id.into(), status: "pending".into(), created_at: now, ..Default::default() };
+        let answered = |id: &str| Card { status: "answered".into(), answer: format!("saved {id}"), ..pending(id) };
+        let original = json!([answered("a"), {"id":"b", "status":"answered", "answer":42}, answered("c")]);
+        let pending_rows = json!([pending("a"), pending("b"), pending("d"), {"id":"e", "options":43}, pending("f")]);
+        let history = serde_json::to_vec_pretty(&original).unwrap();
+        let queue = serde_json::to_vec(&pending_rows).unwrap();
+        fs::write(dir.join("history.json"), &history).unwrap();
+        fs::write(dir.join("queue.json"), &queue).unwrap();
+        for _ in 0..2 {
+            let (mut core, _) = load_persisted(dir).unwrap();
+            assert_eq!(core.history.iter().map(|c| c.answer.as_str()).collect_vec(), ["saved a", "saved c"]);
+            assert_eq!(core.pending().map(|c| c.id.as_str()).collect_vec(), ["d", "f"]);
+            crate::queue::persist_queue(&mut core, dir).unwrap();
+        }
+        for (name, bytes) in [("history", history), ("queue", queue)] {
+            let backup = dir.join(format!("{name}.invalid-{}.json", short_id(&bytes, 16)));
+            assert_eq!(fs::read(backup).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn card_file_recovery_keeps_both_originals_if_either_file_cannot_be_read() {
+        for bad in ["history.json", "queue.json"] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            for name in ["history.json", "queue.json"] {
+                fs::write(dir.join(name), if name == bad { "[{" } else { "[ ]\n" }).unwrap();
+            }
+            let (mut core, _) = load_persisted(dir).unwrap();
+            assert!(crate::queue::persist_queue(&mut core, dir).is_err());
+            for name in ["history.json", "queue.json"] {
+                assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), if name == bad { "[{" } else { "[ ]\n" });
+            }
+        }
+    }
+
+    #[test]
+    fn card_file_recovery_checks_both_files_before_committing_either() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::write(dir.join("history.json"), "[ ]\n").unwrap();
+        let (mut core, _) = load_persisted(dir).unwrap();
+        fs::write(dir.join("queue.json"), "[]\n").unwrap();
+        core.history.push(Card { id: "new".into(), ..Default::default() });
+        assert!(crate::queue::persist_queue(&mut core, dir).is_err());
+        assert_eq!(fs::read_to_string(dir.join("history.json")).unwrap(), "[ ]\n");
+        assert_eq!(fs::read_to_string(dir.join("queue.json")).unwrap(), "[]\n");
+    }
+
+    #[test]
+    fn card_file_recovery_does_not_clobber_a_conflicting_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let bytes = br#"[{"id":"a","malformed":true}]"#;
+        fs::write(dir.join("history.json"), bytes).unwrap();
+        let backup = dir.join(format!("history.invalid-{}.json", short_id(bytes, 16)));
+        fs::write(&backup, b"prior data").unwrap();
+        let (mut core, _) = load_persisted(dir).unwrap();
+        assert!(crate::queue::persist_queue(&mut core, dir).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"prior data");
+        assert_eq!(fs::read(dir.join("history.json")).unwrap(), bytes);
+        assert!(!dir.join("queue.json").exists());
+    }
+
+    #[test]
+    fn saving_cards_leaves_damaged_settings_for_the_settings_loader() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::write(dir.join("settings.json"), b"{").unwrap();
+        let (mut core, _) = load_persisted(dir).unwrap();
+        save_core_locked(dir, &mut core);
+        assert_eq!(fs::read(dir.join("settings.json")).unwrap(), b"{");
     }
 
     #[test]

@@ -15,7 +15,7 @@ records! { defaults #[serde(default)] Settings {
 
 queries! { pub settings_path(dir: &Path) -> PathBuf = dir.join("settings.json"); }
 
-/// 读取设置;文件缺失或损坏一律回退默认值(不阻塞启动)。
+/// 文件缺失或损坏时回退默认值，损坏的原件在下一次实际修改前备份。
 /// `capsuleHidden` 是运行期状态,不落盘生效——每次启动强制显示胶囊。
 pub fn load_settings(dir: &Path) -> anyhow::Result<Settings> {
     let mut settings: Settings = read_json(settings_path(dir)).unwrap_or_default();
@@ -24,7 +24,16 @@ pub fn load_settings(dir: &Path) -> anyhow::Result<Settings> {
 }
 
 pub fn save_settings(dir: &Path, s: &Settings) -> anyhow::Result<()> {
-    store::write_atomic(&settings_path(dir), &serde_json::to_vec_pretty(s)?).map_err(Into::into)
+    let path = settings_path(dir);
+    if let Some(bytes) = store::read_bytes(&path)?
+        && serde_json::from_slice::<Settings>(&bytes).is_err()
+    {
+        let copy = dir.join(format!("settings.invalid-{}.json", short_id(&bytes, 16)));
+        store::backup_checked(&copy, &bytes)?;
+        anyhow::ensure!(store::read_bytes(&path)?.as_ref() == Some(&bytes), "本机设置已经变化，请重新加载。");
+        log::warn!("原设置文件无法解析，已在设置目录保留副本。");
+    }
+    store::write_atomic(&path, &serde_json::to_vec_pretty(s)?).map_err(Into::into)
 }
 
 // Tray and drag operations take effect immediately, even if the file is temporarily unavailable.
@@ -67,6 +76,27 @@ state_command!(settings_put -> Result<(), String>, |state, patch: Value| {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fallback_settings_do_not_replace_corrupt_input_without_a_verified_copy() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
+        let original = br#"{"paused":true,"model":"partial"#;
+        fs::write(settings_path(dir), original).unwrap();
+        let next = Settings { dock_x: Some(30), ..load_settings(dir).unwrap() };
+        assert_eq!(fs::read(settings_path(dir)).unwrap(), original);
+        let copy = dir.join(format!("settings.invalid-{}.json", short_id(original, 16)));
+        fs::write(&copy, b"other data").unwrap();
+        assert!(save_settings(dir, &next).is_err());
+        assert_eq!(fs::read(settings_path(dir)).unwrap(), original);
+        assert_eq!(fs::read(&copy).unwrap(), b"other data");
+        fs::rename(&copy, dir.join("kept")).unwrap();
+        save_settings(dir, &next).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), original);
+        assert_eq!(load_settings(dir).unwrap().dock_x, Some(30));
+        save_settings(dir, &Settings::default()).unwrap();
+        assert_eq!(fs::read(copy).unwrap(), original);
+    }
+
     #[test]
     fn legacy_settings_use_the_same_defaults_without_opting_in() {
         let s: super::Settings = serde_json::from_str(r#"{"paused":true,"model":"example"}"#).unwrap();

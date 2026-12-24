@@ -1077,6 +1077,76 @@ test("保存只提交点击时的设置和密钥，等待期间输入的下一�
   assert.deepEqual(errors, []);
 });
 
+test("历史和决策日志读取失败时保留上次结果，可重试且不会误报为空", async t => {
+  const errors = [];
+  const page = await openView(t, "settings", "light", errors);
+  await page.getByText("暂停提问").waitFor();
+  await page.evaluate(async () => {
+    const { mock, __TAURI_INTERNALS__: bridge } = window, prior = bridge.invoke;
+    mock.stats.cardWarning = "卡片文件无法完整读取，已暂停保存。";
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === "history_list" || cmd === "decision_log_list") {
+        if (mock.readError) throw "read failed";
+        if (mock.empty) return [];
+        if (cmd === "history_list") return [{id:"a",type:"awareness",text:"恢复的历史记录",answer:"已核对",createdAt:100}];
+        return [{ level:"G1", ts:Number.MAX_SAFE_INTEGER, pass:false, score:null, reason:"先前记录的原因" }];
+      }
+      return prior(cmd, args);
+    };
+    await mock.fire("activity:changed");
+  });
+  for (const [tab, record, empty] of [["历史","恢复的历史记录","还没有历史记录"], ["决策日志","先前记录的原因","暂无门控评估记录"]]) {
+    await page.evaluate(() => { window.mock.empty = false; });
+    await page.getByRole("tab",{name:tab,exact:true}).click();
+    await page.getByText(record).waitFor();
+    if (tab === "历史") {
+      await page.getByText("卡片文件无法完整读取", {exact:false}).waitFor();
+      await page.evaluate(async () => { window.mock.stats.cardWarning = null; await window.mock.fire("activity:changed"); });
+    } else {
+      assert.equal(await page.locator(".d-time").textContent(), "时间未知");
+    }
+    await page.evaluate(async () => { window.mock.readError = true; await window.mock.fire("tauri://focus"); });
+    const button = page.getByRole("button",{name:"重试",exact:true});
+    await button.waitFor({timeout:2000});
+    assert.equal(await page.getByText(record).count(), 1);
+    assert.equal(await page.getByText(empty, {exact:false}).count(), 0);
+    await page.evaluate(() => { window.mock.readError = false; window.mock.empty = true; });
+    await button.click();
+    await page.getByText(empty, {exact:false}).waitFor();
+    assert.equal(await page.getByText(record).count(), 0);
+    assert.equal(await button.count(), 0);
+  }
+  assert.deepEqual(errors, []);
+});
+
+test("回答未能保存时保留输入和待答卡，重试同一份内容", async t => {
+  const errors = [];
+  const page = await openView(t, "capsule-panel", "dark", errors);
+  await page.getByText("队列 0/3").waitFor();
+  await page.evaluate(async () => {
+    const { mock, __TAURI_INTERNALS__: bridge } = window, prior = bridge.invoke;
+    mock.queue = [{ id:"retry", type:"awareness", text:"核对最新字段", refFiles:[], severity:"info", options:[] }];
+    bridge.invoke = async (cmd, args) => {
+      if (cmd !== "queue_answer") return prior(cmd, args);
+      mock.writes.push(args);
+      if (mock.writes.length === 1) throw "未能保存，卡片仍在队列。请检查历史记录和目录写入权限。";
+      mock.queue = [];
+      return {};
+    };
+    await mock.fire("panel:show", { mode:"active" });
+  });
+  const input = page.getByLabel("你的回答");
+  await input.fill("留给下次检查");
+  const submit = page.getByRole("button",{name:"提交回答"});
+  await submit.click();
+  await page.getByText("未能保存", {exact:false}).waitFor();
+  assert.equal(await input.inputValue(), "留给下次检查");
+  await submit.click();
+  await page.getByText("队列 0/3").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), Array(2).fill({ cardId:"retry", answer:"留给下次检查" }));
+  assert.deepEqual(errors, []);
+});
+
 test("常驻窗口处理乱序回包、保存失败、切换筛选后恢复更新和胶囊菜单", async t => {
   const errors = [];
   const panel = await openView(t, "capsule-panel", "light", errors);

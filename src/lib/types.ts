@@ -76,5 +76,6 @@ export interface StatsInfo extends Counts, ActivitySettings {
   };
   lastAgent: string | null; lastEventIn: number | null; eventsIngested: number;
   activeProject: string; capsuleState: CapsuleState; batched: number;
+  cardWarning: string | null;
   todayAnswerRate: number; total: Counts & { answerRate: number };
 }

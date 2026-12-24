@@ -81,7 +81,7 @@ impl BatchItem {
             Err(e) if e == BUDGET_EXCEEDED_PREFIX => {
                 let mut core = state.core.lock();
                 push_batch(&mut core, self, retry);
-                crate::state::save_core_locked(&state.data_dir, &core);
+                crate::state::save_core_locked(&state.data_dir, &mut core);
                 return Err(e);
             }
             Err(e) if retry => return Err(e),
