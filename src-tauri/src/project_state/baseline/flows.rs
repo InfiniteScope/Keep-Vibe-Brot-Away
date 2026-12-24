@@ -230,40 +230,54 @@ fn actions(doc: &Source) -> impl Iterator<Item = Capability> + '_ {
     items.into_iter()
 }
 
-fn reconcile(kept: &mut Capability, mut other: Capability) {
+fn reconcile((kept, supporting): &mut (Capability, Vec<Citation>), mut other: Capability) {
     let normalized = |s: &str| s.trim().trim_end_matches(['。', '.', ';', '；']).to_ascii_lowercase();
-    if !kept.facets.contains_key("conflict")
-        && (kept.output.is_empty() || other.output.is_empty() || normalized(&kept.output) == normalized(&other.output))
-    {
+    let disputed = kept.facets.contains_key("conflict");
+    // Prefer a complete statement as a whole. A vague introduction cannot
+    // settle two later claims, or donate its input to an unrelated result.
+    if !disputed && kept.output.is_empty() && !other.output.is_empty() {
+        std::mem::swap(kept, &mut other);
+    }
+    claims::label_result(&mut other);
+    if !disputed && (other.output.is_empty() || normalized(&kept.output) == normalized(&other.output)) {
+        // If a later guide disagrees, the optional preview must exclude
+        // every document involved, even those agreeing with the first one.
+        let path = &other.evidence[0].path;
+        if path != &kept.evidence[0].path && supporting.last().is_none_or(|e| &e.path != path) {
+            supporting.extend(other.evidence);
+        }
         return;
     }
     // A wording difference may be meaningful. Neither statement wins on
     // filename ordering. Retain both citations but no free-standing assertion.
     claims::label_result(kept);
-    claims::label_result(&mut other);
     kept.facet("conflict", "同一操作有不同的结果说明，请对照原文核实适用条件。");
     kept.purpose.clear();
     kept.input.clear();
     kept.output.clear();
     kept.boundary.clear();
-    kept.facets.remove("trigger");
-    for e in other.evidence.iter().filter(|e| e.kind == "document") {
-        kept.cite("document", &e.path, e.line, &e.label);
-    }
+    kept.evidence.extend(other.evidence);
 }
 
 pub(super) fn describe(inventory: &mut Inventory, files: &[Source]) {
     let anchors = clues(files);
     let mut flows = BTreeMap::new();
     for doc in files.iter().filter(|f| !tradeoffs::record_path(&f.path) && documents::current(&f.path, &f.text)) {
-        for mut cap in actions(doc) {
+        for cap in actions(doc) {
             if let Some(kept) = flows.get_mut(&cap.id) {
                 reconcile(kept, cap);
                 continue;
             }
-            if flows.len() >= 32 {
-                continue;
+            if flows.len() < 32 {
+                flows.insert(cap.id.clone(), (cap, vec![]));
             }
+        }
+    }
+    let mut found = vec![];
+    for (mut cap, supporting) in flows.into_values() {
+        if cap.facets.contains_key("conflict") {
+            cap.evidence.extend(supporting);
+        } else {
             let name = key(&cap.name);
             let control = activation(&cap, |term| anchors.contains_key(term)).and_then(|(step, anchor)| {
                 cap.facets.insert("trigger".into(), step);
@@ -279,12 +293,12 @@ pub(super) fn describe(inventory: &mut Inventory, files: &[Source]) {
                     cap.facet(kind, label);
                 }
             }
-            flows.insert(cap.id.clone(), cap);
         }
+        found.push(cap);
     }
-    let mut found = flows.into_values().collect_vec();
     found.sort_by_key(|c| {
         (
+            !c.facets.contains_key("conflict"),
             c.evidence[0].path.contains('/'),
             c.output.is_empty(),
             c.input.is_empty(),
@@ -294,7 +308,11 @@ pub(super) fn describe(inventory: &mut Inventory, files: &[Source]) {
             c.evidence[0].line,
         )
     });
-    for cap in found.into_iter().take(12) {
-        inventory.include(cap);
+    for (index, cap) in found.into_iter().enumerate() {
+        if index < 12 {
+            inventory.include(cap);
+        } else if cap.facets.contains_key("conflict") {
+            inventory.hidden_dispute_files.extend(cap.evidence.into_iter().filter(|e| e.kind == "document").map(|e| e.path));
+        }
     }
 }

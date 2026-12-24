@@ -8,6 +8,10 @@ records! { derive(Debug, Default, PartialEq, Eq)
         pub name: String, pub purpose: String,
         pub capabilities: BTreeMap<String, Capability>,
         pub files: BTreeMap<String, String>, pub omitted: usize,
+        // Keep the local paths, not the discarded claims. Optional passages
+        // must honor disagreements even when the reading list is full.
+        #[serde(default,skip_serializing_if="BTreeSet::is_empty")]
+        pub hidden_dispute_files: BTreeSet<String>,
         #[serde(default,skip_serializing_if="ProjectContext::is_empty")]
         pub context: ProjectContext,
     }
@@ -111,7 +115,8 @@ impl Inventory {
                     c.kind == kind && self.files.contains_key(&c.path) && c.line.is_some_and(|n| n > 0 && n <= 256 * 1024) && clean(&c.label)
                 })
         };
-        self.context.notes.len() <= 32
+        self.hidden_dispute_files.iter().all(|path| self.files.contains_key(path))
+            && self.context.notes.len() <= 32
             && self.context.notes.iter().all(|n| {
                 cited(std::slice::from_ref(&n.source), "document")
                     && self.context.routes.iter().any(|r| {

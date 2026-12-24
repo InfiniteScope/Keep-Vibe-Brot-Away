@@ -10,6 +10,8 @@ mod diagrams;
 mod documents;
 mod entries;
 mod flows;
+mod markdown;
+use markdown::prose_lines;
 #[cfg(test)]
 pub(super) mod replay;
 mod targets;
@@ -52,31 +54,6 @@ fn test_path(path: &str, name: &str) -> bool {
         || name.ends_with("_test.go")
         || name.contains(".test.")
         || name.contains(".spec.")
-}
-
-// Only consider visible prose. Keep original line numbers even when skipping
-// front matter, fenced examples, quoted text and Markdown comments.
-fn prose_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut until = None;
-    text.lines().enumerate().filter_map(move |(index, raw)| {
-        let line = raw.trim_start_matches('\u{feff}').trim();
-        if let Some(end) = until {
-            if line.ends_with(end) {
-                until = None;
-            }
-            return None;
-        }
-        if index == 0 && matches!(line, "---" | "+++") {
-            until = Some(line);
-        } else if let Some(mark) = ["\x60\x60\x60", "~~~"].into_iter().find(|m| line.starts_with(m)) {
-            until = Some(mark);
-        } else if line.contains("<!--") {
-            until = (!line.contains("-->")).then_some("-->");
-        } else if !raw.starts_with("    ") && !raw.starts_with('\t') && !line.starts_with('>') && !line.is_empty() {
-            return Some((index + 1, line));
-        }
-        None
-    })
 }
 
 /// Plain, bounded claims for the optional local preview. The caller verifies
@@ -155,12 +132,16 @@ fn priority(path: &str) -> Option<u8> {
         name.rsplit_once('.').map(|(_, ext)| ext),
         Some("rs" | "ts" | "js" | "jsx" | "tsx" | "mjs" | "cjs" | "py" | "go" | "vue" | "kt" | "java" | "rb" | "cs" | "swift" | "svelte")
     );
+    // Test projects often reuse application filenames such as index.ts.
+    // Only their source files can supply test declarations.
+    if test_path(&lower, name) {
+        return source.then_some(6);
+    }
     Some(match name {
         "readme.md" | "readme.rst" | "readme" | "package.json" | "cargo.toml" | "pyproject.toml" | "go.mod" if name == lower => 0,
         "main.rs" | "lib.rs" | "main.py" | "__main__.py" | "main.ts" | "main.js" | "main.go" | "index.js" | "index.ts" | "app.vue"
         | "app.tsx" | "cli.js" | "cli.ts" | "cli.py" | "tauri.conf.json" => 1,
         "package.json" | "cargo.toml" | "pyproject.toml" | "go.mod" => 2,
-        _ if source && test_path(&lower, name) => 6,
         _ if source && (lower.ends_with(".vue") || lower.ends_with(".tsx") || lower.ends_with(".jsx") || lower.ends_with(".svelte")) => 3,
         _ if source && matches!(name, "routes.py" | "routes.js" | "routes.ts" | "server.py" | "server.js" | "server.ts") => 4,
         _ if name.ends_with(".md") && tradeoffs::record_path(&lower) => 5,

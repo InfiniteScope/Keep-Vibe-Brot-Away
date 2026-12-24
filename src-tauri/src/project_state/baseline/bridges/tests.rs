@@ -161,3 +161,30 @@ fn origins_duplicate_destinations_indirection_and_docstrings_are_not_routes() {
     assert!(routes(&[("screen.ts", SEND), ("client.ts", "other.post('/v1/orders', data)")]).is_empty());
     assert!(routes(&[("screen.ts", SEND), ("server.js", "app.post('/v1/orders', body)")]).is_empty());
 }
+
+#[test]
+fn shadowed_or_replaced_servers_are_not_unique_receivers() {
+    let cases = [
+        ("server.js", "import express from 'express'; const app = express(); function demo(app) { app.post('/v1/orders', createOrder); }"),
+        ("server.js", "import express from 'express'; const app = express(); const demo = (app) => app.post('/v1/orders', createOrder);"),
+        ("server.js", "import express from 'express'; const app = express(); { const app = another(); app.post('/v1/orders', createOrder); }"),
+        ("server.py", "from fastapi import FastAPI\napp = FastAPI()\napp = another()\n@app.post('/v1/orders')\ndef show(): pass"),
+        ("server.py", "from fastapi import FastAPI\napp = FastAPI()\ndef demo(app):\n    @app.post('/v1/orders')\n    def show(): pass"),
+    ];
+    let leaked = cases.iter().filter(|&&server| !routes(&[("client.ts", SEND), server]).is_empty()).collect_vec();
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
+
+#[test]
+fn a_shadowed_factory_or_a_different_property_must_not_supply_a_server() {
+    let cases = [
+        ("server.js", "import express from 'express'; function demo(express) { const app=express(); app.post('/v1/orders', createOrder); }"),
+        ("server.py", "from fastapi import FastAPI as Original\napp = FastAPI()\n@app.post('/v1/orders')\ndef show(): pass"),
+        ("server.py", "from fastapi import FastAPI\nFastAPI = replacement\napp = FastAPI()\n@app.post('/v1/orders')\ndef show(): pass"),
+        ("server.py", "from fastapi import FastAPI\nstore.app = FastAPI()\n@app.post('/v1/orders')\ndef show(): pass"),
+    ];
+    let leaked = cases.iter().filter(|&&server| !routes(&[("client.ts", SEND), server]).is_empty()).collect_vec();
+    assert!(leaked.is_empty(), "{leaked:?}");
+    let exported = format!("{JS}\napp.use(express.json());\napp.listen(3000);\nmodule.exports = app;");
+    pair(routes(&[("client.ts", SEND), ("server.js", &exported)]), "http", "POST /v1/orders", [("client.ts", 1), ("server.js", 3)]);
+}

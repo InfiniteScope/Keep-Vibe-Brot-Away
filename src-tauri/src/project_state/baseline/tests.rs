@@ -316,3 +316,27 @@ fn nested_tests_leave_room_for_late_production_files_and_can_reuse_empty_slots()
     let (unit_only, _) = candidates(tests.iter().map(|s| s.as_bytes()));
     assert_eq!(unit_only.len(), FILES);
 }
+
+#[test]
+fn embedded_markdown_stays_out_of_handoff_and_preview_without_hiding_later_facts() {
+    let text = "# Flow\n~~~~markdown\n~~~text\nExample → Sink\n~~~\n- **Simulate delivery**: Forward parcels to a sandbox.\nDecision: Store test parcels.\nReason: Fast demos.\nDraft → Sink\n~~~~\n- **Track delivery**: Display the current location.\nCourier → Depot";
+    let (inventory, _) = load(vec!["README.md"], 0, |_, _| Some(text.into()));
+    let passages = current_passages("README.md", text);
+    assert_eq!(passages.iter().map(|(n, _)| *n).collect_vec(), [11, 12], "{passages:?}");
+    let actions = inventory.capabilities.values().filter(|c| c.id.starts_with("flow-")).map(|c| c.name.as_str()).collect_vec();
+    assert_eq!(actions, ["Track delivery"]);
+    assert!(inventory.context.choices.is_empty());
+    let route = inventory.context.routes.iter().exactly_one().unwrap();
+    assert_eq!(route.steps, ["Courier", "Depot"]);
+    assert_eq!(route.evidence[0].line, Some(12));
+}
+
+#[test]
+fn test_entry_names_cannot_exhaust_the_production_sample() {
+    let production = (0..FILES - 20).map(|n| format!("src/services/order{n}.rs")).collect_vec();
+    let tests = (0..FILES).map(|n| format!("tests/case{n}/index.ts")).collect_vec();
+    let (picked, omitted) = candidates(tests.iter().chain(&production).map(|s| s.as_bytes()));
+    assert_eq!(picked.len(), FILES);
+    assert_eq!(picked.len() + omitted, production.len() + tests.len());
+    assert_eq!(picked.iter().filter(|s| s.starts_with("src/")).count(), production.len());
+}

@@ -11,6 +11,17 @@ const SUPERSEDED: &[&str] = &[
     "obsolete",
     "outdated",
     "retired",
+    "withdrawn",
+    "rejected",
+    "declined",
+    "not approved",
+    "not accepted",
+    "not adopted",
+    "已否决",
+    "已撤回",
+    "未通过",
+    "未批准",
+    "未接受",
     "draft",
     "proposed",
     "planned",
@@ -28,6 +39,10 @@ const SUPERSEDED: &[&str] = &[
     "草案",
     "草稿",
 ];
+
+pub(super) fn superseded(s: &str) -> bool {
+    contains_any(s, SUPERSEDED)
+}
 
 pub(super) fn current_path(lower: &str) -> bool {
     !lower.trim_end_matches(".md").split(['/', '.']).any(|segment| {
@@ -126,8 +141,7 @@ pub(super) fn current(path: &str, text: &str) -> bool {
             match key.trim() {
                 "status" | "state" | "document status" | "状态" | "文档状态" => {
                     let state = value.split(['|', '｜', '（', '(']).next().unwrap_or_default().trim();
-                    if contains_any(state, SUPERSEDED)
-                        || matches!(state, "archive" | "legacy" | "proposal" | "历史" | "过时" | "废弃" | "归档" | "计划中")
+                    if superseded(state) || matches!(state, "archive" | "legacy" | "proposal" | "历史" | "过时" | "废弃" | "归档" | "计划中")
                     {
                         return false;
                     }
