@@ -513,7 +513,7 @@ fn interrupted_links() {
     assert_eq!(lab.one(Action::Configure, None).finish(), "written");
     assert_eq!(fs::metadata(&backup).unwrap().nlink(), 1);
     assert_eq!(fs::read(backup).unwrap(), bad);
-    assert_eq!(settings::load_settings(&lab.profile()).unwrap().daily_budget, 137);
+    assert_eq!(crate::settings::load_settings(&lab.profile()).unwrap().daily_budget, 137);
     assert_clean(&lab.profile());
 }
 
