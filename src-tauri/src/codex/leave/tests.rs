@@ -15,6 +15,32 @@ fn prompt(core: &Core) -> Prompt {
 }
 
 #[test]
+fn native_quit_never_blocks_the_ui_or_races_a_poll() {
+    let poll = tokio::sync::Mutex::new(());
+    let core = Mutex::new(linked());
+    assert!(!native_exit_ready(&poll, &core));
+    {
+        let mut locked = core.lock();
+        locked.codex_pending = 0;
+        assert!(!native_exit_ready(&poll, &core));
+        assert!(!locked.codex_leave.exiting);
+    }
+    {
+        let _write = poll.try_lock().unwrap();
+        assert!(!native_exit_ready(&poll, &core));
+        core.lock().codex_pending = 1;
+    }
+    assert!(!native_exit_ready(&poll, &core));
+    assert!(!allow_exit(&mut core.lock()));
+    assert_eq!(prompt(&core.lock()).count, 1);
+    core.lock().codex_pending = 0;
+    assert!(core.lock().codex_leave.finish_batch(0));
+    assert!(native_exit_ready(&poll, &core));
+    assert!(core.lock().codex_leave.exiting);
+    assert!(native_exit_ready(&poll, &core));
+}
+
+#[test]
 fn exit_from_either_menu_or_the_os_is_guarded_until_the_batch_is_saved() {
     let mut core = linked();
     assert!(!allow_exit(&mut core));

@@ -3,6 +3,9 @@
 use super::*;
 use tokio::sync::Notify;
 
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+
 #[derive(Clone)]
 pub(super) enum Action {
     Exit,
@@ -98,17 +101,40 @@ pub(crate) fn on_event(app: &AppHandle, event: tauri::RunEvent) {
         && !state.core.lock().codex_leave.exiting
     {
         api.prevent_exit();
-        let state = state.inner().clone();
-        spawn(async move {
-            let exit = after_poll(&state.codex_poll, &state.core, allow_exit).await;
-            if exit {
-                state.app.exit(0);
-            } else {
-                windows::settings_open(state.app.clone(), None);
-                changed(&state.app);
-            }
-        });
+        schedule_exit(state.inner().clone());
     }
+}
+
+fn schedule_exit(state: Arc<AppState>) {
+    spawn(async move {
+        let exit = after_poll(&state.codex_poll, &state.core, allow_exit).await;
+        if exit {
+            state.app.exit(0);
+        } else {
+            windows::settings_open(state.app.clone(), None);
+            changed(&state.app);
+        }
+    });
+}
+
+// Let AppKit finish an ordinary quit synchronously. Never block its main
+// thread on an in-flight write or start a nested modal loop around a webview.
+#[cfg(any(target_os = "macos", test))]
+fn native_exit_ready(poll: &tokio::sync::Mutex<()>, core: &Mutex<Core>) -> bool {
+    let Ok(_poll) = poll.try_lock() else { return false };
+    let Some(mut core) = core.try_lock() else { return false };
+    core.codex_leave.exiting || (core.codex_pending == 0 && allow_exit(&mut core))
+}
+
+#[cfg(target_os = "macos")]
+fn request_native_exit(state: Arc<AppState>) -> bool {
+    if native_exit_ready(&state.codex_poll, &state.core) {
+        return true;
+    }
+    // Cancel this native request and let the same Tauri quit path wait for
+    // the observer, re-evaluate the outstanding batch and show its prompt.
+    schedule_exit(state);
+    false
 }
 
 async fn after_poll<T>(poll: &tokio::sync::Mutex<()>, core: &Mutex<Core>, decide: impl FnOnce(&mut Core) -> T) -> T {

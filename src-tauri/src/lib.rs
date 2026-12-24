@@ -248,6 +248,11 @@ pub fn run() {
             }
             windows::setup(handle);
 
+            #[cfg(target_os = "macos")]
+            if let Err(error) = codex::leave::macos::install(&state_arc) {
+                log::warn!("无法启用 macOS 原生退出确认，仍可从应用菜单或托盘安全退出。{error}");
+            }
+
             // 启动本地 HTTP 摄入服务(127.0.0.1 随机端口 + 随机 token)
             crate::http::start_server(handle);
 
