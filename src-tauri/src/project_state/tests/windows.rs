@@ -42,7 +42,7 @@ fn windows_handoff_checkout() {
         // Only the isolated, branch-bound checkout projection is exported.
         // This process never opens the installed profile or a user's decisions.
         if std::env::var("KVBA_EXPORT_LOCAL_HANDOFF").as_deref() == Ok("1") {
-            let output = root.join(".kvba/verification/handoff-checkout");
+            let output = fixture_dir("handoff-checkout");
             fs::create_dir_all(&output).unwrap();
             fs::write(output.join("view.json"), serde_json::to_vec_pretty(&first).unwrap()).unwrap();
         }

@@ -18,6 +18,17 @@ mod scale;
 #[cfg(windows)]
 mod windows;
 
+// A gauntlet run gets a fresh directory. Keep the documented locations for
+// developers exporting a single fixture directly with Cargo.
+fn fixture_dir(name: &str) -> PathBuf {
+    if let Some(dir) = std::env::var_os("KVBA_TEST_HANDOFF_DIR") {
+        let dir = PathBuf::from(dir);
+        assert!(dir.is_absolute(), "KVBA_TEST_HANDOFF_DIR must be an absolute test directory");
+        return dir;
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join(".kvba/verification").join(name)
+}
+
 /// Real trees, with a synthetic local decision and command history. This is
 /// only a UI fixture, never a read from the application's data directory.
 #[tokio::test]
@@ -50,7 +61,7 @@ async fn export_handoff_ui_fixture() {
     assert!(!view.to_string().contains("--filter"));
     assert_eq!(view["passed"].as_array().unwrap().len(), 1);
     assert!(!view["pending"].as_array().unwrap().is_empty());
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join(".kvba/verification/handoff-ui");
+    let dir = fixture_dir("handoff-ui");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("sample.json"), serde_json::to_vec_pretty(&view).unwrap()).unwrap();
 }

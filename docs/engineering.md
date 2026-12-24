@@ -107,6 +107,23 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::qq::tes
 
 ## 本地验证
 
+### 一轮 Gauntlet 回归
+
+先按下文准备前端依赖、Playwright 和浏览器，在本机缓存好 Cargo 依赖。Windows 默认使用 Edge，可通过 `KVBA_BROWSER` 指定其他已安装的浏览器通道。以下命令在桌面仓库根目录运行，任选一条。
+
+```powershell
+node tools/gauntlet.mjs
+node tools/gauntlet.mjs --history --screenshots --adapters ../kvba-adapters
+```
+
+默认依次检查内置 Codex 解析库、前端类型及构建、Rust 格式和 Clippy、离线测试、合成历史压力测试、界面测试。Windows 还会在独立进程验证变更卡、同秒回合、项目接手、解读预览和本机 RSS。任何一步失败或指定的 Rust 集成用例没有运行都会停止。修复后重新运行，每轮日志单独保存在 `.kvba/verification/gauntlet-*`。
+
+- `--history` 需要本仓库完整历史。回放接手基线、变更卡和简报，生成历史接手样本。Windows 还会只读采样当前工作区，连续核对六次，再把结果交给无头浏览器。请在采样期间保持工作区稳定。
+- `--screenshots` 保存界面截图。与历史回放合用时，截图和样本可能包含当前仓库的文件名、文档片段及提交标题，请留在本机。
+- `--adapters <目录>` 比对指定的本地适配器仓库。Windows 还会执行该目录中的 Qoder 钩子，请只指定可信的源码目录。
+
+脚本只选取能隔离运行的集成用例，不会安装依赖、打开真实会话、连接手机或发布站点。它也不会覆盖下文单独导出的接手样本。
+
 ### 前端
 
 ```powershell
