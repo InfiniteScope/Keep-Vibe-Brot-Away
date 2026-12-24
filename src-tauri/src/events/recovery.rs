@@ -2,10 +2,8 @@
 //! Only the local JSONL envelope carries this receipt. The HTTP event type
 //! ignores it, and the original commands and output stay in their own rows.
 use super::*;
-use std::io::{Read, Seek, SeekFrom};
+use crate::state::{LOG_BYTES, log_tail as tail};
 use workunit::CompletedWorkUnit;
-
-const LOG_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Mark {
@@ -96,22 +94,6 @@ pub(super) fn write(path: &Path, live: &ProjectLive) -> anyhow::Result<()> {
         bytes.extend_from_slice(&receipt.line);
     }
     store::write_atomic(path, &bytes).map_err(Into::into)
-}
-
-// A legacy file can exceed today's budget. Read one extra byte to distinguish
-// a complete first line at the exact limit from the tail of an older event.
-fn tail(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    let start = len.saturating_sub(LOG_BYTES as u64 + 1);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = vec![0; (len - start) as usize];
-    file.read_exact(&mut bytes)?;
-    if bytes.len() > LOG_BYTES {
-        let skip = bytes.iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| n + 1);
-        bytes.drain(..skip);
-    }
-    Ok(bytes)
 }
 
 pub(crate) fn read(path: &Path, key: &str, live: &mut ProjectLive) {

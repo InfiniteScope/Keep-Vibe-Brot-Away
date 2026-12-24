@@ -247,7 +247,7 @@ Windows 默认数据目录为 `%APPDATA%\dev.kvba.app`：
 | `settings.json` / `secrets.enc` | 普通设置与加密后的模型密钥 |
 | `queue.json` / `history.json` | 待消费队列与历史记录 |
 | `cooldown.json` / `budget.json` / `stats.json` | 节奏、预算与运行统计 |
-| `decision-log.jsonl` | 旧门控决策日志 |
+| `decision-log.jsonl` | 旧门控决策日志，保留最近 200 条可读记录，磁盘追加到 400 行或 8 MiB 时整理。文件末尾缺少换行时，先按完整记录重写，单条损坏不影响其他行 |
 | `projects/<project-key>/events.log` | 最多 200 条归一化事件，合计不超过 8 MiB |
 | `projects/<project-key>/facts.json` | 兼容记忆层的项目事实 |
 | `projects/<project-key>/cognition.json` | v3 项目状态、接手记录和近期工作证据 |

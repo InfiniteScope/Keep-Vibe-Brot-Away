@@ -11,7 +11,7 @@
 //! ├─ budget.json          当日 LLM 调用预算快照
 //! ├─ stats.json           运行统计(当日 + 历史累计)
 //! ├─ batch.json           攒批缓冲(预算耗尽时暂存的门控通过项)
-//! ├─ decision-log.jsonl   门控决策日志(滚动 200 条)
+//! ├─ decision-log.jsonl   门控决策日志(内存 200 条,磁盘最多 400 条且至多 8 MiB)
 //! ├─ endpoint.json        本地 HTTP 端点信息(端口 + 握手 token)
 //! └─ projects/<sha256(path)[..16]>/
 //!    ├─ events.log        归一化事件滚动日志(JSONL,最近 200 条且至多 8 MiB)
@@ -221,23 +221,61 @@ pub(crate) fn push_recent<T>(list: &mut VecDeque<T>, item: T, keep: usize) {
     list.drain(..list.len().saturating_sub(keep));
 }
 
+pub(crate) const LOG_BYTES: usize = 8 * 1024 * 1024;
+
+// Read one extra byte to distinguish a complete first line at the exact
+// limit from the tail of a truncated event or gate decision.
+fn complete_rows(bytes: &[u8]) -> &[u8] {
+    if bytes.len() <= LOG_BYTES {
+        return bytes;
+    }
+    let tail = &bytes[bytes.len() - LOG_BYTES - 1..];
+    tail.iter().position(|&b| b == b'\n').map_or(&[], |n| &tail[n + 1..])
+}
+
+pub(crate) fn log_tail(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(LOG_BYTES as u64 + 1);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0; (len - start) as usize];
+    file.read_exact(&mut bytes)?;
+    let skip = bytes.len() - complete_rows(&bytes).len();
+    bytes.drain(..skip);
+    Ok(bytes)
+}
+
 fn write_log<T: Serialize>(path: &Path, log: &VecDeque<T>) -> anyhow::Result<()> {
     let mut bytes = Vec::new();
     for value in log {
         serde_json::to_writer(&mut bytes, value)?;
         bytes.push(b'\n');
     }
-    store::write_atomic(path, &bytes).map_err(Into::into)
+    let rows = complete_rows(&bytes);
+    anyhow::ensure!(log.is_empty() || !rows.is_empty(), "单条决策记录超过日志上限");
+    store::write_atomic(path, rows).map_err(Into::into)
 }
 
 pub(crate) fn append_log<T: Serialize>(path: &Path, log: &VecDeque<T>, limit: usize) -> anyhow::Result<()> {
-    use std::io::Write;
+    use std::io::{Read, Write};
     let Some(value) = log.back() else { return Ok(()) };
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
-    fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(&bytes)?;
-    let oversized = fs::read(path)?.iter().filter(|&&c| c == b'\n').nth(limit).is_some();
-    if oversized { write_log(path, log) } else { Ok(()) }
+    anyhow::ensure!(bytes.len() <= LOG_BYTES, "单条决策记录超过日志上限");
+    let mut file = fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let size = file.metadata()?.len();
+    if size <= (LOG_BYTES - bytes.len()) as u64 {
+        let mut prior = vec![0; size as usize];
+        file.read_exact(&mut prior)?;
+        if (prior.is_empty() || prior.ends_with(b"\n")) && prior.iter().filter(|&&c| c == b'\n').count() < limit {
+            file.write_all(&bytes)?;
+            return Ok(());
+        }
+    }
+    // An interrupted line must never be joined to the next JSON value.
+    drop(file);
+    write_log(path, log)
 }
 
 // Optional UI caches may be missing. Cognition has its own checked loader below.
@@ -250,14 +288,21 @@ pub(crate) fn write_json(path: impl AsRef<Path>, data: &impl Serialize) -> anyho
 }
 
 fn recent<T: serde::de::DeserializeOwned>(path: PathBuf, limit: usize) -> VecDeque<T> {
-    let text = fs::read_to_string(&path).unwrap_or_else(|e| {
-        when!(e.kind() != std::io::ErrorKind::NotFound => log::warn!("读取 {} 失败，{e}", path.display()));
-        String::new()
+    let bytes = log_tail(&path).unwrap_or_else(|e| {
+        when!(e.kind() != io::ErrorKind::NotFound => log::warn!("决策日志读取失败，{:?}", e.kind()));
+        Vec::new()
     });
-    let lines = text.lines().rev().take(limit);
-    let (count, mut records) = (lines.clone().count(), VecDeque::new());
-    lines.filter_map(|line| serde_json::from_str(line).ok()).for_each(|v| records.push_front(v));
-    when!(records.len() < count => log::warn!("{} 有 {} 条记录无法解析，已跳过", path.display(), count - records.len()));
+    let (mut dropped, mut records) = (0, VecDeque::new());
+    for line in bytes.strip_suffix(b"\n").unwrap_or(&bytes).rsplit(|&b| b == b'\n') {
+        if records.len() == limit || bytes.is_empty() {
+            break;
+        }
+        match serde_json::from_slice(line) {
+            Ok(value) => records.push_front(value),
+            Err(_) => dropped += 1,
+        }
+    }
+    when!(dropped > 0 => log::warn!("决策日志有 {dropped} 条记录无法解析，已跳过"));
     records
 }
 
@@ -634,6 +679,42 @@ mod tests {
     fn project_key_keeps_different_projects_apart() {
         assert_ne!(project_key(r"C:\repo\app"), project_key(r"C:\repo\other"));
         assert_eq!(normalize_project_path(""), "");
+    }
+
+    #[test]
+    fn a_missing_final_newline_cannot_merge_the_next_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        for bytes in [b"1\n2".as_slice(), b"1\n2\n{\"cut\":"] {
+            let path = dir.path().join("decisions");
+            fs::write(&path, bytes).unwrap();
+            let mut log = recent::<i32>(path.clone(), 4);
+            log.push_back(3);
+            append_log(&path, &log, 8).unwrap();
+            assert_eq!(recent::<i32>(path, 4), VecDeque::from([1, 2, 3]));
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_in_one_decision_does_not_hide_surrounding_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("decisions");
+        fs::write(&path, b"0\n1\r\n\xff\n2\ninvalid\n3\n").unwrap();
+        assert_eq!(recent::<i32>(path, 3), VecDeque::from([1, 2, 3]));
+    }
+
+    #[test]
+    fn oversized_decision_files_restore_only_a_bounded_tail_before_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("decisions");
+        let mut bytes = b"1\n".to_vec();
+        bytes.resize(8 * 1024 * 1024 + 10, b'x');
+        bytes.extend_from_slice(b"\n2\n");
+        fs::write(&path, bytes).unwrap();
+        let mut log = recent::<i32>(path.clone(), 4);
+        assert_eq!(log, VecDeque::from([2]));
+        log.push_back(3);
+        append_log(&path, &log, 8).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"2\n3\n");
     }
 
     #[test]
