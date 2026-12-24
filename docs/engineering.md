@@ -188,8 +188,11 @@ Windows 可在独立进程验证 Codex 本地接入。测试使用临时工作�
 
 ```powershell
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::windows_repository_to_card -- --ignored --exact --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::windows_preview_only_changes -- --ignored --exact --nocapture
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib workflow::tests::windows_two_turns_in_same_second -- --ignored --exact
 ```
+
+第二项用一个普通测试声明核对「看变化」里能查到依据，自动队列和历史为空。
 
 只有在用户明确授权、当前仓库有正在进行的 Codex 回合时，才运行下列只读核对。它要求检测到当前仓库的实际活动并成功读取该仓库的 Git 变更，只报告状态和数量，不写入 KVBA 生产目录。另有跨目录状态授权时可为测试进程设置 `KVBA_VERIFY_ALL_STATUS=1`。另有名称授权时可再设置 `KVBA_VERIFY_SHOW_NAMES=1`，只报告具有名称的行数。
 
@@ -198,7 +201,7 @@ $env:KVBA_VERIFY_CODEX_PROJECT = (Get-Location).Path
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::live_project_metadata -- --ignored --nocapture
 ```
 
-在上述授权范围内，若本仓库有可投递的工作区变更，Windows 还可以复核从两个虚构主会话到真实 Git 变更卡的流程。测试限定当前源码仓库，用临时目录保存会话、队列、历史和认知数据，检查其他目录不会创建项目。工作区干净或只有被过滤的变更时不适用。
+在上述授权范围内，若本仓库有可投递的工作区变更，Windows 还可以复核从两个虚构主会话到真实 Git 变更卡的流程。测试限定当前源码仓库，用临时目录保存会话、队列、历史和认知数据，检查其他目录不会创建项目。工作区干净或只有被过滤的变更时不适用。若提示 `noFinding` 且当前改动只新增普通测试或公开函数声明，可保留下面的项目变量并改跑 `codex::tests::windows_readonly_worktree_preview`，核对本仓库的手动预览。
 
 ```powershell
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::windows_readonly_worktree_to_card -- --ignored --exact --nocapture

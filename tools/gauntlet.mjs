@@ -64,6 +64,7 @@ run("rust", "cargo", ["test", ...locked], /test result: ok\. [1-9]\d* passed;/);
 isolated("scale", "project_state::tests::scale::measure_handoff_round_trips");
 if (windows) {
   isolated("cards", "codex::tests::windows_repository_to_card");
+  isolated("manual-review", "codex::tests::windows_preview_only_changes");
   isolated("same-second", "workflow::tests::windows_two_turns_in_same_second");
   isolated("handoff", "project_state::tests::windows::windows_handoff_round_trip");
   isolated("preview", "project_state::orientation::loopback::windows_preview_round_trip");
