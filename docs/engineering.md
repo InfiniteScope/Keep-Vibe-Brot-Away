@@ -1,6 +1,6 @@
 # 工程指南
 
-> 状态：Current ｜ 受众：贡献者与维护者 ｜ 权威范围：长期工程规则、验证命令、CI 与发布 ｜ 最近核对：2026-12-20
+> 状态：Current ｜ 受众：贡献者与维护者 ｜ 权威范围：长期工程规则、验证命令、CI 与发布 ｜ 最近核对：2026-12-24
 
 ## 开始修改前
 
@@ -113,16 +113,30 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::qq::tes
 
 ```powershell
 node tools/gauntlet.mjs
-node tools/gauntlet.mjs --history --screenshots --adapters ../kvba-adapters
+node tools/gauntlet.mjs --stress --history --screenshots --adapters ../kvba-adapters
 ```
 
-默认依次检查内置 Codex 解析库、前端类型及构建、Rust 格式和 Clippy、离线测试、合成历史压力测试、界面测试。Windows 还会在独立进程验证变更卡、同秒回合、项目接手、解读预览和本机 RSS。命令失败、指定的 Rust 集成用例未运行、Node 测试跳过或取消、未生成请求的截图，以及检测到 Git 提交切换都会使本轮失败。Windows 的本地接手样本还会核对起始提交。修复后重新运行，每轮日志单独保存在 `.kvba/verification/gauntlet-*`。`summary.json` 记录起始版本、是否有本机改动、每步日志名、耗时和通过情况。未提交文件仍需自行保持稳定。
+默认依次检查内置 Codex 解析库、前端类型及构建、Rust 格式和 Clippy、离线测试、合成历史压力测试、跨进程写入与强杀恢复、界面测试。Windows 还会在独立进程验证变更卡、同秒回合、项目接手、解读预览和本机 RSS。命令失败、指定的 Rust 集成用例未运行、子进程计数或断点记录不完整、Node 测试跳过或取消、未生成请求的截图，以及检测到 Git 提交切换都会使本轮失败。Windows 的本地接手样本还会核对起始提交。修复后重新运行，每轮日志单独保存在 `.kvba/verification/gauntlet-*`。`summary.json` 记录起始版本、是否有本机改动、每步日志名、耗时和通过情况。未提交文件仍需自行保持稳定。
 
+- `--stress` 追加 16 轮六进程同版本竞争、384 次额度申请、96 段提示追加和 4 轮分阶段强杀。仅使用临时目录中的虚构数据。详情见下文。
 - `--history` 需要本仓库完整历史。回放接手基线、变更卡和简报，生成历史接手样本。Windows 还会只读采样当前工作区，连续核对六次，再把结果交给无头浏览器。请在采样期间保持工作区稳定。
 - `--screenshots` 保存界面截图。与历史回放合用时，截图和样本可能包含当前仓库的文件名、文档片段及提交标题，请留在本机。
 - `--adapters <目录>` 比对指定的本地适配器仓库。Windows 还会执行该目录中的 Qoder 钩子，请只指定可信的源码目录。
 
 脚本只选取能隔离运行的集成用例，不会安装依赖、打开真实会话、连接手机或发布站点。它也不会覆盖下文单独导出的接手样本。
+
+### 单独复现写入竞争和强杀恢复
+
+在仓库根目录运行，Cargo 依赖需已缓存。按完整测试名选择，避免启动依赖私人会话或设备的其他测试。
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib state::process_tests::crash_recovery -- --ignored --exact --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib state::process_tests::stress_writers -- --ignored --exact --nocapture
+```
+
+父进程用管道同时放行竞争者，等待子进程确认到达目标位置后，用创建时取得的子进程句柄终止并回收。每次重启重新打开同一个临时数据目录，检查提交内容、重复项、计数与备份。生产程序不编译这些停点。Windows 分支还使用无窗口 Tauri、回环 HTTP 端点与本机模拟模型，验证事件重报和已保存稿件的复用。
+
+`crash-recovery.log` 和 `writer-stress.log` 末尾的 `kvba-processes` 记录每轮实测的启动数、正常结束数、终止数与各断点命中数。`synced` 位于临时文件刷新后、发布前，`replaced` 位于文件名切换后。提示词文件只测持锁未写和刷新完毕两处。强杀覆盖进程退出，未模拟硬件断电、磁盘控制器丢写或第三方程序强行替换文件。
 
 ### 前端
 

@@ -5,9 +5,10 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { processProof } from "./gauntlet-processes.mjs";
 
 const { values } = parseArgs({ options: {
-  history: { type: "boolean" }, screenshots: { type: "boolean" }, adapters: { type: "string" },
+  history: { type: "boolean" }, screenshots: { type: "boolean" }, adapters: { type: "string" }, stress: { type: "boolean" },
 } });
 const root = fileURLToPath(new URL("../", import.meta.url));
 const windows = process.platform === "win32";
@@ -38,7 +39,7 @@ function source(cwd) {
 const report = {
   startedAt: new Date().toISOString(), platform: process.platform, arch: process.arch, node: process.version,
   checkout: source(root), adapters: adapters ? source(adapters) : null,
-  history: !!values.history, screenshots: !!values.screenshots, steps: [],
+  history: !!values.history, screenshots: !!values.screenshots, stress: !!values.stress, steps: [],
 };
 let complete = false;
 process.on("exit", code => {
@@ -72,6 +73,7 @@ function run(name, command, args, expect) {
     fail(result.status === 0 ? name + " did not report a complete test run" : name + " failed");
   }
   console.log("ok", proof?.[0].trim() ?? "", Math.round(elapsedMs / 100) / 10 + "s");
+  return output;
 }
 const node = (name, ...args) => run(name, process.execPath, args);
 const test = (name, ...files) => run(name, process.execPath, ["--test", "--test-reporter=tap", ...files],
@@ -80,10 +82,23 @@ const manifest = ["--manifest-path", "src-tauri/Cargo.toml"];
 const locked = [...manifest, "--locked", "--offline"];
 const isolated = (name, ...tests) => run(name, "cargo", [
   "test", ...locked, "--lib", "--", "--ignored", "--exact", "--nocapture", ...tests,
-], new RegExp("test result: ok[.] " + tests.length + " passed;"));
+], new RegExp("test result: ok[.] " + tests.length + " passed; 0 failed; 0 ignored;"));
+
+function processDrill(name, testName, rounds) {
+  const output = isolated(name, "state::process_tests::" + testName);
+  const step = report.steps.at(-1);
+  const result = processProof(output, windows, rounds);
+  if (!result) {
+    step.passed = false;
+    fail(name + " did not account for its child processes and recovery checkpoints");
+  }
+  step.processes = result;
+  console.log("  Workers", result.started, "finished", result.finished, "killed at checkpoints", result.killed);
+}
 
 node("vendor", "tools/vendor-codex-local.mjs", "--check");
 test("vendor-tests", "tests/vendor-codex-local.cjs");
+test("gauntlet-tests", "tests/gauntlet-processes.mjs");
 if (adapters) {
   node("vendor-source", "tools/vendor-codex-local.mjs", "--check", adapters);
   node("shared", "tests/check-adapters.cjs", adapters);
@@ -94,6 +109,8 @@ run("fmt", "cargo", ["fmt", ...manifest, "--all", "--check"]);
 run("clippy", "cargo", ["clippy", ...locked, "--all-targets", "--", "-D", "warnings"]);
 run("rust", "cargo", ["test", ...locked], /test result: ok\. [1-9]\d* passed;/);
 isolated("scale", "project_state::tests::scale::measure_handoff_round_trips");
+processDrill("crash-recovery", "crash_recovery", 1);
+if (values.stress) processDrill("writer-stress", "stress_writers", 4);
 if (windows) {
   isolated("cards", "codex::tests::windows_repository_to_card");
   isolated("manual-review", "codex::tests::windows_preview_only_changes");
