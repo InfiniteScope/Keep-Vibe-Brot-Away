@@ -186,9 +186,12 @@ impl Timeline {
 
     pub(super) fn month(&self, now: i64) -> (Option<&Checkpoint>, bool) {
         let cutoff = now.saturating_sub(30 * 86_400);
-        match self.daily.iter().rev().find(|p| p.at <= cutoff) {
+        // An older branch or a wall-clock rollback can leave unusable points
+        // in the daily ring. Neither should hide this segment's own history.
+        let mut samples = self.daily.iter().filter(|p| p.segment == self.segment && p.at <= now);
+        match samples.clone().rfind(|p| p.at <= cutoff) {
             Some(point) if cutoff - point.at < 86_400 => (Some(point), true),
-            _ => (self.daily.iter().find(|p| p.at >= cutoff), false),
+            _ => (samples.find(|p| p.at >= cutoff), false),
         }
     }
 }

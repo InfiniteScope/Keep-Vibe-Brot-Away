@@ -149,7 +149,9 @@ matches!(intent, "回合结束" | "回合结束(停止钩子应答)" | "本轮�
 fn extract_executions(events: &[NormalizedEvent]) -> Vec<ExecutionRecord> {
     let mut seen = HashSet::new();
     let mut records = Vec::new();
-    for event in events {
+    // Use the same callbacks as extract_tests. A tool.started payload is
+    // retained in the event log, but must not reserve the completion's ID.
+    for event in events.iter().filter(|e| e.event_type == "tool.completed") {
         let Some(exec) = event.execution.as_ref() else {
             continue;
         };
@@ -198,7 +200,8 @@ fn extract_tests(events: &[NormalizedEvent]) -> Vec<TestResult> {
                 continue;
             }
             let cmd = exec.command.trim();
-            let trusted = cmd.chars().count() < crate::events::MAX_COMMAND_CHARS && standalone(cmd).is_some();
+            // Truncation can land on spaces before an unseen shell operator.
+            let trusted = exec.command.chars().count() < crate::events::MAX_COMMAND_CHARS && standalone(cmd).is_some();
             (cmd, if trusted { evidence_status(exec) } else { TestStatus::Unknown })
         } else {
             (event.excerpt.intent.trim(), check_status(event))
@@ -611,6 +614,132 @@ mod tests {
         let completed = aggregate_at_boundary(&events, "end").unwrap();
         assert_eq!(completed.work_unit.executions.len(), 1);
         assert_eq!(completed.work_unit.tests.len(), 1);
+    }
+
+    #[test]
+    fn an_execution_start_never_steals_the_completed_scope_or_result() {
+        let mut start = exec_event("start", "a", 10, "cargo test", "call-1", None, "unknown");
+        start.event_type = "tool.started".into();
+        let mut end = event("end", "turn.ended", "a", 12, "done");
+        let running = aggregate_at_boundary(&VecDeque::from([start.clone(), end.clone()]), "end").unwrap().work_unit;
+        assert!(running.executions.is_empty(), "a later completion would be discarded as a replay");
+        let mut done = exec_event("done", "a", 11, "npm test", "call-1", Some(1), "transcript");
+        done.execution.as_mut().unwrap().cwd = "C:/repo/web".into();
+        let mut hook = event("hook", "tool.completed", "a", 12, "npm test");
+        hook.excerpt.exit_code = Some(0);
+        end.ts = 13;
+        let unit = aggregate_at_boundary(&VecDeque::from([start, done, hook, end]), "end").unwrap().work_unit;
+        assert_eq!(unit.events, ["start", "done", "hook", "end"]);
+        assert_eq!(unit.executions.len(), 1);
+        let result = &unit.executions[0];
+        assert_eq!((&*result.event_id, &*result.command, &*result.cwd), ("done", "npm test", "C:/repo/web"));
+        let outcomes = unit.check_outcomes();
+        assert_eq!(outcomes.len(), 2);
+        let (_, scoped) = outcomes.iter().find(|(k, _)| k.scoped).unwrap();
+        assert_eq!((scoped.test.status, scoped.ended_at), (TestStatus::Failed, Some(11)));
+    }
+
+    #[test]
+    fn an_adapter_reusing_event_ids_does_not_transfer_an_exit_code_or_an_unknown_directory() {
+        let mut fail = exec_event("reused", "a", 10, "npm test", "call-1", Some(1), "adapter");
+        let mut pass = exec_event("reused", "a", 11, "cargo test", "call-2", Some(0), "adapter");
+        let clean = exec_event("unique", "a", 11, "go test", "call-3", Some(0), "adapter");
+        let end = event("end", "turn.ended", "a", 12, "done");
+        let mixed = VecDeque::from([fail.clone(), pass.clone(), clean, end.clone()]);
+        let unit = aggregate_at_boundary(&mixed, "end").unwrap().work_unit;
+        assert_eq!(unit.tests.len(), 3);
+        assert_eq!(unit.executions.len(), 3);
+        assert_eq!(unit.checks().map(|t| &*t.name).collect_vec(), ["go test"]);
+
+        pass.execution.as_mut().unwrap().command = "npm test".into();
+        let next = event("next", "turn.ended", "a", 14, "done");
+        for cwd in [String::new(), "a".repeat(crate::events::MAX_CWD_CHARS), "C:/repo/web".into()] {
+            fail.execution.as_mut().unwrap().cwd.clone_from(&cwd);
+            pass.execution.as_mut().unwrap().cwd.clone_from(&cwd);
+            let turns = VecDeque::from([fail.clone(), end.clone(), pass.clone(), next.clone()]);
+            let key = |id| *aggregate_at_boundary(&turns, id).unwrap().work_unit.scoped_checks().first_key_value().unwrap().0;
+            assert_eq!(key("end") == key("next"), cwd == "C:/repo/web");
+        }
+    }
+
+    #[test]
+    fn a_cropped_command_ending_in_whitespace_cannot_supply_a_result() {
+        for exit in [0, 1] {
+            let cmd = format!("npm test {} && echo done", "例".repeat(crate::events::MAX_COMMAND_CHARS - 10));
+            let e = exec_event("exec", "a", 9, &cmd, "one", Some(exit), "adapter").sanitize().unwrap();
+            assert!(e.execution.as_ref().unwrap().command.ends_with(' '));
+            assert_eq!(extract_tests(&[e])[0].status, TestStatus::Unknown);
+        }
+    }
+
+    #[test]
+    fn a_hook_cannot_claim_the_directory_of_a_different_tool_callback() {
+        let mut hook = event("shared", "tool.completed", "a", 5, "npm test");
+        hook.excerpt.exit_code = Some(0);
+        let other = exec_event("shared", "a", 6, "echo hello", "independent", Some(0), "adapter");
+        let end = event("end", "turn.ended", "a", 7, "done");
+        let u = aggregate_at_boundary(&VecDeque::from([hook, other, end]), "end").unwrap().work_unit;
+        assert_eq!(u.tests.len(), 1);
+        assert_eq!(u.executions.len(), 1);
+        assert_eq!(u.checks().count(), 0);
+    }
+
+    #[test]
+    fn non_running_tool_modes_never_verify_a_test_or_a_build() {
+        for cmd in [
+            "node --test -v",
+            "tsc --noEmit --showConfig",
+            "tsc --noEmit --listFilesOnly",
+            "tsc --noEmit --noCheck",
+            "gradle test -m",
+            "./gradlew test --test-dry-run",
+            "gradlew.bat test -x test",
+            r".\gradlew.bat test --exclude-task=test",
+            "mvn test -DskipTests",
+            "mvn test -Dmaven.test.skip=true",
+            "go test ./... -n",
+            "go build -n ./...",
+            "dotnet test -t",
+            "python -m pytest --fixtures",
+            "pytest --setup-plan",
+            "pytest --setup-only",
+        ] {
+            assert!(check(cmd).is_some(), "{cmd}");
+            for code in [0, 1] {
+                let mut legacy = event("legacy", "tool.completed", "a", 9, cmd);
+                legacy.excerpt.exit_code = Some(code);
+                for e in [legacy, exec_event("exec", "a", 9, cmd, "one", Some(code), "adapter")] {
+                    assert!(extract_tests(&[e]).iter().all(|t| t.status == TestStatus::Unknown), "{cmd}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn command_spacing_preserves_class_and_exact_identity_while_short_flags_remain_tool_specific() {
+        for (cmd, kind) in [
+            ("cargo  test --no-run", Check::CompileTests),
+            ("go\ttest ./... -c", Check::CompileTests),
+            ("go test ./... -c=true", Check::CompileTests),
+            ("go test -args -c", Check::Test),
+            ("go test ./... -c=false", Check::Test),
+            ("node --test --test-name-pattern '-v example'", Check::Test),
+            ("pytest -v -m smoke", Check::Test),
+            ("python -m pytest -m integration", Check::Test),
+            ("mvn test -DskipTests=false", Check::Test),
+            ("./gradlew test -x lint", Check::Test),
+            ("tsc --noEmit --listFiles", Check::Types),
+        ] {
+            let e = exec_event("exec", "a", 9, cmd, "one", Some(0), "adapter");
+            assert_eq!(check(cmd).map(|(_, k)| k), Some(kind), "{cmd}");
+            assert_eq!(extract_tests(&[e])[0].status, TestStatus::Passed, "{cmd}");
+        }
+        let events = VecDeque::from([
+            exec_event("a", "a", 8, "npm  run\ttest", "one", Some(1), "adapter"),
+            exec_event("b", "a", 9, "npm run test", "two", Some(0), "adapter"),
+            event("end", "turn.ended", "a", 10, "done"),
+        ]);
+        assert_eq!(aggregate_at_boundary(&events, "end").unwrap().work_unit.checks().count(), 2);
     }
 
     #[test]

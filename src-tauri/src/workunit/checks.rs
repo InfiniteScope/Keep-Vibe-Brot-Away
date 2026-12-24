@@ -53,23 +53,61 @@ fn arguments(cmd: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+fn go_switch(arg: &str, name: &str) -> bool {
+    let Some(arg) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else { return false };
+    let (key, value) = arg.split_once('=').unwrap_or((arg, "true"));
+    key == name && (value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("t"))
+}
+
 pub(super) fn inspection_only(cmd: &str) -> bool {
-    arguments(cmd).any(|arg| {
-        let flag = arg.split_once('=').map_or(arg, |(key, _)| key);
-        matches!(flag, "--help" | "-h" | "--version" | "--dry-run")
+    let mut words = arguments(cmd).peekable();
+    let tool = words.next().unwrap_or_default();
+    let mut forwarded = false;
+    while let Some(arg) = words.next() {
+        let (flag, value) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        if matches!(flag, "--help" | "-h" | "--version" | "--dry-run")
             || matches!(flag, "--list" | "--list-tests" | "--listTests" | "--collect-only" | "--collectonly" | "--co")
-            || (cmd.starts_with("go test") && matches!(flag, "-list" | "-test.list" | "--test.list"))
+        {
+            return true;
+        }
+        forwarded |= matches!(arg, "--" | "-args" | "--args");
+        let skip = match tool {
+            "node" => matches!(flag, "-v" | "--v8-options"),
+            "tsc" => {
+                ["--showConfig", "--listFilesOnly", "--noCheck", "-v", "-?"].iter().any(|f| flag.eq_ignore_ascii_case(f))
+                    && words.peek() != Some(&"false")
+            }
+            "go" => matches!(flag, "-list" | "-test.list" | "--test.list") || !forwarded && go_switch(arg, "n"),
+            "dotnet" => flag == "-t",
+            "pytest" | "python" => matches!(flag, "--fixtures" | "--fixtures-per-test" | "--setup-only" | "--setup-plan"),
+            "mvn" => matches!(flag, "-DskipTests" | "-Dmaven.test.skip") && !value.is_some_and(|v| v.eq_ignore_ascii_case("false")),
+            "gradle" | "./gradlew" | "gradlew.bat" | r".\gradlew.bat" => {
+                matches!(flag, "-m" | "--test-dry-run")
+                    || matches!(flag, "-x" | "--exclude-task") && value.or_else(|| words.peek().copied()) == Some("test")
+            }
+            _ => false,
+        };
+        if skip {
+            return true;
+        }
+    }
+    false
+}
+
+fn test_class(cmd: &str) -> Option<Class> {
+    TESTS.iter().find_map(|(pattern, class)| {
+        let mut words = cmd.split_ascii_whitespace();
+        pattern.split(' ').all(|word| words.next() == Some(word)).then_some(*class)
     })
 }
 
 fn identify(name: &str) -> Option<Class> {
     use Class::*;
     let cmd = name.strip_prefix("$ ").unwrap_or(name).trim();
-    let starts = |s: &str| cmd.strip_prefix(s).is_some_and(|t| t.is_empty() || t.starts_with([' ', '\t']));
-    if let Some(&(_, label)) = TESTS.iter().find(|(s, _)| starts(s)) {
+    if let Some(label) = test_class(cmd) {
         return Some(match label {
             Rust if arguments(cmd).take_while(|a| *a != "--").contains(&"--no-run") => RustCompile,
-            Go if arguments(cmd).take_while(|a| !matches!(*a, "--" | "-args" | "--args")).contains(&"-c") => GoCompile,
+            Go if arguments(cmd).take_while(|a| !matches!(*a, "--" | "-args" | "--args")).any(|a| go_switch(a, "c")) => GoCompile,
             _ => label,
         });
     }
@@ -97,7 +135,7 @@ pub(crate) fn check(name: &str) -> Option<(&'static str, Check)> {
 }
 
 pub(super) fn mentions_test(text: &str) -> bool {
-    TESTS.iter().any(|(marker, _)| text.contains(marker))
+    TESTS.iter().any(|(marker, _)| text.contains(marker)) || test_class(text.strip_prefix("$ ").unwrap_or(text)).is_some()
 }
 
 #[derive(Clone, Copy, Debug, Eq, Serialize, Deserialize)]
@@ -148,7 +186,7 @@ impl CheckKey {
         self.class.map(Class::describe)
     }
 
-    fn new(test: &TestResult, execution: Option<&ExecutionRecord>, anonymous_unit: Option<&str>) -> Self {
+    fn new(test: &TestResult, execution: Option<&ExecutionRecord>, anonymous: bool, unit: &str) -> Self {
         // Scope-less legacy hooks keep their own matching domain. A partial
         // execution cannot stand in for either a known directory or a hook.
         let (scope, path, command) = match execution {
@@ -159,7 +197,10 @@ impl CheckKey {
             None => ("legacy", String::new(), test.name.as_str()),
         };
         let mut hash = blake3::Hasher::new();
-        for part in [scope, &path, command].into_iter().chain(anonymous_unit) {
+        // A wrapper event ID can be reused in a different turn. Without a
+        // directory, an execution is local to both the event and its turn.
+        let local = (anonymous || scope == "unscoped").then_some(unit);
+        for part in [scope, &path, command].into_iter().chain(local) {
             hash.update(&(part.len() as u64).to_be_bytes());
             hash.update(part.as_bytes());
         }
@@ -188,16 +229,30 @@ impl WorkUnit {
         if self.tests.is_empty() {
             return BTreeMap::new();
         }
-        let events = self.events.iter().collect::<HashSet<_>>();
-        let executions: HashMap<_, _> = self.executions.iter().map(|e| (&e.event_id, e)).collect();
+        let mut events = self.events.iter().counts();
+        // A wrapper ID must point to at most one execution and one result.
+        // Keep ambiguous callbacks in the log, but never pair a pass with
+        // another command or silently downgrade it to a legacy result.
+        let mut executions = HashMap::new();
+        for e in &self.executions {
+            if executions.insert(&e.event_id, e).is_some() {
+                events.remove(&e.event_id);
+            }
+        }
+        let mut seen = HashSet::new();
+        for t in &self.tests {
+            if !seen.insert(&t.evidence) {
+                events.remove(&t.evidence);
+            }
+        }
         // The fallback groups one emitter's events into a turn, but does not
         // prove that two anonymous turns belong to the same session.
         let anonymous = self.session_id.trim().is_empty()
             || self.session_id.strip_prefix("emitter:").is_some_and(|name| self.agent.is_empty() || name == self.agent);
         let mut latest = BTreeMap::<CheckKey, CheckOutcome>::new();
-        for test in self.tests.iter().filter(|t| !t.evidence.is_empty() && events.contains(&t.evidence)) {
+        for test in self.tests.iter().filter(|t| !t.evidence.is_empty() && events.get(&t.evidence) == Some(&1)) {
             let execution = executions.get(&test.evidence).copied();
-            let key = CheckKey::new(test, execution, anonymous.then_some(&self.id));
+            let key = CheckKey::new(test, execution, anonymous, &self.id);
             let ended_at = execution
                 .and_then(|e| ((1..=self.end_at).contains(&e.ended_at) && (0..=e.ended_at).contains(&e.started_at)).then_some(e.ended_at));
             let result = CheckOutcome { test, ended_at };

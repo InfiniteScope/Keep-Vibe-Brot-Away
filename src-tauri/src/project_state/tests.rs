@@ -11,6 +11,7 @@ const NOW: i64 = 1797667200;
 
 mod acceptance;
 mod connections;
+mod readback;
 mod scale;
 #[cfg(windows)]
 mod windows;
@@ -647,4 +648,54 @@ fn snapshot_contains_the_whole_checkpoint_and_rejects_concurrent_or_corrupt_disk
     let invalid = Checkpoint { version: 999, ..Default::default() };
     s.project.timeline.acknowledged = Some(invalid);
     assert!(!s.project.valid(KEY));
+}
+
+#[test]
+fn a_same_second_failure_after_acceptance_requires_a_new_decision_even_after_compaction() {
+    let mut s = snapshot();
+    let at = NOW + 1;
+    for index in 1..=3 {
+        let mut failure = unit(index, 1);
+        failure.start_at = at;
+        failure.end_at = at;
+        s.work_units.push(failure);
+        s.project.revision += 1;
+        s.changed(at);
+        let pending = s.issues();
+        assert_eq!(pending.len(), 1);
+        assert!(!pending[0].accepted, "the previous acceptance hid failure {index}");
+        let mut accept = entry(Kind::Accept, "");
+        accept.subject = Some(pending[0].id.clone());
+        s.decide(accept, at).unwrap();
+        assert!(s.issues()[0].accepted);
+        s.project.retire(&s.work_units.remove(0));
+        s = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(s.project.valid(KEY));
+        assert!(s.issues()[0].accepted, "retiring a failure is not a new failure");
+    }
+    s.work_units.push(unit(4, 0));
+    assert!(s.issues().is_empty());
+}
+
+#[test]
+fn a_late_callback_does_not_turn_an_earlier_check_into_a_later_success() {
+    for (success, similar) in [(10, false), (20, true), (25, true)] {
+        let mut s = snapshot();
+        let mut failed = unit(30, 1);
+        failed.executions[0].ended_at = NOW + 20;
+        let mut other = unit(31, 0);
+        other.executions[0].cwd = "C:/local/desktop".into();
+        other.executions[0].ended_at = NOW + success;
+        s.work_units.extend([failed, other]);
+        for cut in 0..=2 {
+            let issues = s.issues();
+            assert_eq!(issues.len(), 1);
+            assert_eq!(issues[0].detail.contains("同类检查"), similar, "completion {success}, cut {cut}");
+            assert!(!issues[0].detail.contains("后来通过") || success > 20);
+            assert_eq!(s.passes().len(), 1);
+            if cut < 2 {
+                s.project.retire(&s.work_units.remove(0));
+            }
+        }
+    }
 }

@@ -15,6 +15,9 @@ records! { derive(Debug, PartialEq, Eq)
     #[derive(Copy)] pub(crate) struct Attempt {
         pub key: CheckKey, pub latest: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub ended_at: Option<i64>,
+        // A second failure can arrive after acceptance without either clock
+        // advancing. Keep the old serialized basis for non-tied attempts.
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub retry: Option<u64>,
     }
 
     #[derive(Default)] pub(crate) struct CheckHistory {
@@ -151,7 +154,8 @@ impl CheckSet {
             match outcome.test.status {
                 TestStatus::Failed => {
                     self.passed.remove(&key);
-                    let attempt = Attempt { key, latest: u.end_at, ended_at: outcome.ended_at };
+                    let retry = open.filter(|a| a.latest == u.end_at).map(|a| a.retry.unwrap_or(0).saturating_add(1));
+                    let attempt = Attempt { key, latest: u.end_at, ended_at: outcome.ended_at, retry };
                     if self.open.insert(key, attempt).is_none() {
                         update.opened.push(key)
                     }

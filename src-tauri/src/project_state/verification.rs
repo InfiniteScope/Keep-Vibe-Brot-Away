@@ -24,18 +24,24 @@ fn label(key: CheckKey) -> String {
     }
 }
 
-fn context(unit: Option<&WorkUnit>, key: CheckKey) -> String {
+// Resolve each turn's evidence once per projection. A single turn can carry
+// nearly 200 checks with the same command and different working directories.
+type Directories<'a> = HashMap<&'a str, HashMap<CheckKey, &'a str>>;
+
+fn context<'a>(unit: Option<&'a WorkUnit>, key: CheckKey, cache: &mut Directories<'a>) -> String {
     if !key.scoped {
         return "执行目录未核实".into();
     }
     let Some(u) = unit else { return "已保留范围摘要，原回合已移出近期记录".into() };
-    let checks = u.scoped_checks();
-    let execution = checks.get(&key).and_then(|test| u.executions.iter().find(|e| e.event_id == test.evidence));
-    if let Some(e) = execution {
-        if u.project_id == format!("proj_{}", project_key(&e.cwd)) {
+    let checks = cache.entry(&u.id).or_insert_with(|| {
+        let dirs = u.executions.iter().map(|e| (&e.event_id, e.cwd.as_str())).collect::<HashMap<_, _>>();
+        u.scoped_checks().into_iter().filter_map(|(k, test)| Some((k, *dirs.get(&test.evidence)?))).collect()
+    });
+    if let Some(cwd) = checks.get(&key) {
+        if u.project_id == format!("proj_{}", project_key(cwd)) {
             return "仓库根目录".into();
         }
-        if let Some(last) = e.cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|p| review::visible(p)) {
+        if let Some(last) = cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|p| review::visible(p)) {
             return format!("目录 …/{}", truncate_chars(last, 64));
         }
     }
@@ -57,6 +63,7 @@ impl store::CognitionSnapshot {
 
     pub(super) fn passes_for(&self, history: &checks::CheckHistory, linked: bool) -> Vec<Pass> {
         let t = &self.project.timeline;
+        let mut directories = Directories::new();
         history
             .passed
             .iter()
@@ -69,7 +76,7 @@ impl store::CognitionSnapshot {
                     || !p.key.scoped
                     || p.head.is_none()
                     || t.inventory.as_ref().is_none_or(|i| i.head != p.head || i.dirty);
-                let scope = context(launch, p.key);
+                let scope = context(launch, p.key, &mut directories);
                 let head = p.head.as_ref().and_then(|h| h.get(..8)).map_or("未记录版本".into(), |v| format!("收口时的提交为 {v}"));
                 let limit = match p.key.describe() {
                     Some((_, Check::CompileTests)) => "只编译了测试，未执行用例。",
@@ -93,16 +100,20 @@ impl store::CognitionSnapshot {
     ) -> Vec<Issue> {
         let t = &self.project.timeline;
         let mut issues = vec![];
+        let mut directories = Directories::new();
         for g in &history.groups {
             let unit = self.work_units.iter().find(|u| u.id == g.unit);
             let mut evidence = vec![];
             let mut similar = false;
             for a in &g.open {
-                similar |= history
-                    .passed
-                    .iter()
-                    .any(|p| p.session == g.session && p.at >= a.latest && p.key != a.key && p.key.describe() == a.key.describe());
-                let info = context(unit, a.key);
+                similar |= history.passed.iter().any(|p| {
+                    p.session == g.session
+                        && p.key != a.key
+                        && a.key.describe().is_some()
+                        && p.key.describe() == a.key.describe()
+                        && p.ended_at.zip(a.ended_at).map_or(p.at >= a.latest, |(pass, failure)| pass >= failure)
+                });
+                let info = context(unit, a.key, &mut directories);
                 evidence.push(Citation {
                     kind: "execution".into(),
                     path: String::new(),
@@ -113,7 +124,7 @@ impl store::CognitionSnapshot {
             let n = g.open.len();
             let title = if n > 1 { format!("{n} 项检查仍需复查") } else { format!("{}未通过", label(g.open[0].key)) };
             let detail = if similar {
-                "有同类检查后来通过，但目录或参数没有匹配，不能解除这次提醒。".into()
+                "有同类检查通过，但无法确认执行范围一致，这次失败仍需复查。".into()
             } else if n < g.original.len() {
                 format!("原有 {} 项失败，仍有 {n} 项没有对应的通过记录。", g.original.len())
             } else {
@@ -161,7 +172,14 @@ impl store::CognitionSnapshot {
         }
         for d in t.active().filter(|d| d.entry.kind == Kind::Constraint && t.premise_changed(d, summaries)) {
             let cap = d.entry.capability_id.as_ref().and_then(|id| caps.get(id));
-            let title = "约束所依据的项目状态已变化";
+            let title = if t.incomplete {
+                "约束所依据的项目状态暂时无法核对"
+            } else if d.entry.capability_id.is_none() {
+                "项目约束的适用范围需要复核"
+            } else {
+                "约束所依据的项目状态已变化"
+            };
+            let basis = digest((t.segment, timeline::Timeline::basis(&d.entry, summaries)));
             let hint = "请对照当前输入、输出和适用范围复核原约束。仅凭依据变化暂不能判定违反约束。";
             let evidence = cap.map(|c| c.evidence.clone()).unwrap_or_default();
             issues.push(Issue {
@@ -172,7 +190,7 @@ impl store::CognitionSnapshot {
                 at: t.updated.max(d.at),
                 accepted: false,
                 evidence,
-                basis: digest((t.segment, timeline::Timeline::basis(&d.entry, summaries))),
+                basis: if t.incomplete { digest(("unavailable", basis)) } else { basis },
                 checks: vec![],
             });
         }
