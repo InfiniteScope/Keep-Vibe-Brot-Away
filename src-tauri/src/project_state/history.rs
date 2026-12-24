@@ -128,7 +128,7 @@ fn parse(raw: &[u8], head: &str, shallow: bool) -> Option<History> {
     (expected.is_empty() && !history.commits.is_empty()).then_some(history)
 }
 
-async fn tip(path: &str, head: &str) -> Result<bool, &'static str> {
+async fn tip(path: &str) -> Result<(String, bool), &'static str> {
     codex::validate_project(path)?;
     let raw = git::bounded(
         path,
@@ -142,17 +142,40 @@ async fn tip(path: &str, head: &str) -> Result<bool, &'static str> {
     let mut lines = std::str::from_utf8(&raw).map_err(|_| UNAVAILABLE)?.lines();
     let root = lines.next().ok_or(UNAVAILABLE)?;
     let shallow = lines.next().and_then(|s| s.parse().ok()).ok_or(UNAVAILABLE)?;
-    if !codex::same_root(root, path) || lines.next() != Some(head) || lines.next().is_some() {
+    let head = lines.next().filter(|s| oid(s)).ok_or(UNAVAILABLE)?;
+    if !codex::same_root(root, path) || lines.next().is_some() {
         return Err(CHANGED);
     }
-    Ok(shallow)
+    Ok((head.into(), shallow))
 }
 
-pub(crate) async fn collect(path: &str, head: &str) -> Result<History, &'static str> {
-    if !oid(head) {
-        return Err(UNAVAILABLE);
+// Read Git history while sampling the workspace. Only finish() can release
+// it, after comparing both the sampled commit and the final checkout.
+pub(super) struct Pending<'a> {
+    path: &'a str,
+    result: Result<History, &'static str>,
+}
+
+impl<'a> Pending<'a> {
+    pub(super) async fn read(path: &'a str) -> Self {
+        Self { path, result: collect(path).await }
     }
-    let shallow = tip(path, head).await?;
+
+    pub(super) async fn finish(self, expected: &str) -> Result<History, &'static str> {
+        let history = self.result?;
+        if history.commits.first().is_none_or(|c| c.id != expected) {
+            return Err(CHANGED);
+        }
+        let (head, shallow) = tip(self.path).await?;
+        if head != expected || history.shallow != shallow {
+            return Err(CHANGED);
+        }
+        Ok(history)
+    }
+}
+
+async fn collect(path: &str) -> Result<History, &'static str> {
+    let (head, shallow) = tip(path).await?;
     // No rename similarity search: show both paths for moves, without loading
     // blobs. A merge is compared only with its first parent.
     let args = [
@@ -174,13 +197,9 @@ pub(crate) async fn collect(path: &str, head: &str) -> Result<History, &'static 
         "-z",
         "--format=%x00%H%x00%ct%x00%P%x00%s",
         &format!("--max-count={}", LIMIT + 1),
-        head,
+        &head,
         "--",
     ];
     let bytes = git::bounded(path, &args, &[], 1024 * 1024, 2).await.ok_or(UNAVAILABLE)?;
-    let history = parse(&bytes, head, shallow).ok_or(UNAVAILABLE)?;
-    if tip(path, head).await? != shallow {
-        return Err(CHANGED);
-    }
-    Ok(history)
+    parse(&bytes, &head, shallow).ok_or(UNAVAILABLE)
 }

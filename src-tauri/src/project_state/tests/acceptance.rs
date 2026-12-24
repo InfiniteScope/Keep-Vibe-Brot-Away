@@ -20,7 +20,7 @@ pub(super) async fn read(s: &mut CognitionSnapshot, path: &str) -> Value {
     }
     assert!(!s.project.timeline.incomplete);
     let mut view = s.handoff(Period::Checkpoint, true, true, NOW);
-    orientation::attach(&mut view, Some(path)).await;
+    orientation::attach(&mut view, Some(history::Pending::read(path).await)).await;
     view
 }
 

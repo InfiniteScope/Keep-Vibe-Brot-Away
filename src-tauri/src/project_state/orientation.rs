@@ -10,10 +10,10 @@ mod sources;
 #[cfg(test)]
 mod tests;
 
-pub(super) async fn attach(view: &mut Value, path: Option<&str>) {
-    let Some(path) = path.filter(|_| view["reading"]["current"] == true) else { return };
+pub(super) async fn attach(view: &mut Value, pending: Option<history::Pending<'_>>) {
+    let Some(pending) = pending.filter(|_| view["reading"]["current"] == true) else { return };
     let result = match view["head"].as_str() {
-        Some(head) => history::collect(path, head).await,
+        Some(head) => pending.finish(head).await,
         None => Err("尚无可用的本地提交，仅列出当前线索。"),
     };
     view["history"] = match result {

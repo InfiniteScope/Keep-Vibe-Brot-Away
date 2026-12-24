@@ -222,6 +222,19 @@ fn interleave(paths: BTreeSet<(u8, &str)>) -> Vec<&str> {
     order.into_iter().take(FILES).map(|(_, _, _, path)| path).collect()
 }
 
+// A large scan can use one extra worker. The caller still controls file
+// selection, byte accounting and ordering. Small samples stay sequential.
+fn alongside<T: Send, U>(files: usize, job: impl Fn() -> T + Sync, local: impl FnOnce() -> U) -> (T, U) {
+    if files < 32 {
+        return (job(), local());
+    }
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new().spawn_scoped(scope, &job);
+        let value = local();
+        (worker.map_or_else(|_| job(), |w| w.join().unwrap()), value)
+    })
+}
+
 fn load(paths: Vec<&str>, omitted: usize, mut read: impl FnMut(&str, usize) -> Option<String>) -> (Inventory, Vec<Source>) {
     let mut inventory = Inventory { omitted, ..Default::default() };
     let mut remaining = BYTES;
@@ -237,12 +250,21 @@ fn load(paths: Vec<&str>, omitted: usize, mut read: impl FnMut(&str, usize) -> O
             inventory.omitted += 1;
         }
     }
-    entries::describe(&mut inventory, &sources);
-    flows::describe(&mut inventory, &sources);
-    inventory.context.routes = diagrams::collect(&sources);
-    inventory.context.routes.extend(bridges::collect(&sources).into_iter().take(12));
-    inventory.context.choices = tradeoffs::collect(&sources).into_iter().take(10).collect();
-    inventory.context.notes = annotations::collect(&sources, &inventory.context.routes);
+    let (context, ()) = alongside(
+        sources.len(),
+        || {
+            let mut routes = diagrams::collect(&sources);
+            routes.extend(bridges::collect(&sources).into_iter().take(12));
+            let choices = tradeoffs::collect(&sources).into_iter().take(10).collect();
+            let notes = annotations::collect(&sources, &routes);
+            super::capability::ProjectContext { routes, choices, notes }
+        },
+        || {
+            entries::describe(&mut inventory, &sources);
+            flows::describe(&mut inventory, &sources);
+        },
+    );
+    inventory.context = context;
     (inventory, sources)
 }
 
@@ -300,12 +322,10 @@ async fn names(path: &str) -> Result<Vec<u8>, &'static str> {
 fn verify_contents(path: &str, sources: &[Source]) -> Result<(), &'static str> {
     codex::validate_project(path)?;
     let root = project::open(path).map_err(|_| CHANGED)?;
-    for file in sources {
-        if project::read(&root, &file.path, PER_FILE).as_deref().ok() != Some(file.text.as_str()) {
-            return Err(CHANGED);
-        }
-    }
-    Ok(())
+    let unchanged = |file: &Source| project::read(&root, &file.path, PER_FILE).as_deref().ok() == Some(file.text.as_str());
+    let (left, right) = sources.split_at(sources.len() / 2);
+    let (a, b) = alongside(sources.len(), || left.iter().all(unchanged), || right.iter().all(unchanged));
+    (a && b).then_some(()).ok_or(CHANGED)
 }
 
 pub(crate) async fn scan(path: &str) -> Result<Inventory, &'static str> {

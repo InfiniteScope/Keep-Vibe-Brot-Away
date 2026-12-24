@@ -38,7 +38,7 @@ async fn committed_paths_and_subjects_only_at_the_requested_tip() {
     git(path, &["commit", "--allow-empty", "-qm", "secret=never-print-me"]);
     let head = git(path, &["rev-parse", "HEAD"]);
     fs::write(root.join("dirty.txt"), "unrelated").unwrap();
-    let h = collect(path, &head).await.unwrap();
+    let h = Pending::read(path).await.finish(&head).await.unwrap();
     assert_eq!(h.commits.len(), 3);
     assert!(!h.shallow && !h.truncated);
     assert!(h.commits[0].paths.is_empty() && h.commits[0].subject.is_empty());
@@ -53,8 +53,11 @@ async fn committed_paths_and_subjects_only_at_the_requested_tip() {
     }
     assert!(view["note"].as_str().unwrap().contains("部分标题"));
     assert!(view.get("rationale").is_none());
-    assert!(collect(path, &first).await.is_err());
-    assert!(collect(path, "--all").await.is_err());
+    assert!(Pending::read(path).await.finish(&first).await.is_err());
+    assert!(Pending::read(path).await.finish("--all").await.is_err());
+    let pending = Pending::read(path).await;
+    git(path, &["commit", "--allow-empty", "-qm", "Another change"]);
+    assert_eq!(pending.finish(&head).await.unwrap_err(), CHANGED);
 }
 
 #[test]

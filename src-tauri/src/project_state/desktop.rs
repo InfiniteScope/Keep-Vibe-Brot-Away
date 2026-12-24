@@ -69,9 +69,12 @@ pub(super) async fn access(state: &Arc<AppState>, label: &str, key: String, peri
         let live = core.projects.get(&key).ok_or("项目不可用。")?;
         (live.snapshot(&key), live.unsaved, live.displayed.clone())
     };
-    let changed = match &path {
-        Some(p) if !blocked => snapshot.update_inventory(p, false).await,
-        _ => false,
+    let (changed, history) = match &path {
+        Some(p) if !blocked => {
+            let (changed, pending) = tokio::join!(snapshot.update_inventory(p, false), history::Pending::read(p));
+            (changed, Some(pending))
+        }
+        _ => (false, None),
     };
     let now = now_ts();
     if changed {
@@ -99,7 +102,7 @@ pub(super) async fn access(state: &Arc<AppState>, label: &str, key: String, peri
     let (mut view, point) = spawn_blocking(move || snapshot.project_view(period, is_linked, saved, now))
         .await
         .map_err(|_| "生成接手页时遇到错误，请刷新后重试。")?;
-    orientation::attach(&mut view, path.as_deref()).await;
+    orientation::attach(&mut view, history).await;
     let mut core = state.core.lock();
     reject_if!(!selected(&core), STALE);
     if saved {

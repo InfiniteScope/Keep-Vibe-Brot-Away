@@ -185,6 +185,26 @@ fn identity_hides_branch_names_and_distinguishes_detached_and_initial_states() {
 }
 
 #[tokio::test]
+async fn large_samples_recheck_both_ends_and_the_middle_after_analysis() {
+    let f = Fixture::new().await;
+    let names = (0..65).map(|n| format!("src/item-{n:02}.ts")).collect_vec();
+    for path in &names {
+        f.write(path, "export const value = 1;");
+    }
+    let list = names.join("\0");
+    let (_, sources) = sample(&f.path, list.as_bytes()).unwrap();
+    assert_eq!(sources.len(), names.len());
+    verify_contents(&f.path, &sources).unwrap();
+    for n in [0, 31, 32, 64] {
+        let file = &sources[n];
+        f.write(&file.path, "export const value = 2;");
+        assert_eq!(verify_contents(&f.path, &sources), Err(CHANGED), "entry {n}");
+        f.write(&file.path, &file.text);
+    }
+    verify_contents(&f.path, &sources).unwrap();
+}
+
+#[tokio::test]
 async fn portable_python_console_targets_and_explicit_io_use_bounded_local_sources() {
     let f = Fixture::new().await;
     f.write("README.md", "---\ntitle: not the project name\n---\n# Book Imprint\n\nIndex a notebook.\n\n- **输入**：本地笔记\n- **输出**：按页组织的索引\n- **限制**：只处理纯文本\n");
