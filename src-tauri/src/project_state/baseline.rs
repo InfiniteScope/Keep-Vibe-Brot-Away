@@ -10,6 +10,8 @@ mod diagrams;
 mod documents;
 mod entries;
 mod flows;
+mod markdown;
+use markdown::prose_lines;
 #[cfg(test)]
 pub(super) mod replay;
 mod targets;
@@ -52,31 +54,6 @@ fn test_path(path: &str, name: &str) -> bool {
         || name.ends_with("_test.go")
         || name.contains(".test.")
         || name.contains(".spec.")
-}
-
-// Only consider visible prose. Keep original line numbers even when skipping
-// front matter, fenced examples, quoted text and Markdown comments.
-fn prose_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut until = None;
-    text.lines().enumerate().filter_map(move |(index, raw)| {
-        let line = raw.trim_start_matches('\u{feff}').trim();
-        if let Some(end) = until {
-            if line.ends_with(end) {
-                until = None;
-            }
-            return None;
-        }
-        if index == 0 && matches!(line, "---" | "+++") {
-            until = Some(line);
-        } else if let Some(mark) = ["\x60\x60\x60", "~~~"].into_iter().find(|m| line.starts_with(m)) {
-            until = Some(mark);
-        } else if line.contains("<!--") {
-            until = (!line.contains("-->")).then_some("-->");
-        } else if !raw.starts_with("    ") && !raw.starts_with('\t') && !line.starts_with('>') && !line.is_empty() {
-            return Some((index + 1, line));
-        }
-        None
-    })
 }
 
 /// Plain, bounded claims for the optional local preview. The caller verifies
@@ -155,12 +132,16 @@ fn priority(path: &str) -> Option<u8> {
         name.rsplit_once('.').map(|(_, ext)| ext),
         Some("rs" | "ts" | "js" | "jsx" | "tsx" | "mjs" | "cjs" | "py" | "go" | "vue" | "kt" | "java" | "rb" | "cs" | "swift" | "svelte")
     );
+    // Test projects often reuse application filenames such as index.ts.
+    // Only their source files can supply test declarations.
+    if test_path(&lower, name) {
+        return source.then_some(6);
+    }
     Some(match name {
         "readme.md" | "readme.rst" | "readme" | "package.json" | "cargo.toml" | "pyproject.toml" | "go.mod" if name == lower => 0,
         "main.rs" | "lib.rs" | "main.py" | "__main__.py" | "main.ts" | "main.js" | "main.go" | "index.js" | "index.ts" | "app.vue"
         | "app.tsx" | "cli.js" | "cli.ts" | "cli.py" | "tauri.conf.json" => 1,
         "package.json" | "cargo.toml" | "pyproject.toml" | "go.mod" => 2,
-        _ if source && test_path(&lower, name) => 6,
         _ if source && (lower.ends_with(".vue") || lower.ends_with(".tsx") || lower.ends_with(".jsx") || lower.ends_with(".svelte")) => 3,
         _ if source && matches!(name, "routes.py" | "routes.js" | "routes.ts" | "server.py" | "server.js" | "server.ts") => 4,
         _ if name.ends_with(".md") && tradeoffs::record_path(&lower) => 5,
@@ -241,6 +222,19 @@ fn interleave(paths: BTreeSet<(u8, &str)>) -> Vec<&str> {
     order.into_iter().take(FILES).map(|(_, _, _, path)| path).collect()
 }
 
+// A large scan can use one extra worker. The caller still controls file
+// selection, byte accounting and ordering. Small samples stay sequential.
+fn alongside<T: Send, U>(files: usize, job: impl Fn() -> T + Sync, local: impl FnOnce() -> U) -> (T, U) {
+    if files < 32 {
+        return (job(), local());
+    }
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new().spawn_scoped(scope, &job);
+        let value = local();
+        (worker.map_or_else(|_| job(), |w| w.join().unwrap()), value)
+    })
+}
+
 fn load(paths: Vec<&str>, omitted: usize, mut read: impl FnMut(&str, usize) -> Option<String>) -> (Inventory, Vec<Source>) {
     let mut inventory = Inventory { omitted, ..Default::default() };
     let mut remaining = BYTES;
@@ -256,12 +250,21 @@ fn load(paths: Vec<&str>, omitted: usize, mut read: impl FnMut(&str, usize) -> O
             inventory.omitted += 1;
         }
     }
-    entries::describe(&mut inventory, &sources);
-    flows::describe(&mut inventory, &sources);
-    inventory.context.routes = diagrams::collect(&sources);
-    inventory.context.routes.extend(bridges::collect(&sources).into_iter().take(12));
-    inventory.context.choices = tradeoffs::collect(&sources).into_iter().take(10).collect();
-    inventory.context.notes = annotations::collect(&sources, &inventory.context.routes);
+    let (context, ()) = alongside(
+        sources.len(),
+        || {
+            let mut routes = diagrams::collect(&sources);
+            routes.extend(bridges::collect(&sources).into_iter().take(12));
+            let choices = tradeoffs::collect(&sources).into_iter().take(10).collect();
+            let notes = annotations::collect(&sources, &routes);
+            super::capability::ProjectContext { routes, choices, notes }
+        },
+        || {
+            entries::describe(&mut inventory, &sources);
+            flows::describe(&mut inventory, &sources);
+        },
+    );
+    inventory.context = context;
     (inventory, sources)
 }
 
@@ -319,12 +322,10 @@ async fn names(path: &str) -> Result<Vec<u8>, &'static str> {
 fn verify_contents(path: &str, sources: &[Source]) -> Result<(), &'static str> {
     codex::validate_project(path)?;
     let root = project::open(path).map_err(|_| CHANGED)?;
-    for file in sources {
-        if project::read(&root, &file.path, PER_FILE).as_deref().ok() != Some(file.text.as_str()) {
-            return Err(CHANGED);
-        }
-    }
-    Ok(())
+    let unchanged = |file: &Source| project::read(&root, &file.path, PER_FILE).as_deref().ok() == Some(file.text.as_str());
+    let (left, right) = sources.split_at(sources.len() / 2);
+    let (a, b) = alongside(sources.len(), || left.iter().all(unchanged), || right.iter().all(unchanged));
+    (a && b).then_some(()).ok_or(CHANGED)
 }
 
 pub(crate) async fn scan(path: &str) -> Result<Inventory, &'static str> {

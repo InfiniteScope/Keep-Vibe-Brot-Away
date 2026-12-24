@@ -117,6 +117,7 @@ watch(() => props.projectKey, () => {
 onUnmounted(() => { generation++; });
 defineExpose({
   editing: computed(() => !!draft.value || !!busy.value),
+  reading: computed(() => !draft.value && busy.value === "read"),
   refresh: () => draft.value ? Promise.resolve() : request("read"),
 });
 

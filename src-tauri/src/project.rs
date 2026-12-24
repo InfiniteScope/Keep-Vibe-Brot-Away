@@ -1,8 +1,11 @@
 //! Shared I/O for project evidence, practice, facts and suggested fixes.
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::Path;
+
+mod prompt;
+pub use prompt::append_prompt;
 
 queries! { pub open(root: impl AsRef<Path>) -> io::Result<Dir> = Dir::open_ambient_dir(root, cap_std::ambient_authority()); }
 
@@ -39,13 +42,6 @@ pub fn subdir(dir: &Dir, name: &str) -> io::Result<Dir> {
     dir.open_dir_nofollow(name)
 }
 
-pub fn append_prompt(root: &str, prompt: &str) -> io::Result<()> {
-    let (dir, mut opts) = (subdir(&open(root)?, ".kvba")?, OpenOptions::new());
-    opts.create(true).append(true).follow(FollowSymlinks::No);
-    let (mut file, stamp) = (dir.open_with("next-prompt.md", &opts)?, chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
-    file.write_all(format!("\n## {stamp}\n{prompt}\n").as_bytes())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,6 +70,39 @@ mod tests {
         }
         let saved = fs::read_to_string(dir.path().join(".kvba/next-prompt.md")).unwrap();
         assert!(saved.find("第一条").unwrap() < saved.find("第二条").unwrap());
+    }
+
+    #[test]
+    fn concurrent_prompt_writers_keep_each_block_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_str().unwrap();
+        let prompts = (0..8).map(|i| format!("entry-{i} {}", format!("修复 {i}。").repeat(16384))).collect::<Vec<_>>();
+        let start = std::sync::Barrier::new(prompts.len());
+        std::thread::scope(|scope| {
+            for prompt in &prompts {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    append_prompt(path, prompt).unwrap();
+                });
+            }
+        });
+        let saved = fs::read_to_string(root.path().join(".kvba/next-prompt.md")).unwrap();
+        assert_eq!(saved.lines().filter(|s| s.starts_with("## ")).count(), prompts.len());
+        for prompt in prompts {
+            assert_eq!(saved.lines().filter(|&line| line == prompt).count(), 1);
+        }
+    }
+
+    #[test]
+    fn prompt_append_refuses_an_alias_to_an_existing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("unrelated.md");
+        fs::write(&source, b"original").unwrap();
+        fs::create_dir(root.path().join(".kvba")).unwrap();
+        fs::hard_link(&source, root.path().join(".kvba/next-prompt.md")).unwrap();
+        assert!(append_prompt(root.path().to_str().unwrap(), "do not append").is_err());
+        assert_eq!(fs::read(source).unwrap(), b"original");
     }
 
     #[test]

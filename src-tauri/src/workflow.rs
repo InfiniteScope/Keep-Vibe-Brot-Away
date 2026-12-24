@@ -17,15 +17,17 @@ pub fn automatic_route(event: &NormalizedEvent) -> AutomaticRoute {
 // Reserve the project's position while the event is still under the ingestion
 // lock. No async operation or Git I/O runs under that lock. A dropped sender
 // (including cancellation) releases the next turn in the same project.
-pub(crate) fn schedule_boundary(state: &Arc<AppState>, live: &mut ProjectLive, event: &NormalizedEvent, link: Option<Connection>) {
-    let Some(turn) = workunit::aggregate_at_boundary(&live.events, &event.id) else { return };
-    crate::events::recovery::mark(live, &turn);
+pub(crate) fn schedule_boundary(
+    state: &Arc<AppState>, live: &mut ProjectLive, event: &NormalizedEvent, turn: CompletedWorkUnit, link: Option<Connection>,
+) {
     let (done, wait) = tokio::sync::oneshot::channel();
     let (previous, state) = (live.completion.replace(wait), state.clone());
+    let protected = crate::events::recovery::protect(live);
     let start = review::Opening::close(live, event, &turn.source_events, link.map(|l| l.since_ms / 1000));
     spawn(async move {
         let _ = futures_util::future::OptionFuture::from(previous).await;
         process_completed(&state, turn, link, start).await;
+        drop(protected);
         when!(link.is_some() => emit(&state.app, "activity:changed", &()));
         drop(done);
     });
@@ -156,7 +158,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let path = repo.path().to_str().unwrap();
-        assert!(std::process::Command::new("git").args(["init", "-q", path]).status().unwrap().success());
+        crate::workunit::git::init_fixture(path);
         let mut context = tauri::generate_context!();
         context.config_mut().app.windows.clear();
         let app = tauri::Builder::default().any_thread().build(context).unwrap();
@@ -172,6 +174,14 @@ mod tests {
             let mut end = event("opencode-plugin", "turn.ended", "本轮处理结束");
             end.id = format!("end-{n}");
             end.project_path = path.into();
+            if n == 0 {
+                let folder = state.ensure_project_dir(path).unwrap();
+                let log = folder.join("events.log");
+                fs::create_dir(&log).unwrap();
+                assert!(EventStore::ingest(&state, check.clone()).unwrap_err().is::<crate::events::StoreUnavailable>());
+                assert!(state.core.lock().recent_event_fp.is_empty());
+                fs::rename(log, folder.join("aside")).unwrap();
+            }
             assert!(EventStore::ingest(&state, check).unwrap().is_some());
             assert!(EventStore::ingest(&state, end.clone()).unwrap().is_some());
             assert!(EventStore::ingest(&state, end.clone()).unwrap().is_none());
@@ -198,18 +208,37 @@ mod tests {
                 assert_eq!(store::load(&data, &key).unwrap().unwrap(), first);
             }
         }
+        // Backpressure is limited to the first real eviction. Both checks
+        // must remain replayable while their completion workers are stalled.
+        let probe = |i: usize| {
+            let mut ev = event("opencode-plugin", "tool.started", &format!("probe {i}"));
+            ev.project_path = path.into();
+            ev.id = format!("probe-{i}");
+            ev.session_id = "other".into();
+            ev
+        };
+        for i in 4..crate::events::ROLLING_LIMIT {
+            assert!(EventStore::ingest(&state, probe(i)).unwrap().is_some());
+        }
+        let log = state.project_dir(path).join("events.log");
+        let before = fs::read(&log).unwrap();
+        let overflow = probe(crate::events::ROLLING_LIMIT);
+        assert!(EventStore::ingest(&state, overflow.clone()).unwrap_err().is::<crate::events::StoreUnavailable>());
+        assert_eq!(fs::read(&log).unwrap(), before);
         let final_wait = {
             let mut core = state.core.lock();
             let live = core.project_live(path);
             assert!(live.work_units.is_empty());
-            // The older boundary must survive eviction from the incoming event window.
-            live.events.clear();
+            assert_eq!(live.events.front().unwrap().id, "check-0");
             live.completion.take().unwrap()
         };
         drop(hold);
         tauri::async_runtime::block_on(async {
             let _ = tokio::time::timeout(Duration::from_secs(16), final_wait).await.unwrap();
         });
+        assert!(EventStore::ingest(&state, overflow.clone()).unwrap().is_some());
+        assert!(EventStore::ingest(&state, overflow).unwrap().is_none());
+        assert_eq!(state.core.lock().project_live(path).events.front().unwrap().id, "end-0");
         let saved = crate::cognition_store::load(&state.project_dir(path), &project_key(path)).unwrap().unwrap();
         let units = &saved.work_units;
         assert_eq!(units.len(), 2);

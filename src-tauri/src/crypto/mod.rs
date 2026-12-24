@@ -93,39 +93,83 @@ pub struct Keyring {
 }
 
 impl Keyring {
-    queries! { pub new(data_dir: &Path) -> Self = Self { path: data_dir.join("secrets.enc") }; }
+    const FILE: &str = "secrets.enc";
 
-    /// 加密并写盘(生成新 salt/nonce)
+    queries! {
+        pub new(data_dir: &Path) -> Self = Self { path: data_dir.join(Self::FILE) };
+        directory(&self) -> &Path = self.path.parent().expect("keyring has a file name");
+    }
+
+    // Only an absent entry means a new keyring. A dangling link or a file
+    // shared with another directory must never supply or receive credentials.
+    fn read_bytes(&self) -> io::Result<Option<Vec<u8>>> {
+        use cap_fs_ext::MetadataExt;
+        use std::io::Read;
+        match fs::symlink_metadata(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(info) if !info.is_file() => return Err(io::ErrorKind::InvalidData.into()),
+            Ok(_) => {}
+        }
+        let mut file = project::file(&project::open(self.directory())?, Self::FILE)?;
+        reject_if!(file.metadata()?.nlink() != 1, io::ErrorKind::InvalidData.into());
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    /// Standalone full replacement. Even an explicit replacement must
+    /// preserve an unreadable original and respect an active profile lease.
     pub fn save(&self, keys: &KeysFile) -> anyhow::Result<()> {
-        let Wrapped { salt, nonce, ciphertext } = Wrapped::seal(SECRETS, "", &serde_json::to_vec(keys)?).map_err(anyhow::Error::msg)?;
+        let _writer = crate::state::lease::exclusive(self.directory())?;
+        self.update(|prior| prior.clone_from(keys))
+    }
+
+    fn update(&self, edit: impl FnOnce(&mut KeysFile)) -> anyhow::Result<()> {
+        let original = self.read_bytes()?;
+        let mut keys = match &original {
+            Some(bytes) => Self::decrypt(bytes).ok_or_else(|| anyhow::anyhow!("无法读取原密钥文件，已保留原文件。"))?,
+            None => KeysFile::default(),
+        };
+        edit(&mut keys);
+        let Wrapped { salt, nonce, ciphertext } = Wrapped::seal(SECRETS, "", &serde_json::to_vec(&keys)?).map_err(anyhow::Error::msg)?;
         let env = SecretEnvelope { salt: hex::encode(salt), nonce: hex::encode(nonce), data: hex::encode(ciphertext) };
+        anyhow::ensure!(self.read_bytes()? == original, "本机密钥文件已更改，请重新加载。");
         crate::state::write_json(&self.path, &env)
     }
 
-    fn decrypt(&self) -> Option<KeysFile> {
-        let env: SecretEnvelope = crate::state::read_json(&self.path)?;
+    fn decrypt(bytes: &[u8]) -> Option<KeysFile> {
+        let env: SecretEnvelope = serde_json::from_slice(bytes).ok()?;
         let (salt, nonce) = (hex::decode(env.salt).ok()?.try_into().ok()?, hex::decode(env.nonce).ok()?.try_into().ok()?);
         serde_json::from_slice(&Wrapped { salt, nonce, ciphertext: hex::decode(env.data).ok()? }.open(SECRETS, "")?).ok()
     }
 
     queries! {
-        pub load(&self) -> KeysFile = self.decrypt().unwrap_or_default();
+        pub load(&self) -> KeysFile = self.read_bytes().ok().flatten().as_deref().and_then(Self::decrypt).unwrap_or_default();
         pub get(&self, provider: &str) -> Option<String> = self.load().keys.get(provider).filter(|v| !v.is_empty()).cloned();
     }
 
     /// 写入 / 清空(key 为空即删除条目)某个 provider 的密钥
     pub fn set(&self, provider: &str, key: &str) -> anyhow::Result<()> {
-        let mut keys = if self.path.try_exists()? {
-            self.decrypt().ok_or_else(|| anyhow::anyhow!("无法读取原密钥文件，已保留原文件。"))?
-        } else {
-            KeysFile::default()
-        };
-        if key.is_empty() {
-            keys.keys.remove(provider);
-        } else {
-            keys.keys.insert(provider.to_string(), key.to_string());
-        }
-        self.save(&keys)
+        let _writer = crate::state::lease::exclusive(self.directory())?;
+        self.change(provider, key)
+    }
+
+    // Tauri commands already hold the profile lease. A per-profile mutex
+    // covers the read, modification and commit without blocking the UI core.
+    fn set_in_profile(&self, writer: &Mutex<()>, provider: &str, key: &str) -> anyhow::Result<()> {
+        let _serial = writer.lock();
+        self.change(provider, key)
+    }
+
+    fn change(&self, provider: &str, key: &str) -> anyhow::Result<()> {
+        self.update(|keys| {
+            if key.is_empty() {
+                keys.keys.remove(provider);
+            } else {
+                keys.keys.insert(provider.to_string(), key.to_string());
+            }
+        })
     }
 
     /// 返回"已配 key 的 provider" 列表(不泄漏密钥本体)
@@ -138,15 +182,114 @@ impl Keyring {
 #[tauri::command]
 pub fn secrets_put(state: App<'_>, provider: String, key: String) -> Result<(), String> {
     reject_if!(!PROVIDERS.contains(&provider.as_str()), format!("不支持的 provider:{provider}"));
-    Keyring::new(&state.data_dir).set(&provider, key.trim()).map_err(|e| format!("写入失败:{e}"))
+    Keyring::new(state.profile()?).set_in_profile(&state.key_writer, &provider, key.trim()).map_err(|e| format!("写入失败:{e}"))
 }
 
 // 测试是否已配置 provider(用于设置面板显示,不返回密钥)
-state_command!(secrets_test -> Vec<String>, |s| Keyring::new(&s.data_dir).present_providers());
+state_command!(secrets_test -> Vec<String>, |s| s.profile().map(|dir| Keyring::new(dir).present_providers()).unwrap_or_default());
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_key_updates_cannot_bypass_a_live_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Keyring::new(dir.path());
+        ring.set("openai", "sample").unwrap();
+        let before = fs::read(&ring.path).unwrap();
+        let lease = crate::state::lease::exclusive(dir.path()).unwrap();
+        for attempt in [ring.set("google", "other"), ring.set("openai", ""), ring.save(&KeysFile::default())] {
+            assert_eq!(attempt.unwrap_err().downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::WouldBlock);
+        }
+        assert_eq!(fs::read(&ring.path).unwrap(), before);
+        drop(lease);
+        ring.set("google", "other").unwrap();
+        assert_eq!(ring.load().keys.len(), 2);
+    }
+
+    #[test]
+    fn concurrent_provider_updates_keep_each_other_and_remove_only_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Keyring::new(dir.path());
+        let _lease = crate::state::lease::exclusive(dir.path()).unwrap();
+        let writer = Mutex::new(());
+        ring.set_in_profile(&writer, "old", "temporary").unwrap();
+        let start = std::sync::Barrier::new(PROVIDERS.len() + 1);
+        std::thread::scope(|scope| {
+            for &provider in PROVIDERS {
+                let (ring, writer, start) = (Keyring::new(dir.path()), &writer, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    ring.set_in_profile(writer, provider, "first").unwrap();
+                    ring.set_in_profile(writer, provider, provider).unwrap();
+                });
+            }
+            start.wait();
+            ring.set_in_profile(&writer, "old", "").unwrap();
+        });
+        let saved = Keyring::new(dir.path()).load();
+        assert_eq!(saved.keys.len(), PROVIDERS.len());
+        for &provider in PROVIDERS {
+            assert_eq!(saved.keys[provider], provider);
+        }
+    }
+
+    #[test]
+    fn a_changed_keyring_between_read_and_publish_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Keyring::new(dir.path());
+        ring.set("openai", "old").unwrap();
+        let old = fs::read(&ring.path).unwrap();
+        ring.set("openai", "new").unwrap();
+        let replacement = fs::read(&ring.path).unwrap();
+        let _lease = crate::state::lease::exclusive(dir.path()).unwrap();
+        for value in [None, Some(old)] {
+            if let Some(old) = value {
+                fs::write(&ring.path, old).unwrap();
+            } else {
+                fs::rename(&ring.path, dir.path().join("original.enc")).unwrap();
+            }
+            let result = ring.update(|keys| {
+                keys.keys.clear();
+                fs::write(&ring.path, &replacement).unwrap();
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(&ring.path).unwrap(), replacement);
+            assert_eq!(ring.get("openai").as_deref(), Some("new"));
+        }
+    }
+
+    #[test]
+    fn dangling_and_shared_keyring_entries_never_supply_or_receive_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Keyring::new(dir.path());
+        let missing = dir.path().join("missing");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&missing, &ring.path).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&missing, &ring.path).is_err() {
+            let output = quiet("cmd").into_std().args(["/D", "/C", "mklink", "/J"]).arg(&ring.path).arg(&missing).output().unwrap();
+            assert!(output.status.success());
+        }
+        assert!(ring.set("openai", "fixture").is_err());
+        assert!(ring.save(&KeysFile::default()).is_err());
+        assert!(fs::symlink_metadata(&ring.path).is_ok());
+        assert!(!missing.exists());
+
+        let source = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let original = Keyring::new(source.path());
+        original.set("openai", "sample").unwrap();
+        let before = fs::read(&original.path).unwrap();
+        let alias = Keyring::new(shared.path());
+        fs::hard_link(&original.path, &alias.path).unwrap();
+        assert!(alias.get("openai").is_none());
+        assert!(alias.set("google", "fixture").is_err());
+        assert!(alias.save(&KeysFile::default()).is_err());
+        assert_eq!(fs::read(&original.path).unwrap(), before);
+        assert_eq!(fs::read(&alias.path).unwrap(), before);
+    }
 
     #[test]
     fn ioreg_identity_uses_the_value_not_the_space_between_quotes() {
@@ -191,6 +334,7 @@ mod tests {
             std::fs::write(&ring.path, &previous).unwrap();
             assert!(ring.get("google").is_none());
             assert!(ring.set("google", "fake").is_err());
+            assert!(ring.save(&KeysFile::default()).is_err());
             assert_eq!(std::fs::read(&ring.path).unwrap(), previous);
         }
     }

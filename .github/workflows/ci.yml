@@ -33,7 +33,7 @@ jobs:
       - name: 校验内置 Codex 适配器的版本和源码
         run: |
           node tools/vendor-codex-local.mjs --check
-          node --test tests/vendor-codex-local.cjs
+          node --test tests/vendor-codex-local.cjs tests/gauntlet-processes.mjs
 
       - name: 安装依赖
         run: npm ci
@@ -80,6 +80,13 @@ jobs:
       - name: 单元测试 — 主程序
         working-directory: src-tauri
         run: cargo test --locked
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 独立进程写入与中断恢复
+        run: node tools/gauntlet.mjs --process-only
 
       - name: Codex 本地接入、同秒回合与项目接手
         if: runner.os == 'Windows'

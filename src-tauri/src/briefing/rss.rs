@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Router, routing::get};
 use base64::{Engine, engine::general_purpose::*};
 use quick_xml::escape::escape;
+use std::sync::Weak;
 use subtle::ConstantTimeEq;
 
 pub(super) use link::Origin;
@@ -17,7 +18,7 @@ pub(super) const ADDRESS: &str = "127.0.0.1:17864";
 const KEEP: usize = 50;
 const WEBSITE: &str = "https://github.com/InfiniteScope/Keep-Vibe-Brot-Away";
 
-records! { derive(Copy, Default, PartialEq, Eq) pub(super) enum Kind { #[default] Basic, Link, Selected } }
+records! { derive(Copy, Default, PartialEq, Eq, Hash) pub(super) enum Kind { #[default] Basic, Link, Selected } }
 
 impl Kind {
     queries! { basic(&self) -> bool = *self == Self::Basic; }
@@ -51,7 +52,9 @@ impl Feed {
     queries! {
         pub new() -> Self = Self { id: super::nonce(), credentials: vec![], published: vec![] };
         pub valid(&self) -> bool =
-            hex(&self.id, 32) && (1..=16).contains(&self.credentials.len()) && self.credentials.iter().all(|c| hex(&c.id, 32));
+            hex(&self.id, 32) && (1..=16).contains(&self.credentials.len()) && self.credentials.iter().all(|c| hex(&c.id, 32))
+                && self.credentials.iter().map(|c| &c.id).all_unique()
+                && self.credentials.iter().map(|c| (c.kind, &c.digest)).all_unique();
     }
 
     pub fn issue(&mut self, now: Time, issue: Issue) -> Result<Issued> {
@@ -180,9 +183,11 @@ fn serve(project: &Project, book: &Book, feed: &Feed, credential: &Credential, m
     (common, [(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")], body).into_response()
 }
 
-type Service = State<Arc<Briefings>>;
-fn respond(s: &Briefings, method: &Method, headers: &HeaderMap, id: Option<&str>, keys: &[(Kind, [u8; 32])]) -> Option<Response> {
-    s.projects().into_iter().find_map(|p| {
+// The service owns the listener task. Routes and idle connections must not
+// keep that service (and its data directory lease) alive in return.
+type Service = State<Weak<Briefings>>;
+fn respond(s: &Weak<Briefings>, method: &Method, headers: &HeaderMap, id: Option<&str>, keys: &[(Kind, [u8; 32])]) -> Option<Response> {
+    s.upgrade()?.projects().into_iter().find_map(|p| {
         let b = p.view()?;
         let feed = b.rss.as_ref().filter(|f| id.is_none_or(|id| id == f.id))?;
         Some(serve(&p, &b, feed, keys.iter().find_map(|(kind, key)| feed.credential(*kind, key))?, method, headers))
@@ -204,5 +209,5 @@ async fn private(State(s): Service, uri: Uri, method: Method, headers: HeaderMap
     respond(&s, &method, &headers, None, &digests).unwrap_or_else(denied)
 }
 
-queries! { pub(super) router(service: Arc<Briefings>) -> Router =
-Router::new().route("/feeds/{id}", get(fetch)).route("/feeds/private/{token}", get(private)).with_state(service); }
+queries! { pub(super) router(service: &Arc<Briefings>) -> Router =
+Router::new().route("/feeds/{id}", get(fetch)).route("/feeds/private/{token}", get(private)).with_state(Arc::downgrade(service)); }

@@ -25,12 +25,23 @@ const { data, error: loadError, refresh: loadAll } = useSnapshot(async () => {
     api.settingsGet(), api.secretsTest(), api.budgetInfo(), api.factsGet(), api.endpointInfo().catch(() => null),
   ]);
   const endpoint = ep?.port ? `127.0.0.1:${ep.port}` : "未启动";
-  return { settings: reactive(settings), providers, budget, facts, endpoint };
+  return { settings: reactive(settings), original: { ...settings }, providers, budget, facts, endpoint };
 }, null, true);
 const s = computed(() => data.value?.settings);
+// Focus refreshes should pick up tray changes without replacing form edits.
+// Compare with the last read (or submitted) values when the reply arrives.
+const editable = ["provider", "model", "baseUrl", "dailyBudget", "autostart", "p0ReplaceQueue", "paused"] as const;
+watch(data, (fresh, previous) => {
+  if (!fresh || !previous) return;
+  for (const field of editable) {
+    if (previous.settings[field] !== previous.original[field]) {
+      Object.assign(fresh.settings, { [field]: previous.settings[field] });
+    }
+  }
+}, { flush: "sync" });
 watch(loadError, message => { if (message) noteSaved("载入失败：" + message); });
-const { data: history, refresh: loadHistory } = useSnapshot(api.historyList, []);
-const { data: decisions, refresh: loadDecisions } = useSnapshot(api.decisionLogList, []);
+const { data: history, refresh: loadHistory, error: historyError, loading: readingHistory } = useSnapshot(api.historyList, [], true);
+const { data: decisions, refresh: loadDecisions, error: logError, loading: readingLog } = useSnapshot(api.decisionLogList, [], true);
 const { stats, activity, failed, now, refreshActivity } = useActivity();
 const codexGroup = ref<HTMLElement>(), projectInput = ref(""), projectError = ref("");
 const [projectBusy, changeProject] = useAction(message => { projectError.value = message; });
@@ -49,15 +60,25 @@ async function changeScope(event: Event, names = false) {
 }
 
 const refreshTab = () => ({ history: loadHistory, log: loadDecisions, settings: null, briefing: null })[tab.value]?.();
-watch(tab, refreshTab);
+watch(tab, next => {
+  if (next === "history") void refreshActivity();
+  return refreshTab();
+});
 
 const [saving, submit] = useAction(message => noteSaved("保存失败：" + message));
 const save = submit(async (test: boolean = false) => {
-  if (!s.value) return;
-  const { provider, model, baseUrl, dailyBudget, autostart, p0ReplaceQueue, paused } = s.value;
-  await api.settingsPut({ provider, model, baseUrl: baseUrl || null, autostart, p0ReplaceQueue, paused,
-    dailyBudget: Number(dailyBudget) || DEFAULT_DAILY_BUDGET });
-  for (const [name, key] of Object.entries(keys)) {
+  if (!data.value) return;
+  // The tray can change pause before the focus refresh comes back. Send
+  // only fields the user edited, even when saving keys or testing a model.
+  const { settings, original } = data.value;
+  const submitted = Object.fromEntries(editable.filter(k => settings[k] !== original[k]).map(k => [k, settings[k]] as const));
+  const submittedKeys = Object.entries(keys);
+  const patch = { ...submitted };
+  if ("baseUrl" in patch) patch.baseUrl ||= null;
+  if ("dailyBudget" in patch) patch.dailyBudget = Number(patch.dailyBudget) || DEFAULT_DAILY_BUDGET;
+  await api.settingsPut(patch);
+  Object.assign(data.value.original, submitted);
+  for (const [name, key] of submittedKeys) {
     if (!key) continue;
     await api.secretsPut(name, key);
     if (keys[name] === key) keys[name] = "";
@@ -71,6 +92,7 @@ const copyText = async (text: string) => noteSaved(await writeClipboard(text) ? 
 
 function fmtTime(ts: number) {
   const d = new Date(ts * 1000);
+  if (!Number.isFinite(d.getTime())) return "时间未知";
   return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, "0")} ${clock.format(d)}`;
 }
 
@@ -143,7 +165,7 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
                 <span>{{ label }}</span>
               </label>
             </template>
-          <p>其他目录不显示完整路径或会话标题，不读对话正文，不生成卡片。断开会停止检测，保留已有记录。</p>
+          <p>其他目录不显示完整路径或会话标题，不读对话正文，不生成卡片。断开会停止检测，已保存的记录会保留。</p>
         </template>
         <template v-else-if="stats">
           <p>连接一个 Git 仓库。在本机核对会话目录、回合和时间，跳过对话正文。回合结束后检查仓库变更。</p>
@@ -177,8 +199,9 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
         <label class="row">
           <span>每日 LLM 调用上限</span>
           <input v-model.number="s!.dailyBudget" type="number" min="1" step="1" class="ctrl narrow" />
-          <span class="hint">已用 {{ data.budget?.used ?? 0 }}/{{ data.budget?.limit ?? DEFAULT_DAILY_BUDGET }} 次</span>
+          <span v-if="!data.budget?.warning" class="hint">已用 {{ data.budget?.used ?? 0 }}/{{ data.budget?.limit ?? DEFAULT_DAILY_BUDGET }} 次</span>
         </label>
+        <p v-if="data.budget?.warning" class="warn" role="alert">{{ data.budget.warning }}</p>
         <label class="row switch-row" v-for="(title, field) in switches" :key="field">
           <span>{{ title }}</span>
           <input v-model="s![field]" type="checkbox" class="switch" />
@@ -219,7 +242,14 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
 
     <!-- 历史 -->
     <section v-else-if="tab === 'history'" class="scroller history stack scrolling">
-      <div v-if="!history.length" class="empty">还没有历史记录。回答过的卡片会出现在这里。</div>
+      <p v-if="stats?.cardWarning" class="warn" role="alert">{{ stats.cardWarning }}</p>
+      <div v-if="historyError" class="warn" role="alert">
+        历史记录读取失败。{{ history.length ? "正在显示上次读取的记录。" : "" }}
+        <button class="text" :disabled="readingHistory" @click="loadHistory(); refreshActivity()">重试</button>
+      </div>
+      <div v-else-if="!history.length && !stats?.cardWarning" class="empty">
+        {{ readingHistory ? "正在读取历史记录…" : "还没有历史记录。回答过的卡片会出现在这里。" }}
+      </div>
       <div v-for="c in history" :key="c.id" class="h-item">
         <div class="spread">
           <span class="chip bauhaus">{{ cardKindPresentation(c).label }}</span>
@@ -249,7 +279,11 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
 
     <!-- 决策日志 -->
     <section v-else class="scroller log stack scrolling">
-      <div v-if="!decisions.length" class="empty">暂无门控评估记录。</div>
+      <div v-if="logError" class="warn" role="alert">
+        决策日志读取失败。{{ decisions.length ? "正在显示上次读取的记录。" : "" }}
+        <button class="text" :disabled="readingLog" @click="loadDecisions()">重试</button>
+      </div>
+      <div v-else-if="!decisions.length" class="empty">{{ readingLog ? "正在读取决策日志…" : "暂无门控评估记录。" }}</div>
       <div v-for="(d, i) in decisions" :key="i" class="d-item" :class="{ pass: d.pass }">
         <div class="line gap">
           <span class="d-level">{{ d.level }}</span>

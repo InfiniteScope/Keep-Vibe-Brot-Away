@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { kinds, when, type DecisionInput, type Handoff } from "../../lib/handoff";
+import Citations from "./Citations.vue";
 
 const props = defineProps<{ draft: DecisionInput; data: Handoff; busy: boolean; error: string }>();
 const emit = defineEmits<{ save: [entry: DecisionInput]; cancel: []; refresh: [] }>();
 const dialog = ref<HTMLDialogElement>(), notice = ref<HTMLElement>(), updated = ref<HTMLElement>();
 const original = props.data.version;
+// A retry can reuse the same reminder id with different outstanding checks.
+const reviewedVersion = ref(original);
 const form = reactive({ ...props.draft });
 const writing = computed(() => ["goal", "constraint", "decision"].includes(form.kind));
 const needsReason = computed(() => form.kind !== "goal" && form.kind !== "constraint");
@@ -39,6 +42,7 @@ const invalid = computed(() => {
 });
 const ready = computed(() =>
   !props.busy && !invalid.value &&
+  (form.kind !== "accept" || reviewedVersion.value === props.data.version) &&
   (!writing.value || form.text.trim()) &&
   (!needsReason.value || form.reason.trim()) &&
   (form.kind !== "link" || form.capabilityId) &&
@@ -86,6 +90,14 @@ watch(() => props.data.version, () => updated.value?.focus(), { flush: "post" })
             <h3>{{ issue?.title }}</h3>
             <p>{{ issue?.detail }}</p>
             <p>接受风险只记录这次判断，检查结果保持原样。</p>
+            <div v-if="issue && !issue.accepted && original !== data.version" :key="data.version">
+              <p>{{ issue.next }}</p>
+              <Citations :items="issue.evidence" />
+              <label class="recheck">
+                <input v-model="reviewedVersion" type="checkbox" :true-value="data.version" :false-value="original" />
+                我已核对第 {{ data.version }} 版的风险依据
+              </label>
+            </div>
           </template>
           <template v-else-if="form.kind === 'link'">
             <h3>{{ result?.label }}</h3>
@@ -146,6 +158,8 @@ h3 { font-size: 15px; margin-top: 12px; }
 p { font-size: 13px; margin-top: 5px; }
 .context { color: var(--muted); }
 label { display: block; font-weight: 600; margin-top: 11px; font-size: 13px; }
+.recheck { display: flex; align-items: center; gap: 6px; }
+.recheck input { flex: none; accent-color: var(--primary); }
 select, textarea {
   display: block; width: 100%; border-radius: var(--r-s); border: 1px solid var(--outline); margin-top: 3px;
   font: 14px/1.5 var(--font); color: inherit; background: var(--surface); padding: 7px 8px;

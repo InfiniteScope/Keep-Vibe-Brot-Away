@@ -52,7 +52,7 @@ export interface Facts {
   decisions: string[]; awarenessFacts: string[]; generatedAt: number;
 }
 
-export interface BudgetInfo { used: number; limit: number; rejected: number }
+export interface BudgetInfo { used: number; limit: number; rejected: number; warning: string | null }
 export interface EndpointInfo { port: number; helloToken: string; eventToken: string }
 export type CapsuleState = "idle" | "active" | "popup";
 
@@ -69,6 +69,7 @@ interface Counts {
   cardsCreated: number; answers: number; unsatisfied: number; cardsLlm: number; cardsTemplate: number; cardsEvidence: number;
 }
 export interface StatsInfo extends Counts, ActivitySettings {
+  codexPending: number;
   codexCheck: "checking" | "gitError" | "clean" | "delivered" | "filtered" | "noFinding" | "unchanged" | null;
   codex: {
     phase: SessionStatus["phase"] | "waiting" | "unavailable"; lastActivityAt: number | null;
@@ -76,5 +77,6 @@ export interface StatsInfo extends Counts, ActivitySettings {
   };
   lastAgent: string | null; lastEventIn: number | null; eventsIngested: number;
   activeProject: string; capsuleState: CapsuleState; batched: number;
+  cardWarning: string | null;
   todayAnswerRate: number; total: Counts & { answerRate: number };
 }

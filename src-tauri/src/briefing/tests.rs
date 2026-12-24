@@ -6,7 +6,9 @@ use chrono::{Duration, Utc};
 use model::{Time, Topic, Verification};
 
 mod android;
+mod integrity;
 pub(super) mod mobile;
+mod ownership;
 mod reader;
 mod scoped;
 
@@ -48,6 +50,14 @@ pub(super) fn snap(units: Vec<WorkUnit>) -> CognitionSnapshot {
     CognitionSnapshot::new(KEY, units, insights)
 }
 
+// Existing fixtures edit the previous version in place. Publish those
+// changes against its actual ID, just like a second runtime save.
+fn publish_revision(project: &Project, snapshot: &mut CognitionSnapshot) {
+    let prior = std::mem::replace(&mut snapshot.snapshot_id, uuid::Uuid::new_v4().to_string());
+    snapshot.saved_at = Utc::now().timestamp_millis();
+    cognition_store::save_if_current(&project.directory, &snapshot.project_key, snapshot, Some(&prior)).unwrap();
+}
+
 fn clock() -> Time {
     Time::from_timestamp(WHEN + 300, 0).unwrap()
 }
@@ -75,6 +85,39 @@ fn confirm(project: &Project, proposal: Proposal) -> Option<String> {
 
 fn bind_vault(project: &Project, path: &std::path::Path) {
     confirm(project, Proposal::Vault { root: path.into(), folder: "KVBA/日报".into() });
+}
+
+/// Called only by the isolated state worker. Never inherit a real Vault,
+/// user configuration, a listener or an application data directory.
+pub(crate) fn test_vault_export(profile: &Path, vault: &Path) -> Result<PathBuf> {
+    use crate::state::lease;
+    let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+    assert_eq!(root.parent().unwrap(), std::env::temp_dir().canonicalize().unwrap());
+    assert!(root.file_name().unwrap().to_str().unwrap().starts_with("kvba-writers-"));
+    assert_eq!(profile, Path::new("profile"));
+    assert_eq!(vault, Path::new("vault"));
+    let (profile, vault) = (root.join(profile), root.join(vault));
+    lease::check_directory(&vault).unwrap();
+    let service = Briefings::with_lease(Arc::new(lease::exclusive(&profile).unwrap()));
+    let dir = lease::project_directory(&profile, KEY).unwrap();
+    let first = cognition_store::load(&dir, KEY).unwrap().is_none();
+    if first {
+        cognition_store::save_under_lease(&dir, KEY, &snap(vec![unit(1, "login.rs")]), None).unwrap();
+    }
+    let p = service.project(KEY, dir)?;
+    p.refresh()?;
+    if first {
+        bind_vault(&p, &vault);
+    }
+    let book = p.view().unwrap();
+    let target = &book.vault.as_ref().unwrap().target;
+    assert_eq!(target.root, vault.canonicalize().unwrap());
+    assert_eq!(target.folder, "KVBA/日报");
+    let item = &book.items[0];
+    let path = target.directory(KEY, item).join(vault::filename(item, item.revision));
+    p.export()?;
+    assert_eq!(p.view().unwrap().unwritten(&target.id()).count(), 0);
+    Ok(path)
 }
 
 #[test]
@@ -396,6 +439,104 @@ fn preview_is_project_bound_single_use_and_expires_on_revision() {
 }
 
 #[test]
+fn stale_preferences_cannot_restore_a_revoked_feed_after_another_instance_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));
+    confirm(&p, Proposal::Rss);
+    let preview =
+        p.preview(Proposal::Preferences { preferences: Preferences { alias: "新名称".into(), timezone: "".into(), learning: false } }).unwrap();
+    let other = Project::new(KEY.into(), p.directory.clone());
+    other.refresh().unwrap();
+    other.apply(Action::DisableRss).unwrap();
+    let path = p.directory.join(STORE);
+    let revoked = fs::read(&path).unwrap();
+    assert!(p.apply(Action::Confirm { token: preview["token"].as_str().unwrap().into() }).is_err());
+    assert!(p.view().is_none());
+    assert_eq!(fs::read(&path).unwrap(), revoked);
+    p.refresh().unwrap();
+    assert!(p.view().unwrap().rss.is_none());
+    assert_ne!(p.view().unwrap().preferences.alias, "新名称");
+}
+
+#[test]
+fn stale_vault_authorization_cannot_stage_a_note_after_revocation() {
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let p = project_for(&Briefings::default(), &data, &snap(vec![unit(1, "login.rs")]));
+    confirm(&p, Proposal::Vault { root: vault.path().into(), folder: "KVBA".into() });
+    let other = Project::new(KEY.into(), p.directory.clone());
+    other.refresh().unwrap();
+    other.apply(Action::DisableVault).unwrap();
+    assert!(p.export().is_err());
+    assert!(!vault.path().join("KVBA").exists());
+    assert!(p.view().is_none());
+    p.refresh().unwrap();
+    assert!(p.view().unwrap().vault.is_none());
+}
+
+#[test]
+fn stale_confirmations_never_overwrite_a_deleted_or_broken_book() {
+    for replacement in [None, Some(b"{".as_slice())] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));
+        let token = p.preview(Proposal::Rss).unwrap()["token"].as_str().unwrap().into();
+        let path = p.directory.join(STORE);
+        if let Some(bytes) = replacement {
+            fs::write(&path, bytes).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        assert!(p.apply(Action::Confirm { token }).is_err());
+        assert!(p.view().is_none());
+        assert_eq!(fs::read(&path).ok().as_deref(), replacement);
+        assert_eq!(p.refresh().is_ok(), replacement.is_none());
+        assert!(p.view().is_none_or(|book| book.rss.is_none()));
+    }
+}
+
+#[test]
+fn stale_preview_cannot_survive_rebuilding_a_missing_book_even_when_contents_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));
+    let token = p.preview(Proposal::Rss).unwrap()["token"].as_str().unwrap().into();
+    fs::remove_file(p.directory.join(STORE)).unwrap();
+    p.refresh().unwrap();
+    assert!(p.apply(Action::Confirm { token }).is_err());
+    assert!(p.view().unwrap().rss.is_none());
+}
+
+#[test]
+fn existing_noncanonical_books_remain_writable_after_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));
+    confirm(&p, Proposal::Rss);
+    let path = p.directory.join(STORE);
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    json["pages"] = serde_json::Value::Null;
+    json["qq"] = serde_json::Value::Null;
+    fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    p.refresh().unwrap();
+    assert!(p.view().unwrap().rss.is_some());
+    p.apply(Action::DisableRss).unwrap();
+    p.refresh().unwrap();
+    assert!(p.view().unwrap().rss.is_none());
+    assert!(!fs::read_to_string(path).unwrap().contains("fileHash"));
+}
+
+#[test]
+fn stale_confirmation_does_not_consume_a_newer_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));
+    let token = || p.preview(Proposal::Rss).unwrap()["token"].as_str().unwrap().to_owned();
+    let (old, fresh) = (token(), token());
+    assert!(p.apply(Action::Confirm { token: old }).is_err());
+    assert!(p.view().unwrap().rss.is_none());
+    assert!(p.apply(Action::Confirm { token: fresh.clone() }).unwrap().is_some());
+    assert!(p.apply(Action::Confirm { token: fresh }).is_err());
+    assert_eq!(p.view().unwrap().rss.as_ref().unwrap().credentials.len(), 1);
+}
+
+#[test]
 fn corrupted_or_mismatched_storage_does_not_publish_or_get_overwritten() {
     let dir = tempfile::tempdir().unwrap();
     let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));
@@ -440,8 +581,7 @@ fn vault_restart_retry_revision_and_disable_preserve_annotations() {
     assert_eq!(i.verification, Verification::Unknown);
     assert_eq!(fs::read_dir(first.parent().unwrap()).unwrap().count(), 1);
     s.work_units[0].change_set.files[0].additions += 5;
-    s.saved_at = Utc::now().timestamp_millis();
-    cognition_store::save(&p.directory, KEY, &s).unwrap();
+    publish_revision(&p, &mut s);
     restarted.refresh().unwrap();
     restarted.export().unwrap();
     restarted.export().unwrap();
@@ -531,7 +671,7 @@ async fn rss_real_http_authorization_caching_isolation_and_offline_vault() {
     assert!(p.export().is_err());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, rss::router(service)).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(listener, rss::router(&service)).await.unwrap() });
     let client = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
     let url = format!("{base}/feeds/{}", feed.id);
     let get = |password: &str| client.get(&url).basic_auth("kvba", Some(password));
@@ -565,7 +705,7 @@ async fn rss_real_http_authorization_caching_isolation_and_offline_vault() {
     assert_eq!(get(&second).send().await.unwrap().text().await.unwrap(), body);
     // Continue committing and publishing new work while the Vault is absent.
     s.work_units.push(unit(55, "app.vue"));
-    cognition_store::save(&p.directory, KEY, &s).unwrap();
+    publish_revision(&p, &mut s);
     p.refresh().unwrap();
     let changed = get(&second).header(IF_NONE_MATCH, &tag).send().await.unwrap();
     assert_eq!(changed.status(), 200);
@@ -627,9 +767,8 @@ fn conflicting_note_does_not_block_unrelated_exports() {
 #[test]
 #[ignore = "requires the full repository history through 05b0db6"]
 fn replay_repository_history() {
-    use std::process::Command;
     fn git(args: &[&str]) -> String {
-        let output = Command::new("git").args(["--no-optional-locks", "-c", "core.quotepath=false", "-C", ".."]).args(args).output().unwrap();
+        let output = crate::workunit::git::git_command("..", args).into_std().output().unwrap();
         assert!(output.status.success(), "repository history unavailable");
         String::from_utf8(output.stdout).unwrap()
     }
@@ -754,7 +893,7 @@ fn windows_ingest_to_rss() {
     let repo = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let path = repo.path().to_str().unwrap();
-    assert!(std::process::Command::new("git").args(["init", "-q", path]).status().unwrap().success());
+    crate::workunit::git::init_fixture(path);
     fs::write(repo.path().join("login.rs"), SECRET).unwrap();
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();
@@ -763,7 +902,7 @@ fn windows_ingest_to_rss() {
     app.manage(state.clone());
     state.core.lock().project_live(path).facts = Some(crate::memory::Facts::default());
     let key = crate::state::project_key(path);
-    let p = state.briefings.project(&key, state.ensure_project_dir(path)).unwrap();
+    let p = state.briefings.project(&key, state.ensure_project_dir(path).unwrap()).unwrap();
     p.refresh().unwrap();
     assert!(state.briefings.listener.lock().is_none());
     let password = confirm(&p, Proposal::Rss).unwrap();

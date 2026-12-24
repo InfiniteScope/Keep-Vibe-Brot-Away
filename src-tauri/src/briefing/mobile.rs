@@ -122,26 +122,29 @@ records! { runtime
     missing: BTreeMap<(&'a str, review::Script), (usize, Option<&'a str>)>,
 } }
 
+// Pages receipts identify the exact published wording, including partially
+// resolved alerts. Use one renderer for both receipt checks and feed output.
+pub(super) fn retained_alert(key: &str, g: &OpenFailure) -> Option<(Edition, Vec<CheckKey>)> {
+    let open = g.open.iter().map(|a| a.key).collect_vec();
+    let mut alert = Edition {
+        id: edition_id(&format!("proj_{key}"), &g.unit, &g.brief_id),
+        unit: g.unit.clone(),
+        due: Time::from_timestamp(g.at, 0)?,
+        session: g.session.clone(),
+        resolved: vec![],
+        category: "待确认",
+        reading: failure(g.topic.unwrap_or(Topic::Checks), &open, g.recurring),
+    };
+    if open.len() != g.original.len() {
+        alert = alert.rechecked(&g.original, &open);
+    }
+    Some((alert, open))
+}
+
 impl<'a> Session<'a> {
     fn resume(&mut self, key: &str, g: &OpenFailure, output: &mut Vec<Edition>) {
-        let Some(due) = Time::from_timestamp(g.at, 0) else { return };
+        let Some((alert, open)) = retained_alert(key, g) else { return };
         self.pending.open.extend(g.open.iter().map(|a| (a.key, *a)));
-        let open = g.open.iter().map(|a| a.key).collect_vec();
-        let id = edition_id(&format!("proj_{key}"), &g.unit, &g.brief_id);
-        let mut alert = Edition {
-            id,
-            unit: g.unit.clone(),
-            due,
-            session: g.session.clone(),
-            resolved: vec![],
-            category: "待确认",
-            reading: failure(g.topic.unwrap_or(Topic::Checks), &open, g.recurring),
-        };
-        if open.len() != g.original.len() {
-            alert = alert.rechecked(&g.original, &open);
-        }
-        // The desktop explains evidence retention. Changing this edition's
-        // wording on compaction alone would trigger another Pages publication.
         self.groups.push(Group { index: output.len(), original: g.original.clone(), open });
         output.push(alert);
     }
@@ -282,7 +285,22 @@ fn removal(u: &WorkUnit, (key, purpose, check): review::Script) -> Edition {
     entry(u, key, u.end_at, Reading::selected(title, &risk, check, "清单对比确认原入口已消失，未执行脚本。"))
 }
 
+// Compaction and delivery must agree about when a recovery can be released.
+// A tool event can extend the round without producing a new WorkUnit yet.
+fn deadline(due: Time, active: Option<&(i64, i64)>) -> Time {
+    active
+        .filter(|(start, _)| *start < due.timestamp())
+        .and_then(|(_, last)| Time::from_timestamp(last.saturating_add(QUIET), 0))
+        .unwrap_or(due)
+        .max(due)
+}
+
+#[cfg(test)]
 pub(super) fn build(snapshot: &CognitionSnapshot, items: &[BriefItem]) -> Vec<Edition> {
+    build_for(&Project::default(), snapshot, items)
+}
+
+pub(super) fn build_for(project: &Project, snapshot: &CognitionSnapshot, items: &[BriefItem]) -> Vec<Edition> {
     let mut output = vec![];
     let index = items.iter().filter(|i| i.correction_of.is_none()).filter_map(|i| Some((i.source_refs.first()?, i))).into_group_map();
     let mut sessions = units(snapshot).map(|(u, _)| u).into_group_map_by(|u| (session_id(u), u.mode == WorkUnitMode::Learning));
@@ -290,7 +308,7 @@ pub(super) fn build(snapshot: &CognitionSnapshot, items: &[BriefItem]) -> Vec<Ed
     let history = &snapshot.project.checks;
     for p in &history.passed {
         let session = prior.entry((p.session.clone(), false)).or_default();
-        session.pending.passed.insert(p.key, p.ended_at);
+        session.pending.passed.insert(p.key, p.latest_completion());
         when!(p.rechecked => session.cleared.insert(p.key));
     }
     for g in history.groups.iter().filter(|g| !history.digests.contains_key(&g.session)) {
@@ -308,8 +326,9 @@ pub(super) fn build(snapshot: &CognitionSnapshot, items: &[BriefItem]) -> Vec<Ed
             && let Some(mut digest) = history.digests.get(&id.0).cloned()
         {
             let continues = units.first().is_some_and(|u| same_round(digest.through, u));
-            let due = digest.through + QUIET;
-            if !continues && snapshot.project.cursor.as_ref().is_some_and(|c| c.at >= due) {
+            let due = Time::from_timestamp(digest.through + QUIET, 0).unwrap();
+            let release = deadline(due, project.holds.lock().get(&id.0));
+            if !continues && snapshot.project.cursor.as_ref().is_some_and(|c| c.at >= release.timestamp()) {
                 digest.settle();
             }
             for g in &digest.groups {
@@ -327,7 +346,7 @@ pub(super) fn build(snapshot: &CognitionSnapshot, items: &[BriefItem]) -> Vec<Ed
                 session.finish(Facts::new(), digest.fixed, vec![], &mut output, |reading| Edition {
                     id: edition_id(&format!("proj_{}", snapshot.project_key), &digest.unit, "report"),
                     unit: digest.unit,
-                    due: Time::from_timestamp(due, 0).unwrap(),
+                    due,
                     category: "进展汇总",
                     session: id.0.clone(),
                     resolved: vec![],
@@ -361,8 +380,7 @@ impl Project {
         let holds = self.holds.lock();
         let (mut plan, mut resolved) = (Plan::default(), BTreeMap::new());
         for e in book.mobile.iter().filter(|e| !e.learning() || book.preferences.learning) {
-            let active = holds.get(&e.session).filter(|(start, _)| !e.urgent() && *start < e.due.timestamp());
-            let due = active.and_then(|(_, last)| Time::from_timestamp(last.saturating_add(QUIET), 0)).unwrap_or(e.due).max(e.due);
+            let due = if e.urgent() { e.due } else { deadline(e.due, holds.get(&e.session)) };
             if due > now {
                 plan.next = Some(plan.next.unwrap_or(due).min(due));
             } else {

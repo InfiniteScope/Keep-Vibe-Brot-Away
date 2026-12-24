@@ -1,13 +1,25 @@
 //! Window coordinates are physical pixels. Fall back to configured logical
 //! dimensions only while a window has no measurable outer size.
 use crate::prelude::*;
-use tauri::{PhysicalPosition, WebviewWindow as Window, WindowEvent};
+use tauri::{PhysicalPosition, WebviewWindow as Window, WindowEvent, utils::config::WindowConfig};
 
 const DOT: &str = "capsule-dot";
 const PANEL: &str = "capsule-panel";
 const MARGIN: i64 = 8;
 const SNAP: u64 = 24;
 type Point = (i64, i64);
+
+// Tauri normally creates webviews before setup. On Windows the first webview
+// can already request queue_listen while the other windows are being built.
+// Keep their configured order and build them once AppState is available.
+pub(crate) fn defer_startup(configs: &mut [WindowConfig]) -> Vec<WindowConfig> {
+    let mut startup = Vec::new();
+    for config in configs.iter_mut().filter(|config| config.create) {
+        startup.push(config.clone());
+        config.create = false;
+    }
+    startup
+}
 
 fn size(w: &Window) -> Point {
     return_if!(let Ok(s) = w.outer_size(), (s.width.into(),s.height.into()));
@@ -78,6 +90,14 @@ pub fn dock_snap(app: AppHandle, x: i64, y: i64) -> Result<Point, String> {
 }
 
 pub fn show_panel_mode(app: &AppHandle, mode: &str) {
+    show_panel(app, mode, None);
+}
+
+pub(crate) fn show_card(app: &AppHandle, id: &str) {
+    show_panel(app, "active", Some(id));
+}
+
+fn show_panel(app: &AppHandle, mode: &str, card_id: Option<&str>) {
     let (Some(dot), Some(panel)) = (app.get_webview_window(DOT), app.get_webview_window(PANEL)) else { return };
     let ((x, y), (w, h), (pw, ph)) = (anchor(&dot), size(&dot), size(&panel));
     let m = WorkArea::area(&dot, false);
@@ -85,7 +105,7 @@ pub fn show_panel_mode(app: &AppHandle, mode: &str) {
     position(&panel, m.fit((x + w - if left { pw } else { 0 }, y + h / 2 - ph / 2), (pw, ph), MARGIN, 0));
     let _ = panel.show();
     let _ = dot.hide();
-    let _ = app.emit("panel:show", json!({"mode":mode}));
+    let _ = app.emit("panel:show", json!({"mode":mode, "cardId":card_id}));
 }
 
 fn hide(app: &AppHandle, label: &str) {
@@ -162,6 +182,22 @@ window_commands! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_waits_for_state_and_preserves_requested_windows() {
+        let mut windows = [
+            WindowConfig { label: DOT.into(), ..Default::default() },
+            WindowConfig { label: "manual".into(), create: false, ..Default::default() },
+            WindowConfig { label: PANEL.into(), visible: false, ..Default::default() },
+            WindowConfig { label: "settings".into(), url: tauri::WebviewUrl::App("index.html#qqbot".into()), ..Default::default() },
+        ];
+        let startup = defer_startup(&mut windows);
+        assert!(windows.iter().all(|w| !w.create));
+        assert_eq!(startup.iter().map(|w| w.label.as_str()).collect_vec(), [DOT, PANEL, "settings"]);
+        assert!(!startup[1].visible);
+        assert_eq!(startup[2].url, windows[3].url);
+        assert!(defer_startup(&mut windows).is_empty());
+    }
 
     fn area(x: i64, y: i64, w: i64, h: i64) -> WorkArea {
         WorkArea { x, y, w, h }

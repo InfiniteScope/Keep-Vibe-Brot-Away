@@ -11,7 +11,7 @@ const qq = computed(() => props.project.qq);
 const state = computed(() => qq.value?.state);
 const code = ref(""), bot = ref(""), preview = ref<Preview>(), error = ref(""), loading = ref(false);
 const port = ref(3001), token = ref("");
-const hidden = ref(false), unlink = ref(false), sample = ref(""), detail = ref(""), reading = ref(false);
+const hidden = ref(!document.hasFocus()), unlink = ref(false), sample = ref(""), detail = ref(""), reading = ref(false);
 const pollTimer = useTimer(), expiry = useTimer();
 const expired = ref(false), remaining = ref(0);
 const countdown = computed(() => Math.floor(remaining.value / 60) + ":" + String(remaining.value % 60).padStart(2, "0"));
@@ -66,7 +66,6 @@ async function start() {
       return;
     }
     ticket = result.ticket;
-    hidden.value = false;
     bot.value = result.bot;
     code.value = result.code;
     loading.value = false;

@@ -73,3 +73,31 @@ fn skip_speculative_incomplete_and_example_transfers() {
         assert!(read(doc).is_empty(), "{doc}");
     }
 }
+
+#[test]
+fn markdown_metadata_and_nested_fences_do_not_supply_routes() {
+    let text = "\u{feff}---\n# Flow\nInternal → Editor\n---\n# Flow\n~~~~mermaid\nflowchart LR\nParcel --> Locker\n~~~~~\nPublic → Desk";
+    let routes = read(text);
+    assert_eq!(routes.iter().map(|r| r.steps.join(" ")).collect_vec(), ["Parcel Locker", "Public Desk"]);
+    assert_eq!(routes[0].evidence[0].line, Some(8));
+    assert_eq!(routes[1].evidence[0].line, Some(10));
+}
+
+#[test]
+fn a_mixed_direction_line_keeps_distinct_inputs_and_one_shared_destination() {
+    let routes = read("# Flow\nParcel → Depot ← Courier");
+    assert_eq!(routes.len(), 2, "{routes:?}");
+    assert_eq!(routes[0].steps, ["Parcel", "Depot"]);
+    assert_eq!(routes[1].steps, ["Courier", "Depot"]);
+    assert_eq!(routes[0].node_ids[1], routes[1].node_ids[1]);
+    assert_ne!(routes[0].node_ids[0], routes[1].node_ids[0]);
+    let branched = read("# Flow\n~~~text\nParcel --> Depot <-- Courier\n  ├─ Register\n  └─ Return\n~~~");
+    assert_eq!(branched.len(), 4);
+    for r in branched {
+        assert_eq!(r.steps[1], "Depot");
+        assert!(matches!(r.steps[2].as_str(), "Register" | "Return"));
+    }
+    for text in ["# Flow\nA <--> B", "# Flow\nA → B ↔ C"] {
+        assert!(read(text).is_empty());
+    }
+}

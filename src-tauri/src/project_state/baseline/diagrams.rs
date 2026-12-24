@@ -5,6 +5,7 @@ use super::*;
 mod graph;
 mod table;
 use graph::{Graph, name};
+use markdown::Line;
 
 #[cfg(test)]
 mod tests;
@@ -73,38 +74,44 @@ pub(super) fn collect(files: &[Source]) -> Vec<Route> {
     for file in files.iter().filter(|f| !tradeoffs::record_path(&f.path) && documents::current(&f.path, &f.text)) {
         let mut sections = [(false, false, ""); 7];
         let mut active = sections[0];
-        let mut code = None;
+        let mut lang = "";
         let mut table = table::Transfers::default();
-        let mut comment = false;
         let mut block = Vec::new();
-        for (index, line) in file.text.lines().take(2400).enumerate() {
-            let raw = line.trim();
-            if let Some((mark, language)) = code {
-                if raw == mark {
-                    collect_block(file, active.2, language, &block, &mut routes);
-                    code = None;
-                    block.clear();
-                } else if !language.is_empty() && block.len() < 100 {
-                    block.push((index + 1, line));
-                }
-                continue;
-            }
-            if !comment
+        for (n, line) in markdown::lines(&file.text).take(2400) {
+            if let Line::Text(raw) = line
                 && !active.0
                 && raw.starts_with('|')
                 && raw.ends_with('|')
                 && raw.len() <= LINE_LIMIT
-                && !line.starts_with("    ")
-                && !line.starts_with('\t')
             {
-                table.row(raw, index + 1);
+                table.row(raw, n);
                 continue;
             }
             table.finish(file, active.2, &mut routes);
-            if comment || raw.contains("<!--") {
-                comment = !raw.contains("-->");
-                continue;
-            }
+            let raw = match line {
+                Line::Open(language) => {
+                    lang = match language {
+                        _ if active.0 => "",
+                        "mermaid" => "mermaid",
+                        "text" | "txt" | "plaintext" | "ascii" | "" if active.1 => "text",
+                        _ => "",
+                    };
+                    continue;
+                }
+                Line::Code(body) => {
+                    if !lang.is_empty() && block.len() < 100 {
+                        block.push((n, body));
+                    }
+                    continue;
+                }
+                Line::Close => {
+                    collect_block(file, active.2, lang, &block, &mut routes);
+                    block.clear();
+                    continue;
+                }
+                Line::Hidden => continue,
+                Line::Text(raw) => raw,
+            };
             let title = raw.trim_start_matches('#');
             let depth = raw.len() - title.len();
             if (1..=6).contains(&depth) && title.starts_with(' ') {
@@ -114,31 +121,15 @@ pub(super) fn collect(files: &[Source]) -> Vec<Route> {
                 sections[depth..].fill(active);
                 continue;
             }
-            if let Some(mark) = ["\x60\x60\x60", "~~~"].into_iter().find(|m| raw.starts_with(m)) {
-                let language = raw[mark.len()..].trim();
-                let lang = if active.0 {
-                    ""
-                } else {
-                    match language {
-                        "mermaid" => "mermaid",
-                        "text" | "txt" | "plaintext" | "ascii" | "" if active.1 => "text",
-                        _ => "",
-                    }
-                };
-                code = Some((mark, lang));
-                continue;
-            }
             if !active.0
                 && active.1
-                && line.len() <= LINE_LIMIT
-                && (raw.contains('→') || raw.contains("->") || raw.contains('←'))
-                && !line.starts_with("    ")
-                && !line.starts_with('\t')
+                && raw.len() <= LINE_LIMIT
+                && (raw.contains(['→', '←']) || raw.contains("->") || raw.contains("<-"))
                 && !raw.starts_with('>')
                 && !skip_heading(raw)
                 && !raw.contains(['。', '？', '!', '！', '；'])
             {
-                collect_block(file, active.2, "text", &[(index + 1, documents::item(raw).unwrap_or(raw))], &mut routes);
+                collect_block(file, active.2, "text", &[(n, documents::item(raw).unwrap_or(raw))], &mut routes);
             }
         }
         table.finish(file, active.2, &mut routes);
@@ -187,6 +178,28 @@ fn collect_block(file: &Source, heading: &str, lang: &str, block: &[(usize, &str
     graph.write(&file.path, &title, block[0].0, out);
 }
 
+// Every separator carries its own direction. In "A → B ← C" both senders
+// refer to the same occurrence of B, which is also the next branch parent.
+fn chain(mut text: &str) -> Option<(Vec<String>, Vec<bool>)> {
+    if text.contains(['↔', '⇄', '⇆']) || text.contains("<->") || text.contains("<-->") {
+        return None;
+    }
+    let mut nodes = vec![];
+    let mut backwards = vec![];
+    while let Some((at, arrow)) =
+        ["→", "←", "-->", "<--", "->", "<-"].into_iter().filter_map(|a| text.find(a).map(|i| (i, a))).min_by_key(|pair| pair.0)
+    {
+        if nodes.len() >= 13 {
+            return None;
+        }
+        nodes.push(name(&text[..at])?);
+        backwards.push(arrow.starts_with(['←', '<']));
+        text = &text[at + arrow.len()..];
+    }
+    nodes.push(name(text)?);
+    Some((nodes, backwards))
+}
+
 // Indentation determines a branch's parent. Two siblings are never joined.
 // An isolated right-to-left arrow introduces another input, not an output.
 fn plain<'a>(graph: &mut Graph, lines: impl Iterator<Item = (usize, &'a str)>) {
@@ -211,15 +224,7 @@ fn plain<'a>(graph: &mut Graph, lines: impl Iterator<Item = (usize, &'a str)>) {
         let down = continuation || label.starts_with(['↓', '→']) || label.starts_with("->");
         continuation = false;
         let body = label.trim_start_matches(['↓', '→', '-', '>', ' ']);
-        let arrow = if body.contains('←') {
-            "←"
-        } else if body.contains('→') {
-            "→"
-        } else {
-            "->"
-        };
-        let nodes = body.split(arrow).map(name).collect::<Option<Vec<_>>>();
-        let Some(nodes) = nodes.filter(|v| !v.is_empty() && v.len() <= 14) else {
+        let Some((nodes, backwards)) = chain(body) else {
             last = None;
             parents.clear();
             continue;
@@ -230,11 +235,16 @@ fn plain<'a>(graph: &mut Graph, lines: impl Iterator<Item = (usize, &'a str)>) {
         {
             graph.connect(&from, &nodes[0], "", start, n);
         }
-        for pair in nodes.windows(2) {
-            let (a, b) = if arrow == "←" { (&pair[1], &pair[0]) } else { (&pair[0], &pair[1]) };
+        let mut end = nodes[0].clone();
+        for (pair, reverse) in nodes.windows(2).zip(backwards) {
+            let (a, b) = if reverse {
+                (&pair[1], &pair[0])
+            } else {
+                end = pair[1].clone();
+                (&pair[0], &pair[1])
+            };
             graph.connect(a, b, "", n, n);
         }
-        let end = if arrow == "←" { nodes[0].clone() } else { nodes.last().unwrap().clone() };
         if branch.is_none() {
             parents.clear();
         }

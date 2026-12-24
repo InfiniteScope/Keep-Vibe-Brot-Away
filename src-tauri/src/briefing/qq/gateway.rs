@@ -17,12 +17,14 @@ pub(in crate::briefing) struct Bot(Mutex<Option<Job>>);
 struct Job {
     channel: Channel,
     state: Status,
-    task: tauri::async_runtime::JoinHandle<()>,
+    task: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -33,10 +35,20 @@ impl Bot {
         json!({"destination":channel.destination(),"state":state})
     }
 
-    pub(in crate::briefing) fn schedule(&self, project: &Arc<Project>, retry: bool) {
+    pub(in crate::briefing) fn schedule(&self, service: &Briefings, project: &Arc<Project>, retry: bool) {
         let mut slot = self.0.lock();
         let channel = project.view().and_then(|b| b.qq.clone());
-        if !retry && slot.as_ref().map(|j| &j.channel) == channel.as_ref() {
+        // Older versions could save two grants for the same bot. On a
+        // conflict, drop the old job and expose the reason without connecting.
+        if let Some(c) = &channel
+            && let Err(error) = service.check_qq_owner(project, &c.app, false)
+        {
+            let state = Status::default();
+            state.lock().error = Some(error);
+            *slot = Some(Job { channel: c.clone(), state, task: None });
+            return;
+        }
+        if !retry && slot.as_ref().is_some_and(|j| j.task.is_some() && Some(&j.channel) == channel.as_ref()) {
             return;
         }
         *slot = None;
@@ -50,7 +62,7 @@ impl Bot {
                     Err(error) => status.lock().error = Some(error),
                 }
             });
-            *slot = Some(Job { channel, state, task });
+            *slot = Some(Job { channel, state, task: Some(task) });
         }
     }
 }

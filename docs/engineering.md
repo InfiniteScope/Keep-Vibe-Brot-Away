@@ -1,6 +1,6 @@
 # 工程指南
 
-> 状态：Current ｜ 受众：贡献者与维护者 ｜ 权威范围：长期工程规则、验证命令、CI 与发布 ｜ 最近核对：2026-12-20
+> 状态：Current ｜ 受众：贡献者与维护者 ｜ 权威范围：长期工程规则、验证命令、CI 与发布 ｜ 最近核对：2026-12-24
 
 ## 开始修改前
 
@@ -76,7 +76,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::qq::tes
 | 模型名 | 由对应提供商支持的模型标识 |
 | Base URL | 可选，用于 OpenAI 兼容服务或代理 |
 | API Key | 加密后持久化在本机；调用时作为鉴权凭据发送给所选提供商 |
-| 每日调用上限 | 默认 80 次；旧卡片链路耗尽后把已通过门控的上下文写入批处理，等待额度恢复 |
+| 每日调用上限 | 默认 80 次模型分析。一次分析含契约重试，手动「测试连接」另发一次诊断请求，不计入分析额度。旧卡片链路耗尽或无法确认用量时，暂存通过门控的上下文等待恢复 |
 
 设置面板中的“出稿来源”会分别统计本地证据、LLM 与模板兜底。只有其中的 LLM 计数能证明当前实例实际走过模型出稿链路。
 
@@ -106,6 +106,47 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib briefing::qq::tes
 只使用一个仓库时直接打开它的目录。如果各仓库的本地名称不同，可在 VS Code 中另存工作区后调整路径。工作区不加载 Pages 仓库、真实简报或签名配置。
 
 ## 本地验证
+
+### 一轮 Gauntlet 回归
+
+先按下文准备前端依赖、Playwright 和浏览器，在本机缓存好 Cargo 依赖。Windows 默认使用 Edge，可通过 `KVBA_BROWSER` 指定其他已安装的浏览器通道。以下命令在桌面仓库根目录运行，任选一条。
+
+```powershell
+node tools/gauntlet.mjs
+node tools/gauntlet.mjs --stress --history --screenshots --adapters ../kvba-adapters
+```
+
+默认依次检查内置 Codex 解析库、前端类型及构建、Rust 格式和 Clippy、离线测试、合成历史压力测试、跨进程写入与强杀恢复、界面测试。Windows 还会在独立进程验证变更卡、同秒回合、项目接手、解读预览和本机 RSS。命令失败、指定的 Rust 集成用例未运行、子进程计数或断点记录不完整、Node 测试跳过或取消、未生成请求的截图，以及检测到 Git 提交切换都会使本轮失败。Windows 的本地接手样本还会核对起始提交。修复后重新运行，每轮日志单独保存在 `.kvba/verification/gauntlet-*`。`summary.json` 记录起始版本、是否有本机改动、每步日志名、耗时和通过情况。未提交文件仍需自行保持稳定。
+
+- `--process-only` 只运行独立进程恢复测试并核对实测计数，适合在依赖已缓存的环境和 CI 使用。可与 `--stress` 合用。
+- `--stress` 追加 16 轮六进程同版本竞争、384 次额度申请、96 段提示追加、4 轮分阶段强杀和 96 次按时间强杀。仅使用临时目录中的虚构数据。详情见下文。
+- `--history` 需要本仓库完整历史。回放接手基线、变更卡和简报，生成历史接手样本。Windows 还会只读采样当前工作区，连续核对六次，再把结果交给无头浏览器。请在采样期间保持工作区稳定。
+- `--screenshots` 保存界面截图。与历史回放合用时，截图和样本可能包含当前仓库的文件名、文档片段及提交标题，请留在本机。
+- `--adapters <目录>` 比对指定的本地适配器仓库。Windows 还会执行该目录中的 Qoder 钩子，请只指定可信的源码目录。
+
+脚本只选取能隔离运行的集成用例，不会安装依赖、打开真实会话、连接手机或发布站点。它也不会覆盖下文单独导出的接手样本。
+
+### 单独复现写入竞争和强杀恢复
+
+在仓库根目录运行，Cargo 依赖需已缓存。按完整测试名选择，避免启动依赖私人会话或设备的其他测试。
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib state::process_tests::crash_recovery -- --ignored --exact --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib state::process_tests::stress_writers -- --ignored --exact --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib state::process_tests::timed_restarts -- --ignored --exact --nocapture
+```
+
+父进程用管道同时放行竞争者，等待子进程确认到达目标位置后，用创建时取得的子进程句柄终止并回收。每次重启重新打开同一个临时数据目录，检查提交内容、重复项、计数与备份。生产程序不编译这些停点。Windows 分支还使用无窗口 Tauri、回环 HTTP 端点与本机模拟模型，验证事件重报和已保存稿件的复用。
+
+定时测试在一次启动校验完成后等待不同的时间，直接终止连续发卡和作答的子进程，不挑选文件或写入步骤。父进程检查子进程在终止前仍存活，回收时核对退出状态。每次重启在继续发卡前对照磁盘上的队列、历史、主题冷却和累计数，防止载入时去重掩盖磁盘上的重复行。最后一个进程只核对恢复结果。
+
+单独的回执文件位于被测数据目录之外。查看 `timed-restarts.log` 的 `kvba-timers.receipts`，从首字符起依次表示发卡、作答，再发卡、再作答。`a` 表示操作已经确认，`r` 表示写入已提交，原进程还没确认就被终止。每次重启必须保留已确认的全部操作，至多补一条回执。Gauntlet 分别核对两种操作的确认数，还要求实际命中过恢复记录和至少一条补记。若本机跑完仍没有命中，测试会报告覆盖不足。临时文件命中次数随机器负载变化。
+
+恢复日志末尾的 `kvba-processes` 记录进程的启动、正常结束和终止数，分别按操作与写入位置统计强杀次数。Gauntlet 会核对总数，并单独检查候选与成功写入数、额度通过与拒绝数、提示词段数和迁移备份次数。`synced` 位于临时文件刷新后、发布前，`replaced` 位于文件名切换后。另行覆盖发布笔记前后、卡片投递后与回执写入前。强杀覆盖进程退出，未模拟硬件断电、磁盘控制器丢写或第三方程序强行替换文件。
+
+提示词每轮强杀 9 次。空目录和已有旧稿分别覆盖持锁后（`locked`）、新段写到半个 UTF-8 字符时（`partial`）、同步后尚未发布（`staged`）和发布完成（`flushed`）。首次创建另测硬链接已发布但临时名尚未删除（`linked`）。父进程先检查强杀后的目标和暂存字节，再允许重试，核对完整段数、旧稿原始字节和剩余文件名。已有旧稿的 `partial` 与 `staged` 还要求第二个进程实际遇到锁冲突，待原写入者被终止后由它接手并只追加一次。
+
+在 Unix 上，首次发布新快照和损坏设置的备份还会停在 `linked`。此时正式文件和临时文件指向同一份数据。测试直接用独立保存接口重试，检查原件、链接数和写入结果，避免桌面启动时的清理掩盖独立接口的恢复问题。
 
 ### 前端
 
@@ -171,8 +212,11 @@ Windows 可在独立进程验证 Codex 本地接入。测试使用临时工作�
 
 ```powershell
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::windows_repository_to_card -- --ignored --exact --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::windows_preview_only_changes -- --ignored --exact --nocapture
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib workflow::tests::windows_two_turns_in_same_second -- --ignored --exact
 ```
+
+第二项用一个普通测试声明核对「看变化」里能查到依据，自动队列和历史为空。
 
 只有在用户明确授权、当前仓库有正在进行的 Codex 回合时，才运行下列只读核对。它要求检测到当前仓库的实际活动并成功读取该仓库的 Git 变更，只报告状态和数量，不写入 KVBA 生产目录。另有跨目录状态授权时可为测试进程设置 `KVBA_VERIFY_ALL_STATUS=1`。另有名称授权时可再设置 `KVBA_VERIFY_SHOW_NAMES=1`，只报告具有名称的行数。
 
@@ -181,7 +225,7 @@ $env:KVBA_VERIFY_CODEX_PROJECT = (Get-Location).Path
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::live_project_metadata -- --ignored --nocapture
 ```
 
-在上述授权范围内，若本仓库有可投递的工作区变更，Windows 还可以复核从两个虚构主会话到真实 Git 变更卡的流程。测试限定当前源码仓库，用临时目录保存会话、队列、历史和认知数据，检查其他目录不会创建项目。工作区干净或只有被过滤的变更时不适用。
+在上述授权范围内，若本仓库有可投递的工作区变更，Windows 还可以复核从两个虚构主会话到真实 Git 变更卡的流程。测试限定当前源码仓库，用临时目录保存会话、队列、历史和认知数据，检查其他目录不会创建项目。工作区干净或只有被过滤的变更时不适用。若提示 `noFinding` 且当前改动只新增普通测试或公开函数声明，可保留下面的项目变量并改跑 `codex::tests::windows_readonly_worktree_preview`，核对本仓库的手动预览。
 
 ```powershell
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib codex::tests::windows_readonly_worktree_to_card -- --ignored --exact --nocapture
@@ -210,6 +254,13 @@ node tools/vendor-codex-local.mjs --check ../kvba-adapters
 外部钩子的[安装说明](https://github.com/nisconder/kvba-adapters/blob/main/docs/installation.md)和[开发验证](https://github.com/nisconder/kvba-adapters/blob/main/docs/development.md)在适配器仓库。旧路径的迁移见[接入指南](adapters.md#外部适配器的安装位置)。
 
 [Qoder 钩子](adapters.md#qoder)、安装工具和合成转录样本都在 `kvba-adapters`。在该仓库根目录运行 `npm run test:qoder`，参见[安装与旧路径迁移](https://github.com/nisconder/kvba-adapters/blob/main/docs/qoder.md)。桌面测试 `migrated_qoder_events_close_only_the_retried_directory` 用 `tests/fixtures/qoder-v1.jsonl` 回放归一化事件，验证 README 中两个目录的复查示例。
+
+Windows 上可再使用同级仓库的钩子做一次端到端检查。下面的测试在临时 Git 仓库实际执行三次 Node 测试，把退出码和输出写入模拟的 Qoder 转录，用指定的钩子向隔离的桌面回环端点投递。`web` 失败、`desktop` 通过、`web` 修复并通过后，接手页待确认数应依次为 1、1、0。测试还会重复发送每个回合的 `Stop`，并从磁盘恢复后核对结果。无需安装钩子或启动 Qoder，不会读取现有会话。
+
+```powershell
+$env:KVBA_TEST_QODER_HOOK = (Resolve-Path -LiteralPath ../kvba-adapters/adapters/qoder-hook/kvba-qoder-hook.mjs -ErrorAction Stop).Path
+cargo test --locked --offline --manifest-path src-tauri/Cargo.toml --lib project_state::tests::qoder::windows_qoder_check_round_trip -- --ignored --exact --nocapture
+```
 
 仅当共用端点结构或辅助宏有变化时，从本仓库同步 `shared/agent.rs` 到适配器仓库同名位置。下面的检查还会比对本机已安装的 opencode 插件，未安装时跳过该项。
 

@@ -109,9 +109,23 @@ watch([view, mode, filter, busy], ([data, section, selected, working], _, cleanu
   cleanup(() => { stale = true; clearInterval(timer); });
 });
 
-async function read(reset: boolean) {
+async function read(reset: boolean, approved?: Preview) {
   const data = await briefing.view(key.value);
-  if (reset) Object.assign(draft, form(data));
+  if (reset) {
+    const next = form(data);
+    // Keep edits made before or during unrelated channel actions. A changed
+    // vault destination or a project switch must load its own saved values.
+    if (view.value?.key === data.key) {
+      const previous = form(view.value);
+      const base = approved ?? previous.prefs;
+      if (preferenceKeys.some(k => prefs.value[k] !== base[k])) next.prefs = prefs.value;
+      if (next.root === previous.root && next.folder === previous.folder) {
+        next.root = root.value;
+        next.folder = folder.value;
+      }
+    }
+    Object.assign(draft, next);
+  }
   if (!data.preferences.learning && filter.value === "learning") filter.value = "selected";
   view.value = data;
 }
@@ -120,8 +134,11 @@ const refresh = perform(async (chosen?: string, handoff = false) => {
   // Selecting a known project must hide the previous credentials before any I/O.
   if (chosen == null) {
     const { active, projects, linked } = await briefing.projects();
+    // The handoff can still begin editing while the native shortcut is
+    // resolving its destination. Do not replace the selection or its draft.
+    if (editing.value) return;
     names.value = projects;
-    handoff = handoff || (!key.value && !props.openQqOnLaunch && !!linked);
+    handoff = handoff || (!key.value && pending !== "qq" && !!linked);
     chosen = (handoff ? linked ?? active : key.value in projects ? key.value : active) ?? Object.keys(projects)[0] ?? "";
   }
   if (chosen !== key.value) {
@@ -147,22 +164,29 @@ async function openChannels(next: "read" | "manage" | "qq") {
   autoConnect.value = next === "qq" && !dirty.value;
 }
 
-// Window focus can trigger a refresh just before the native shortcut arrives.
-// Serialize the two without dropping that shortcut or replacing a live draft.
-let pending: "handoff" | "qq" | undefined;
+// Initial loading and focus refreshes can overlap a native shortcut.
+// Queue the initial QQ request first so a later shortcut can replace it.
+let pending: "handoff" | "qq" | undefined = props.openQqOnLaunch ? "qq" : undefined;
+const loading = computed(() => busy.value || !!handoffPanel.value?.reading);
 async function launch(next: "handoff" | "qq") {
   refocus();
-  if (busy.value) { pending = next; return; }
+  if (loading.value) { pending = next; return; }
   if (editing.value) return;
+  // A project may have arrived since the last empty project list.
+  if (next === "qq" && !key.value) {
+    pending = next;
+    return refresh();
+  }
   if (next === "qq") return mode.value === "qq" ? qqPanel.value?.reopen() : openChannels("qq");
   const previous = handoffPanel.value, previousKey = key.value;
   await refresh(undefined, true);
   if (!error.value && previousKey === key.value && previous && previous === handoffPanel.value) await previous.refresh();
 }
-watch(busy, working => {
+watch(loading, working => {
   if (working || !pending) return;
   const next = pending;
   pending = undefined;
+  if (next === "qq" && !key.value) return; // Retry only on another explicit launch.
   void launch(next);
 });
 defineExpose({ editing, openQq: () => launch("qq"), openHandoff: () => launch("handoff") });
@@ -174,12 +198,13 @@ const propose = perform(async (value: Proposal) => {
 });
 
 const apply = perform(async (action: Action) => {
+  const approved = action.kind === "confirm" && proposal.value === "preferences" ? preview.value : undefined;
   preview.value = undefined;
   const { link, password } = await briefing.apply(key.value, action);
   if (link) proposal.value = undefined;
   const code = link ?? password;
   if (code) show(code);
-  await read(true);
+  await read(true, approved);
   feedback.value = action.kind === "disableQq" ? "已解绑，QQ 中的历史消息仍会保留。" :
     action.kind === "retry" || action.kind === "retryQq" ? "已请求重试，请查看对应渠道的状态。" :
     action.kind === "confirm" ? "已保存到当前项目。" : "已停止后续投递。已缓存的副本和笔记仍会保留。";
@@ -193,7 +218,7 @@ async function copy(value: string) {
 }
 
 watch(filter, top);
-onMounted(async () => { await refresh(undefined, !!props.openHandoffOnLaunch); if (props.openQqOnLaunch) await launch("qq"); });
+onMounted(() => refresh(undefined, !!props.openHandoffOnLaunch));
 useWindow("focus", () => {
   // settings_open focuses the resident window immediately before it names
   // its destination. Give that event a chance to cancel a channel refresh.

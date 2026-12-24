@@ -156,8 +156,9 @@ impl Project {
         let (mut next, mut issued) = (std::borrow::Cow::Borrowed(&*current), None);
         match action {
             Action::Confirm { token } => {
-                let valid = |p: &Preview| p.token == token && p.when.elapsed() < Duration::from_secs(300) && p.original == current;
-                let preview = self.preview.lock().take().filter(valid).ok_or("预览已过期或项目内容已更新，请重新预览。")?;
+                let valid = |p: &Preview| p.when.elapsed() < Duration::from_secs(300) && p.original == current;
+                let preview =
+                    self.preview.lock().take_if(|p| p.token == token).filter(valid).ok_or("预览已过期或项目内容已更新，请重新预览。")?;
                 next = std::borrow::Cow::Owned(preview.next);
                 let issue = |kind| next.to_mut().rss.as_mut().ok_or(INVALID)?.issue(Utc::now(), kind);
                 issued = preview.issue.map(issue).transpose()?;
@@ -173,7 +174,13 @@ impl Project {
             Action::DisablePages => next.to_mut().pages = None,
             Action::DisableVault => next.to_mut().vault = None,
             Action::DisableQq => next.to_mut().qq = None,
-            Action::Retry | Action::RetryQq => return Ok(None),
+            Action::Retry | Action::RetryQq => {
+                self.check_disk(current.file_hash)?;
+                return Ok(None);
+            }
+        }
+        if next.vault != current.vault || next.preferences != current.preferences {
+            next.to_mut().vault_attempt = None;
         }
         self.save(next.into_owned())?;
         *self.simulation.lock() = None;
@@ -194,14 +201,13 @@ impl Briefings {
                 .and_then(|p| p.next.qq.as_ref())
                 .map(|c| c.app.clone());
             if let Some(app) = app {
-                let claimed = |p: Arc<Project>| p.key != project.key && p.view().is_some_and(|b| b.qq.as_ref().is_some_and(|q| q.app == app));
-                reject_if!(self.projects().into_iter().any(claimed), "该 QQ 机器人已绑定其他项目，请在那里解绑后重试。");
+                self.check_qq_owner(project, &app, true)?;
             }
         }
         let retry = matches!(action, Action::RetryQq);
         let issued = project.apply(action)?;
         if retry {
-            project.bot.schedule(project, true);
+            project.bot.schedule(self, project, true);
         }
         Ok(issued)
     }
@@ -246,6 +252,7 @@ project_commands! {
     briefing_pair(p, _service) -> Value {
         let _lock = p.writer.lock();
         let book = p.view().ok_or(UNAVAILABLE)?;
+        p.check_disk(book.file_hash)?;
         Ok(json!(book.pages.as_ref().ok_or("请先开启 Pages 同步。")?.pair(&book.key)?))
     }
 

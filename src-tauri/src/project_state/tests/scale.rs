@@ -6,6 +6,39 @@ use std::time::Instant;
 const DAY: i64 = 86_400;
 const RUNS: usize = 5;
 
+// One callback per directory can fill a turn even in a small repository.
+// Keep the execution scopes distinct and out of the serialized command text.
+#[test]
+fn a_dense_turn_keeps_every_directory_with_its_own_result() {
+    let mut s = snapshot();
+    let mut batch = turn(0, 0, 0);
+    for n in 1..199 {
+        let u = turn(n, n, i32::from(n >= 100));
+        batch.events.extend(u.events);
+        batch.executions.extend(u.executions);
+        batch.tests.extend(u.tests);
+        batch.end_at = u.end_at;
+    }
+    s.work_units.push(batch);
+    let start = Instant::now();
+    let view = s.handoff(Period::Checkpoint, true, true, NOW + 10 * DAY);
+    println!("199 checks, handoff construction {:?}", start.elapsed());
+    let passed = view["passed"].as_array().unwrap();
+    let failed = view["pending"][0]["evidence"].as_array().unwrap();
+    assert_eq!((passed.len(), failed.len()), (100, 99));
+    for n in 0..199 {
+        let suffix = format!("/module-{n}");
+        if n < 100 {
+            let label = format!("{suffix}。");
+            assert!(passed.iter().any(|p| p["detail"].as_str().unwrap().contains(&label)));
+        } else {
+            assert!(failed.iter().any(|p| p["label"].as_str().unwrap().ends_with(&suffix)));
+        }
+    }
+    let wire = view.to_string();
+    assert!(!wire.contains("C:/local") && !wire.contains("--filter"));
+}
+
 struct Load {
     scopes: u32,
     failed: u32,

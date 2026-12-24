@@ -5,6 +5,9 @@
 
 use crate::prelude::*;
 
+mod archive;
+pub(crate) use archive::{CardFiles, recover_resolution, restore_cards, save_metrics};
+
 pub const MAX_PENDING: usize = 3;
 pub const TTL_SECS: i64 = 2 * 3600;
 pub const PENDING_OPTIONS: &[&str] = &["满意", "不满意", "自定义…"];
@@ -45,7 +48,7 @@ impl CooldownMap {
         /// 主题是否处于静默期(手动"不再问这类"或连续 2 次不满意)
         pub is_muted(&self, theme: &str, now: i64) -> bool = self.themes.get(theme).is_some_and(|t| t.muted_until > now);
         /// 同主题在 `THEME_COOLDOWN_SECS` 内是否已问过
-        pub recently_asked(&self, theme: &str, now: i64) -> bool = now - self.last_asked_at(theme) < gate::THEME_COOLDOWN_SECS;
+        pub recently_asked(&self, theme: &str, now: i64) -> bool = now.saturating_sub(self.last_asked_at(theme)) < gate::THEME_COOLDOWN_SECS;
         /// 该主题上次被问的时间(从未问过 = 0)。供知识分支的主题轮换取"最久未问"
         pub last_asked_at(&self, theme: &str) -> i64 = self.themes.get(theme).map_or(0, |t| t.last_asked_at);
     }
@@ -54,7 +57,7 @@ impl CooldownMap {
     pub fn touch_asked(&mut self, theme: &str, now: i64) {
         let t = self.themes.entry(theme.to_string()).or_default();
         t.last_asked_at = now;
-        t.asked_count += 1;
+        t.asked_count = t.asked_count.saturating_add(1);
     }
 
     /// 用户对某主题作答:记录满意/不满意;连续 2 次不满意 → 自动静默 1h
@@ -97,36 +100,69 @@ queries! { in Core; pub(crate) pending(&self) -> impl Iterator<Item = &Card> = s
 
 // 入队结局。必须区分:把"队列已满"与"内容雷同"混成一条提示,使用者就再也
 // 无从判断该去消费卡片还是该换个主题 —— 这次误诊正是源于此。
-records! { local #[derive(Copy, PartialEq, Eq)] pub enum InsertOutcome { Inserted, QueueFull, Duplicate } }
+records! { local #[derive(Copy, PartialEq, Eq)] pub enum InsertOutcome { Inserted, QueueFull, Duplicate, StorageFailed } }
 
 /// 卡片入队(队列满时:默认丢弃;P0 且设置允许 → 替换最旧一张)
 ///
 /// 去重口径 = **正文**指纹(出稿后的真判据):同款正文即便主题不同也不该再递一遍。
 /// 主题级近似(省钱闸)由 G6 负责,两者职责不重叠,不可混用同一指纹。
 pub fn insert_card(core: &mut Core, card: Card, emit: &dyn Fn(&str, &Card)) -> InsertOutcome {
+    insert(core, card, None, emit)
+}
+
+fn insert(core: &mut Core, card: Card, delivery: Option<(&Path, Origin)>, emit: &dyn Fn(&str, &Card)) -> InsertOutcome {
     let now = now_ts();
     use gate::{DEDUP_WINDOW_SECS as WINDOW, fingerprint_text_for_card as fingerprint};
-    let (fp, recent) = (fingerprint(&card), core.history.iter().filter(|c| now - c.created_at < WINDOW));
-    if core.pending().chain(recent).any(|c| fingerprint(c) == fp) {
-        log::info!("正文去重:同款卡片 {}min 内已递过(theme={})", WINDOW / 60, card.theme);
+    let (fp, recent) = (fingerprint(&card), core.history.iter().filter(|c| now.saturating_sub(c.created_at) < WINDOW));
+    if core.pending().chain(recent).any(|c| fingerprint(c) == fp) || core.queue.iter().chain(&core.history).any(|c| c.id == card.id) {
+        log::info!("卡片已存在或近期已递过同款内容，主题 {}", card.theme);
         return InsertOutcome::Duplicate;
     }
 
-    if core.pending().count() >= MAX_PENDING {
+    let retired = if core.pending().count() >= MAX_PENDING {
         return_if!(card.severity != "P0" || !core.settings.p0_replace_queue, InsertOutcome::QueueFull);
         let mut old = core.pending().next().unwrap().clone();
         old.status = "dismissed".into();
+        Some(old)
+    } else {
+        None
+    };
+
+    let (mut cooldown, mut stats) = (core.cooldowns.clone(), core.stats.clone());
+    cooldown.touch_asked(&card.theme, now);
+    stats.roll_to_today();
+    stats.cards_created = stats.cards_created.saturating_add(1);
+    if let Some((dir, source)) = delivery {
+        let count = match source {
+            Origin::Evidence(_) => &mut stats.cards_evidence,
+            Origin::Llm => &mut stats.cards_llm,
+            Origin::Template => &mut stats.cards_template,
+        };
+        *count = count.saturating_add(1);
+        if !archive::insert(core, dir, &card, retired.as_ref(), &cooldown, &stats) {
+            return InsertOutcome::StorageFailed;
+        }
+        when!(matches!(source, Origin::Template) => log::warn!("本张卡片来自模板兜底，主题 {}", card.theme));
+    }
+
+    // Only committed changes can be observed by a listener or trigger UI.
+    if let Some(old) = retired {
         emit("card:dismissed", &old);
         archive_card(core, old);
     }
-    // 主题冷却记录
-    core.cooldowns.touch_asked(&card.theme, now);
     core.last_card_at = Some(now);
-    core.stats.roll_to_today();
-    core.stats.cards_created += 1;
+    core.cooldowns = cooldown;
+    core.stats = stats;
     core.queue.push_back(card);
     emit("card:new", core.queue.back().unwrap());
     InsertOutcome::Inserted
+}
+
+#[cfg(test)]
+pub(crate) fn test_insert(core: &mut Core, dir: &Path, card: Card) -> anyhow::Result<()> {
+    let result = insert(core, card, Some((dir, Origin::Evidence(false))), &|_, _| {});
+    anyhow::ensure!(result == InsertOutcome::Inserted, "insertion failed: {result:?}");
+    Ok(())
 }
 
 /// 归档已退场的卡片:移出队列并计入历史(上限 HISTORY_MAX,丢最旧)
@@ -137,11 +173,8 @@ pub fn archive_card(core: &mut Core, card: Card) {
 }
 
 /// 持久化:queue.json 仅存 pending 卡(历史单独存 history.json),避免混存翻倍
-pub fn persist_queue(core: &Core, dir: &Path) -> anyhow::Result<()> {
-    let pending: Vec<_> = core.pending().collect();
-    // Write history first. On restart an archived card wins over an interrupted queue update.
-    crate::state::write_json(dir.join("history.json"), &core.history)?;
-    crate::state::write_json(dir.join("queue.json"), &pending)
+pub(crate) fn persist_queue(core: &mut Core, dir: &Path) -> anyhow::Result<()> {
+    archive::persist(core, dir, &[])
 }
 
 queries! { norm_path(p: &str) -> String = p.replace('\\', "/").to_lowercase(); }
@@ -153,27 +186,31 @@ fn stale(core: &Core, card: &Card) -> bool {
     recent.flat_map(|e| &e.excerpt.files).any(|p| referenced.contains(&norm_path(p)))
 }
 
-fn sweep(core: &mut Core, now: i64, emit: impl Fn(&str, &Card)) -> bool {
+fn sweep(core: &mut Core, dir: &Path, now: i64, emit: impl Fn(&str, &Card)) -> bool {
     let expired = |c: &Card| now.saturating_sub(c.created_at) > TTL_SECS;
     let mut retiring: Vec<_> = core.pending().filter(|c| expired(c) || stale(core, c)).cloned().collect();
     retiring.sort_by_key(|c| !expired(c));
-    let changed = !retiring.is_empty();
-    for mut card in retiring {
-        let (status, event) = if expired(&card) { ("dismissed", "card:dismissed") } else { ("stale", "card:updated") };
-        card.status = status.into();
-        emit(event, &card);
+    for card in &mut retiring {
+        card.status = if expired(card) { "dismissed" } else { "stale" }.into();
+    }
+    return_if!(retiring.is_empty() || archive::persist(core, dir, &retiring).is_err(), false);
+    for card in retiring {
+        emit(if expired(&card) { "card:dismissed" } else { "card:updated" }, &card);
         archive_card(core, card);
     }
-    changed
+    true
 }
 
 pub fn spawn_maintenance(state: Arc<AppState>) {
+    let state = Arc::downgrade(&state);
     spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
+            let Some(state) = state.upgrade() else { return };
             {
                 let mut core = state.core.lock();
-                when!(sweep(&mut core, now_ts(), |event, card| emit(&state.app, event, card)) => save_core_locked(&state.data_dir, &core));
+                let Ok(dir) = state.profile() else { continue };
+                when!(sweep(&mut core, dir, now_ts(), |event, card| emit(&state.app, event, card)) => save_core_locked(dir, &mut core));
             }
             crate::llm::budget::try_drain_batch(&state);
         }
@@ -182,46 +219,52 @@ pub fn spawn_maintenance(state: Arc<AppState>) {
 
 records! {value enum Resolution { Read, Skip, Mute, Answer(String) } }
 
-// Validate before changing cooldowns or stats. Reading a project review is not feedback.
-fn resolve(core: &mut Core, id: &str, action: Resolution) -> Result<Card, &'static str> {
+// A failure to save must leave the original card, input and counters intact.
+fn resolve(core: &mut Core, dir: &Path, id: &str, action: Resolution) -> Result<Card, &'static str> {
     let mut card = core.pending().find(|c| c.id == id).cloned().ok_or("该卡片已处理或已过期。")?;
     reject_if!(card.review.is_some() != matches!(action, Resolution::Read), "只有项目变化卡可以标记已读，其他卡片可回答或跳过。");
-    let now = now_ts();
-    let (status, answer) = match action {
+    let (status, answer) = match &action {
         Resolution::Read => ("read", card.answer),
         Resolution::Skip => ("dismissed", "手动跳过".into()),
-        Resolution::Mute => {
-            core.cooldowns.mute(&card.theme, now);
-            ("dismissed", "不再问这类".into())
-        }
+        Resolution::Mute => ("dismissed", "不再问这类".into()),
         Resolution::Answer(answer) => {
-            let unsatisfied = answer.contains(UNSATISFIED_MARK);
-            core.stats.roll_to_today();
-            core.stats.answers += 1;
-            core.stats.unsatisfied += u64::from(unsatisfied);
-            core.cooldowns.note_answer(&card.theme, unsatisfied, now);
             when!(card.kind == "review" && (answer.starts_with(UNSATISFIED_MARK) || answer.starts_with("自定义")) =>
                 card.optimized_prompt = PROMPT_PENDING_MARK.into());
-            ("answered", answer)
+            ("answered", answer.clone())
         }
     };
     card.status = status.into();
     card.answer = answer;
+    archive::resolve(core, dir, &card, &action).map_err(|_| "未能保存，卡片仍在队列。请检查卡片、统计记录和目录写入权限。")?;
     archive_card(core, card.clone());
     Ok(card)
 }
 
+#[cfg(test)]
+pub(crate) fn test_answer(core: &mut Core, dir: &Path, id: &str, answer: Option<&str>) -> Result<(), &'static str> {
+    let action = answer.map_or(Resolution::Mute, |text| Resolution::Answer(text.into()));
+    resolve(core, dir, id, action).map(drop)
+}
+
 fn finish(state: &Arc<AppState>, id: &str, action: Resolution) -> Result<Card, &'static str> {
     let mut core = state.core.lock();
-    let card = resolve(&mut core, id, action)?;
+    let dir = state.profile()?;
+    let card = resolve(&mut core, dir, id, action)?;
+    if card.awaiting_prompt() {
+        core.card_files.active_prompts.insert(card.id.clone());
+    }
     when!(card.review.is_none() => crate::memory::consumed(state, &mut core, &card));
-    save_core_locked(&state.data_dir, &core);
+    crate::state::save_auxiliary(dir, &mut core);
     drop(core);
     emit(&state.app, "card:updated", &card);
     Ok(card)
 }
 
 impl Card {
+    fn awaiting_prompt(&self) -> bool {
+        self.status == "answered" && self.kind == "review" && self.optimized_prompt == PROMPT_PENDING_MARK
+    }
+
     pub(crate) fn presented(mut self) -> Self {
         if let Some(page) = &mut self.review {
             page.present();
@@ -233,6 +276,22 @@ impl Card {
     }
 }
 
+// Do not replay a paid request or clipboard/file operations on restart.
+// Only the UI projection changes, keeping the raw committed answer intact.
+pub(crate) fn present_history(core: &Core) -> Vec<Card> {
+    core.history
+        .iter()
+        .cloned()
+        .map(|mut card| {
+            if card.awaiting_prompt() && !core.card_files.active_prompts.contains(&card.id) {
+                let subject = truncate_chars(&card.text, 80);
+                card.optimized_prompt = format!("请核实“{subject}”。若能复现，请做最小修改并补充回归测试。");
+            }
+            card.presented()
+        })
+        .collect()
+}
+
 state_command!(queue_listen -> Vec<Card>, |state| state.core.lock().pending().cloned().map(Card::presented).collect());
 
 type Handled = Result<(), &'static str>;
@@ -242,17 +301,21 @@ state_command!(queue_mute_theme -> Handled, |s, card_id: String| finish(&s, &car
 
 state_command!(queue_answer -> Result<Card, &'static str>, |state, card_id: String, answer: String| {
     let card = finish(&state, &card_id, Resolution::Answer(answer))?;
-    if card.optimized_prompt == PROMPT_PENDING_MARK {
+    if card.awaiting_prompt() {
         let (state, mut updated) = (state.inner().clone(), card.clone());
         spawn(async move {
             updated.optimized_prompt = crate::llm::prompt::generate_optimized(&state, &updated).await;
-            let mut core = state.core.lock();
-            if let Some(archived) = core.history.iter_mut().find(|c| c.id == updated.id) {
-                archived.optimized_prompt.clone_from(&updated.optimized_prompt);
-                let _ = persist_queue(&core, &state.data_dir);
+            let saved = {
+                let mut core = state.core.lock();
+                core.card_files.active_prompts.remove(&updated.id);
+                state.lease.verify_root().map_err(anyhow::Error::from)
+                    .and_then(|_| archive::prompt(&mut core, &state.data_dir, &updated))
+            };
+            match saved {
+                Ok(true) => emit(&state.app, "prompt:generated", &updated.prompt_event()),
+                Ok(false) => (),
+                Err(e) => log::warn!("提示词未能保存。{e}"),
             }
-            drop(core);
-            emit(&state.app, "prompt:generated", &updated.prompt_event());
         });
     }
     Ok(card)
@@ -270,33 +333,35 @@ fn deliver(state: &AppState, card: Card, source: Origin) -> Option<InsertOutcome
         log::info!("Insight 投递被策略抑制 {reason}，主题 {}", card.theme);
         return None;
     }
-    let outcome = insert_card(&mut core, card.clone(), &|event, c| emit(app, event, c));
+    let Ok(dir) = state.profile() else { return Some(InsertOutcome::StorageFailed) };
+    let outcome = insert(&mut core, card.clone(), Some((dir, source)), &|event, c| emit(app, event, c));
     let inserted = outcome == InsertOutcome::Inserted;
-    match (inserted, source) {
-        (false, _) => (),
-        (_, Origin::Evidence(_)) => core.stats.cards_evidence += 1,
-        (_, Origin::Llm) => core.stats.cards_llm += 1,
-        (_, Origin::Template) => {
-            core.stats.cards_template += 1;
-            log::warn!("本张卡片来自模板兜底，主题 {}", card.theme);
-        }
-    }
     let hidden = core.settings.capsule_hidden;
-    save_core_locked(&state.data_dir, &core);
+    if outcome != InsertOutcome::StorageFailed {
+        crate::state::save_auxiliary(dir, &mut core);
+    }
     drop(core);
     if inserted && !matches!(source, Origin::Evidence(false)) {
         if hidden {
             state.notify(if matches!(source, Origin::Evidence(true)) { "KVBA 高置信风险" } else { "KVBA 新卡片" }, &card.text);
         } else {
-            crate::windows::show_panel_mode(app, "active");
+            crate::windows::show_card(app, &card.id);
         }
     }
     Some(outcome)
 }
 
 pub fn push_pass_card(state: &AppState, analysis: AnalysisOut, ref_event_id: String) -> InsertOutcome {
+    push_analysis(state, analysis, ref_event_id, None)
+}
+
+pub(crate) fn push_analysis(state: &AppState, analysis: AnalysisOut, ref_event_id: String, delivery_id: Option<String>) -> InsertOutcome {
     let origin = if analysis.from_llm { Origin::Llm } else { Origin::Template };
-    deliver(state, Card::from_analysis(analysis, ref_event_id), origin).expect("only evidence is gated on delivery")
+    let mut card = Card::from_analysis(analysis, ref_event_id);
+    if let Some(id) = delivery_id {
+        card.id = id;
+    }
+    deliver(state, card, origin).expect("only evidence is gated on delivery")
 }
 
 pub fn push_insight_card(
@@ -383,26 +448,110 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_prompts_get_a_read_only_fallback_after_restart() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
+        let mut core = Core::empty(Settings::default());
+        let card = mk_card("中断", "review", "info", "a.rs");
+        core.queue.push_back(card.clone());
+        let answer = resolve(&mut core, dir, &card.id, Resolution::Answer("不满意".into())).unwrap();
+        assert!(answer.awaiting_prompt());
+        core.card_files.active_prompts.insert(card.id);
+        assert_eq!(present_history(&core)[0].optimized_prompt, PROMPT_PENDING_MARK);
+        let path = dir.join("history.json");
+        let original = fs::read(&path).unwrap();
+        for _ in 0..2 {
+            let restored = crate::state::load_persisted(dir).unwrap().0;
+            let shown = present_history(&restored);
+            assert!(shown[0].optimized_prompt.contains(&card.text));
+            assert_eq!(shown[0].answer, "不满意");
+            assert!(restored.card_files.active_prompts.is_empty());
+            assert_eq!(restored.history[0].optimized_prompt, PROMPT_PENDING_MARK);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert!(!dir.join("budget.json").exists());
+        }
+    }
+
+    #[test]
     fn resolving_a_card_has_one_effect_and_only_answers_have_satisfaction() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
         let mut core = Core::empty(Settings::default());
         let review = Card { review: Some(Default::default()), ..mk_card("changes", "tips", "info", "a.rs") };
         core.queue.push_back(review.clone());
-        assert!(resolve(&mut core, &review.id, Resolution::Mute).is_err());
+        assert!(resolve(&mut core, dir, &review.id, Resolution::Mute).is_err());
         assert!(!core.cooldowns.is_muted("changes", now_ts()));
-        assert_eq!(resolve(&mut core, &review.id, Resolution::Read).unwrap().status, "read");
-        assert!(resolve(&mut core, &review.id, Resolution::Read).is_err());
+        assert_eq!(resolve(&mut core, dir, &review.id, Resolution::Read).unwrap().status, "read");
+        assert!(resolve(&mut core, dir, &review.id, Resolution::Read).is_err());
         for (theme, action) in [("a", Resolution::Skip), ("b", Resolution::Mute)] {
             let card = mk_card(theme, "review", "info", "a.rs");
             core.queue.push_back(card.clone());
-            assert_eq!(resolve(&mut core, &card.id, action).unwrap().status, "dismissed");
+            assert_eq!(resolve(&mut core, dir, &card.id, action).unwrap().status, "dismissed");
         }
         assert!(core.cooldowns.is_muted("b", now_ts()));
         assert_eq!(core.stats.answers, 0);
         let card = mk_card("c", "review", "info", "a.rs");
         core.queue.push_back(card.clone());
-        let answered = resolve(&mut core, &card.id, Resolution::Answer("不满意".into())).unwrap();
+        let answered = resolve(&mut core, dir, &card.id, Resolution::Answer("不满意".into())).unwrap();
         assert_eq!(answered.optimized_prompt, PROMPT_PENDING_MARK);
         assert_eq!((core.history.len(), core.queue.len(), core.stats.answers, core.stats.unsatisfied), (4, 0, 1, 1));
+    }
+
+    #[test]
+    fn damaged_archived_timestamps_cannot_panic_or_block_new_questions() {
+        let work = tempfile::tempdir().unwrap();
+        let card = |created_at| Card { created_at, status: "answered".into(), ..mk_card("bad", "tips", "info", "a.rs") };
+        crate::state::write_json(work.path().join("history.json"), &[card(i64::MIN), card(i64::MAX)]).unwrap();
+        let mut core = crate::state::load_persisted(work.path()).unwrap().0;
+        let outcome = insert_card(&mut core, mk_card("bad", "tips", "info", "a.rs"), &noop_emit());
+        assert_eq!(outcome, InsertOutcome::Inserted);
+        assert!(core.history.is_empty());
+        assert!(core.card_files.warning().is_some());
+    }
+
+    #[test]
+    fn an_unsaved_answer_can_be_retried_once_without_double_counting_or_muting() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
+        let mut core = Core::empty(Settings::default());
+        let card = mk_card("again", "awareness", "info", "a.rs");
+        core.queue.push_back(card.clone());
+        persist_queue(&mut core, dir).unwrap();
+        let history = dir.join("history.json");
+        let original = fs::read(&history).unwrap();
+        fs::write(&history, "[{}]").unwrap();
+        for action in [Resolution::Answer("不满意".into()), Resolution::Mute, Resolution::Skip] {
+            assert!(resolve(&mut core, dir, &card.id, action).is_err());
+            assert_eq!(core.pending().next().unwrap().id, card.id);
+            assert!(core.history.is_empty() && !core.cooldowns.is_muted("again", now_ts()));
+            assert_eq!((core.stats.answers, core.stats.unsatisfied), (0, 0));
+            assert!(core.card_files.warning().is_some());
+            assert_eq!(fs::read_to_string(&history).unwrap(), "[{}]");
+        }
+        fs::write(&history, original).unwrap();
+        resolve(&mut core, dir, &card.id, Resolution::Answer("不满意".into())).unwrap();
+        assert!(resolve(&mut core, dir, &card.id, Resolution::Answer("不满意".into())).is_err());
+        assert_eq!((core.stats.answers, core.stats.unsatisfied), (1, 1));
+        assert!(core.card_files.warning().is_none());
+        let recovered = crate::state::load_persisted(dir).unwrap().0;
+        assert!(recovered.queue.is_empty());
+        assert_eq!(recovered.history.len(), 1);
+        assert_eq!(recovered.history[0].answer, "不满意");
+    }
+
+    #[test]
+    fn a_retired_card_in_the_legacy_queue_wins_even_if_pending_was_first() {
+        let work = tempfile::tempdir().unwrap();
+        let card = mk_card("legacy", "awareness", "info", "a.rs");
+        let answered = Card { status: "answered".into(), answer: "kept".into(), ..card.clone() };
+        crate::state::write_json(work.path().join("queue.json"), &[card, answered]).unwrap();
+        let mut core = crate::state::load_persisted(work.path()).unwrap().0;
+        assert!(core.queue.is_empty());
+        assert_eq!(core.history[0].answer, "kept");
+        persist_queue(&mut core, work.path()).unwrap();
+        let restored = crate::state::load_persisted(work.path()).unwrap().0;
+        assert!(restored.queue.is_empty());
+        assert_eq!(restored.history[0].answer, "kept");
     }
 
     #[test]
@@ -420,10 +569,19 @@ mod tests {
         let mut ev = crate::events::NormalizedEvent { ts: now, ..Default::default() };
         ev.excerpt.files = vec!["SRC\\A.rs".into()];
         core.project_live("one").events.push_back(ev);
-        assert!(sweep(&mut core, now, |_, _| {}));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        persist_queue(&mut core, dir).unwrap();
+        let history = dir.join("history.json");
+        fs::write(&history, b"external").unwrap();
+        assert!(!sweep(&mut core, dir, now, |_, _| panic!("uncommitted retirement")));
+        assert!(core.history.is_empty());
+        assert_eq!(core.pending().count(), 4);
+        fs::write(&history, b"[]").unwrap();
+        assert!(sweep(&mut core, dir, now, |_, _| assert_eq!(crate::state::read_json::<Vec<Card>>(&history).unwrap().len(), 2)));
         assert_eq!(core.history.iter().map(|c| (&*c.id, &*c.status)).collect::<Vec<_>>(), vec![("old", "dismissed"), ("stale", "stale")]);
         assert_eq!(core.pending().map(|c| &*c.id).collect::<Vec<_>>(), vec!["other", "fresh"]);
-        assert!(!sweep(&mut core, now, |_, _| {}));
+        assert!(!sweep(&mut core, dir, now, |_, _| {}));
     }
 
     #[test]
@@ -527,11 +685,13 @@ mod tests {
         for card in pending.drain(..) {
             archive_card(&mut core, card);
         }
-        assert_eq!(insert_card(&mut core, c.clone(), &noop_emit()), InsertOutcome::Duplicate, "20min 内的同款仍应挡");
+        let fresh = Card { id: uuid::Uuid::new_v4().to_string(), ..c.clone() };
+        assert_eq!(insert_card(&mut core, fresh.clone(), &noop_emit()), InsertOutcome::Duplicate, "20min 内的同款仍应挡");
         for h in core.history.iter_mut() {
             h.created_at -= crate::gate::DEDUP_WINDOW_SECS + 10;
         }
-        assert_eq!(insert_card(&mut core, c, &noop_emit()), InsertOutcome::Inserted, "出窗口后同款可以再递");
+        assert_eq!(insert_card(&mut core, c, &noop_emit()), InsertOutcome::Duplicate, "已归档编号重放不能复活旧卡");
+        assert_eq!(insert_card(&mut core, fresh, &noop_emit()), InsertOutcome::Inserted, "出窗口后同款可以再递");
     }
 
     #[test]

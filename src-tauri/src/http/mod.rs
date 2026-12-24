@@ -8,6 +8,7 @@
 use crate::prelude::*;
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Json, Router, extract::State, routing::post};
+use std::sync::OnceLock;
 
 type Reply = Result<Json<Value>, (StatusCode, String)>;
 
@@ -16,13 +17,48 @@ pub fn start_server(handle: &tauri::AppHandle) {
     spawn(async move { serve(state).await.unwrap_or_else(|e| log::error!("HTTP 服务退出，{e}")) });
 }
 
+// The file and the in-process discovery command must refer to the same
+// listener. Never expose credentials through a redirected profile entry.
+fn publish_endpoint(root: &Path, info: &EndpointInfo, ready: &OnceLock<EndpointInfo>) -> io::Result<()> {
+    use cap_fs_ext::MetadataExt;
+    const FILE: &str = "endpoint.json";
+    reject_if!(ready.get().is_some(), io::ErrorKind::AlreadyExists.into());
+    crate::state::lease::check_directory(root)?;
+    let dir = project::open(root)?;
+    match dir.symlink_metadata(FILE) {
+        Ok(_) => {
+            let file = project::file(&dir, FILE)?;
+            reject_if!(file.metadata()?.nlink() != 1, io::ErrorKind::InvalidData.into());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    crate::state::write_json(root.join(FILE), info).map_err(io::Error::other)?;
+    ready.set(info.clone()).map_err(|_| io::ErrorKind::AlreadyExists.into())
+}
+
+async fn retry_publication(mut attempt: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for delay in [50, 150, 450] {
+        match attempt() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+            Err(e) => log::warn!("本地端点未能发布，{delay} 毫秒后重试。{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    attempt()
+}
+
 async fn serve(state: Arc<AppState>) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let (port, token) = (listener.local_addr()?.port(), || hex::encode(rand::random::<[u8; 24]>()));
     let info = EndpointInfo { port, hello_token: token(), event_token: token() };
-    crate::state::write_json(state.data_dir.join("endpoint.json"), &info)
-        .unwrap_or_else(|e| log::error!("写入端点失败，适配器将无法发现本地端口 {port}。{e}"));
-    let _ = state.endpoint.set(info);
+    retry_publication(|| {
+        let _guard = state.core.lock();
+        state.lease.verify_root()?;
+        publish_endpoint(&state.data_dir, &info, &state.endpoint)
+    })
+    .await?;
     let router = Router::new().route("/kvba/hello", post(hello_handler)).route("/kvba/events", post(events_handler)).with_state(state);
     log::info!("KVBA 本地端点 127.0.0.1:{port} 已就绪");
     axum::serve(listener, router).await
@@ -40,10 +76,18 @@ async fn hello_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     Ok(Json(json!({"token":endpoint.event_token})))
 }
 
+fn event_error(error: anyhow::Error) -> (StatusCode, String) {
+    if error.is::<crate::events::StoreUnavailable>() {
+        (StatusCode::SERVICE_UNAVAILABLE, "event store unavailable".into())
+    } else {
+        (StatusCode::BAD_REQUEST, format!("bad event:{error}"))
+    }
+}
+
 async fn events_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(ev): Json<NormalizedEvent>) -> Reply {
     authorized(&headers, &state.endpoint.get().unwrap().event_token)?;
     reject_if!(ev.emitter == crate::codex::EMITTER, (StatusCode::BAD_REQUEST, "reserved local emitter".into()));
-    let Some(event) = EventStore::ingest(&state, ev).map_err(|e| (StatusCode::BAD_REQUEST, format!("bad event:{e}")))? else {
+    let Some(event) = EventStore::ingest(&state, ev).map_err(event_error)? else {
         return Ok(Json(json!({"ok":true,"duplicate":true})));
     };
     crate::memory::on_event(&state, &event);
@@ -95,11 +139,16 @@ pub(crate) async fn run(state: Arc<AppState>, force: bool, project: Option<Strin
             let source = if model { "LLM 出稿" } else { "模板兜底,LLM 未出稿" };
             entry.finish(&state, "G7", &format!("卡片生成并入队({source})"), None)
         }
-        Ok((QueueFull, _)) => entry.finish(&state, "G1", "入队被拒，队列已满", Some("请先回答或跳过一张卡片，再来一道。")),
+        Ok((QueueFull, _)) => {
+            let message = "队列已满，已暂存生成的卡片。腾出位置后会自动补发。";
+            entry.finish(&state, "G1", message, Some(message))
+        }
         Ok((Duplicate, _)) => entry.finish(&state, "G6", "入队被拒，近期已有相同正文", Some("队列中或近 20 分钟内已有相同内容。")),
+        Ok((StorageFailed, _)) => entry.finish(&state, "G7", "卡片未能保存，未入队", Some("请检查本机数据目录和写入权限。")),
         Err(e) if e == llm::budget::BUDGET_EXCEEDED_PREFIX => {
             entry.finish(&state, "G7", "预算已用完，已暂存，额度恢复后补发", Some("已暂存，今日预算已用完"))
         }
+        Err(e) if llm::budget::storage_error(&e).is_some() => entry.finish(&state, "G7", &e, Some(&e)),
         Err(e) => {
             let detail = truncate_chars(&e, 180);
             let end = if detail.len() < e.len() { "…" } else { "" };
@@ -119,7 +168,11 @@ impl DecisionEntry {
             let log = &mut core.decision_log;
             push_recent(log, self.clone(), gate::DECISION_LOG_KEEP);
             // Append a single decision and compact only beyond the disk high-water mark.
-            crate::state::append_log(&state.data_dir.join("decision-log.jsonl"), log, gate::DECISION_LOG_TRIM_AT)
+            state
+                .lease
+                .verify_root()
+                .map_err(anyhow::Error::from)
+                .and_then(|_| crate::state::append_log(&state.data_dir.join("decision-log.jsonl"), log, gate::DECISION_LOG_TRIM_AT))
                 .unwrap_or_else(|e| log::warn!("无法保存决策日志，{e}"));
         }
         emit(&state.app, "decision:new", &self);
@@ -131,6 +184,75 @@ impl DecisionEntry {
 mod tests {
     use super::*;
     use crate::settings::Settings;
+
+    fn fixture_endpoint() -> EndpointInfo {
+        EndpointInfo { port: 12345, hello_token: "example".into(), event_token: "sample".into() }
+    }
+
+    #[tokio::test]
+    async fn discovery_retries_transient_failure_and_only_publishes_one_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("endpoint.json");
+        fs::create_dir(&path).unwrap();
+        let ready = OnceLock::new();
+        let info = fixture_endpoint();
+        let mut attempts = 0;
+        retry_publication(|| {
+            assert!(ready.get().is_none());
+            attempts += 1;
+            if attempts == 2 {
+                fs::rename(&path, dir.path().join("aside"))?;
+                fs::write(&path, b"stale process")?;
+            }
+            publish_endpoint(dir.path(), &info, &ready)
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(ready.get().unwrap().port, info.port);
+        let other = EndpointInfo { port: info.port + 1, ..fixture_endpoint() };
+        assert!(publish_endpoint(dir.path(), &other, &ready).is_err());
+        assert_eq!(fs::read(path).unwrap(), serde_json::to_vec(&info).unwrap());
+    }
+
+    #[tokio::test]
+    async fn discovery_never_announces_or_replaces_a_linked_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let target = external.path().join("unrelated.txt");
+        let path = dir.path().join("endpoint.json");
+        fs::write(&target, b"unchanged").unwrap();
+        fs::hard_link(&target, &path).unwrap();
+        let ready = OnceLock::new();
+        let info = fixture_endpoint();
+        let mut attempts = 0;
+        let result = retry_publication(|| {
+            attempts += 1;
+            publish_endpoint(dir.path(), &info, &ready)
+        })
+        .await;
+        assert!(result.is_err() && ready.get().is_none());
+        assert_eq!(attempts, 4);
+        assert_eq!(fs::read(&path).unwrap(), b"unchanged");
+        fs::rename(&path, dir.path().join("aside")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&target, &path).is_err() {
+            return;
+        }
+        assert!(publish_endpoint(dir.path(), &info, &ready).is_err());
+        assert!(ready.get().is_none() && fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn storage_failure_is_retryable_and_never_an_ack_or_a_wire_validation_error() {
+        let error = anyhow::Error::new(crate::events::StoreUnavailable).context("local-only path");
+        assert_eq!(event_error(error), (StatusCode::SERVICE_UNAVAILABLE, "event store unavailable".into()));
+        assert_eq!(event_error(anyhow::anyhow!("invalid schema")).0, StatusCode::BAD_REQUEST);
+    }
+
     #[test]
     fn scheduled_watcher_keeps_its_project_and_other_openers_are_untouched() {
         let mut core = Core::empty(Settings::default());

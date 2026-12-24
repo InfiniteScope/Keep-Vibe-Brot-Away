@@ -65,10 +65,27 @@ fn ambiguous(words: &[&str], name: &str, imported: bool) -> bool {
         .enumerate()
         .filter(|&(i, word)| {
             let prev = i.checked_sub(1).map(|j| words[j]);
-            *word == name && prev != Some(".") && (prev == Some("function") || !matches!(words.get(i + 1), Some(&"(" | &"<")))
+            *word == name && prev != Some(".") && (prev == Some("function") || !matches!(words.get(i + 1), Some(&"(" | &"<" | &".")))
         })
         .nth(usize::from(imported))
         .is_some()
+}
+
+// Only one bare binding may introduce the server. In particular, a parameter
+// named "app" could refer to an unrelated router in a nested function.
+fn unique_server(words: &[&str], name: &str) -> bool {
+    words
+        .iter()
+        .enumerate()
+        .filter(|&(i, word)| {
+            *word == name
+                && words.get(i + 1) != Some(&".")
+                && !words[..i].ends_with(&["."])
+                && !words[..i].ends_with(&["export", "default"])
+                && !words[..i].ends_with(&["module", ".", "exports", "="])
+        })
+        .nth(1)
+        .is_none()
 }
 
 pub(super) fn inspect<'a>(path: &'a str, py: bool, code: &lex::Code<'a>, index: &mut Index<'a>) {
@@ -84,8 +101,12 @@ pub(super) fn inspect<'a>(path: &'a str, py: bool, code: &lex::Code<'a>, index: 
         let site = (path, code.lines[i]);
         if py {
             match tail {
-                ["from", "fastapi", "import", "FastAPI", ..] => framework = Some("FastAPI"),
-                [id, "=", "FastAPI", "(", ")", ..] if framework.is_some() => app = Some(*id),
+                ["from", "fastapi", "import", "FastAPI", rest @ ..] if !rest.starts_with(&["as"]) && !ambiguous(w, "FastAPI", true) => {
+                    framework = Some("FastAPI")
+                }
+                [id, "=", "FastAPI", "(", ")", ..] if framework.is_some() && !w[..i].ends_with(&["."]) => {
+                    app = unique_server(w, id).then_some(*id);
+                }
                 ["@", id, ".", verb, "(", arg, options @ ..]
                     if app == Some(*id)
                         && matches!(options.first(), Some(&")" | &","))
@@ -115,9 +136,12 @@ pub(super) fn inspect<'a>(path: &'a str, py: bool, code: &lex::Code<'a>, index: 
                     invoke = invoke.filter(|name| !ambiguous(w, name, true));
                 }
             }
-            ["import", id, "from", src, ..] if literal(src) == Some("express") => framework = Some(*id),
-            ["const", id, "=", "require", "(", src, ")", ..] if literal(src) == Some("express") => framework = Some(*id),
-            ["const", id, "=", factory, "(", ")", ..] if framework == Some(*factory) => app = Some(*id),
+            ["import", id, "from", src, ..] | ["const", id, "=", "require", "(", src, ")", ..]
+                if literal(src) == Some("express") && !ambiguous(w, id, true) =>
+            {
+                framework = Some(*id)
+            }
+            ["const", id, "=", factory, "(", ")", ..] if framework == Some(*factory) => app = unique_server(w, id).then_some(*id),
             [id, ".", verb, "(", arg, ",", handler, ..]
                 if app == Some(*id)
                     && (i == 0 || w[i - 1] != ".")

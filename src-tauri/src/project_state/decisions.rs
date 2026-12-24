@@ -78,7 +78,13 @@ impl Timeline {
     pub(super) fn basis(entry: &Entry, caps: &BTreeMap<String, Summary>) -> Option<String> {
         match entry.capability_id.as_ref() {
             Some(id) => caps.get(id).map(|c| c.digest.clone()),
-            None if entry.kind == Kind::Constraint => Some(digest(caps.iter().map(|(id, cap)| (id, &cap.facets)).collect_vec())),
+            None if entry.kind == Kind::Constraint => {
+                // Global constraints follow the documented behavior, not
+                // every edit to an implementation or citation in that file.
+                let facets = caps.iter().map(|(id, cap)| (id, &cap.facets)).collect_vec();
+                let flows = caps.iter().filter_map(|(id, cap)| Some((id, cap.workflow.as_ref()?))).collect_vec();
+                Some(if flows.is_empty() { digest(facets) } else { digest((facets, flows)) })
+            }
             _ => None,
         }
     }

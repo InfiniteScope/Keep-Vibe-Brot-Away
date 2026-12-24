@@ -62,7 +62,10 @@ function describe(stats: StatsInfo | null, now: number, failed: boolean) {
     title = "等待 Agent 活动";
     detail = "还没有收到项目事件。使用 Codex 时，可以在这里连接一个本机仓库。";
   }
-  if (stats?.paused) detail = "提问已暂停。KVBA 会继续记录活动，恢复提问后才会投递新卡片。";
+  if (codex && stats?.codexPending) {
+    title = `${stats.codexPending} 条 Codex 事件尚未保存`;
+    detail = "请检查仓库和 KVBA 数据目录。保持连接会自动重试，断开或退出会丢失这些事件。";
+  } else if (stats?.paused) detail = "提问已暂停。KVBA 会继续记录活动，恢复提问后才会投递新卡片。";
   const project = projectName(path), list = sessions.length || recent.length ? { sessions, recent, project, now } : null;
   return { title, detail, active, sessions, recent, project, list, ago: last ? timeAgo(last, now) : "" };
 }

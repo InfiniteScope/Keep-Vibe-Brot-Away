@@ -116,6 +116,7 @@ impl Sources {
             .flat_map(|c| &c.evidence)
             .filter(|e| e.kind == "document")
             .map(|e| e.path.as_str())
+            .chain(inv.hidden_dispute_files.iter().map(String::as_str))
             .collect::<BTreeSet<_>>();
         // Structured documentation shares the same opt-in, file validation
         // and size limit as ordinary passages. No calls or personal notes.

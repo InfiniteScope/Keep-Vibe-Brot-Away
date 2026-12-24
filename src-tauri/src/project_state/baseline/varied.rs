@@ -143,6 +143,10 @@ fn retired_docs_are_excluded_from_all_presentations_even_if_the_title_matches_co
         "> This document is obsolete. See the current handbook.",
         "> 本文仅用于历史追溯，已失效。",
         "---\nstatus: archived\n---",
+        "---\nstatus: withdrawn\n---",
+        "**Status:** Rejected",
+        "> Status: Not approved",
+        "> 状态：已撤回",
         "+++\ndraft = true\n+++",
         "# Older guide (obsolete)",
         "This document is archived.",
@@ -333,4 +337,47 @@ fn comparison_quotes_the_result_line_instead_of_its_heading_and_keeps_later_sour
     {
         assert!(cap.evidence.iter().any(|e| e.path == file && e.line == Some(line) && e.label == value), "{cap:?}");
     }
+}
+
+#[test]
+fn incomplete_or_duplicate_guides_cannot_mask_conflicting_results() {
+    let intro = "## Features\n- **Export records**: Pick a report.";
+    let csv = "## Features\n- **Export records**: Choose dates and generate a CSV file.";
+    let pdf = "## Features\n- **Export records**: Select records and generate a PDF.";
+    for first in [intro, csv] {
+        let report = inspect(&[("README.md", first), ("docs/guide.md", csv), ("docs/manual.md", pdf)]);
+        let cap = report.capabilities.values().find(|c| c.name == "Export records").unwrap();
+        assert!(cap.facets.contains_key("conflict"), "{cap:?}");
+        assert!(cap.output.is_empty() && cap.input.is_empty() && cap.purpose.is_empty());
+        for (name, expected) in [("docs/guide.md", "generate a CSV file."), ("docs/manual.md", "generate a PDF.")] {
+            assert!(cap.evidence.iter().any(|e| e.path == name && e.label == expected && e.line == Some(2)), "{cap:?}");
+        }
+        assert!(cap.evidence.iter().any(|e| e.path == "README.md"));
+    }
+    let report = inspect(&[("README.md", intro), ("docs/guide.md", csv)]);
+    let cap = report.capabilities.values().find(|c| c.name == "Export records").unwrap();
+    assert_eq!(cap.output, "generate a CSV file.");
+    assert_eq!(cap.input, "Choose dates");
+    assert_eq!(cap.evidence[0].path, "docs/guide.md");
+    assert!(!cap.facets.contains_key("conflict"));
+}
+
+#[test]
+fn a_confirmed_disagreement_is_not_ranked_below_twelve_routine_actions() {
+    let mut guide = "# Catalog\n## Features\n- **Export records**: Select dates and generate a report.\n".to_owned();
+    for i in 1..=12 {
+        guide.push_str(&format!("- **Export sheet {i}**: Select dates and generate a spreadsheet.\n"));
+    }
+    let report = inspect(&[("README.md", &guide), ("docs/manual.md", "## Features\n- **Export records**: Select dates and generate a map.")]);
+    assert_eq!(report.capabilities.values().filter(|c| c.id.starts_with("flow-")).count(), 12);
+    assert!(report.capabilities.values().any(|c| c.name == "Export records" && c.facets.contains_key("conflict")));
+}
+
+#[test]
+fn test_guides_do_not_claim_product_actions_or_supply_examples_to_the_preview() {
+    let text = "# Flow\nBench → Sandbox\n## Features\n- **Simulate receipt**: Select a ticket and display a sample.";
+    let report = inspect(&[("docs/tests/flow.md", text)]);
+    assert!(report.capabilities.is_empty());
+    assert!(report.context.routes.is_empty());
+    assert!(current_passages("docs/tests/flow.md", text).is_empty());
 }

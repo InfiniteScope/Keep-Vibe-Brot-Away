@@ -37,7 +37,17 @@ pub fn facts_prompt_text(f: &Facts) -> String {
     serde_json::to_string(f).unwrap_or_default()
 }
 
-pub fn save_facts(pdir: &Path, facts: &Facts) -> anyhow::Result<()> {
+fn stored(pdir: &Path) -> anyhow::Result<Option<Facts>> {
+    let parent = pdir.parent().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    crate::state::lease::check_directory(parent)?;
+    crate::state::lease::check_directory(pdir)?;
+    let bytes = store::read_bytes(&pdir.join("facts.json"))?;
+    bytes.map(|raw| serde_json::from_slice(&raw)).transpose().map_err(Into::into)
+}
+
+// Called under the owning profile's core lock. A broken prior file may
+// contain the only surviving copy of an old local answer.
+fn save_facts(pdir: &Path, facts: &Facts) -> anyhow::Result<()> {
     let mut raw = serde_json::to_vec_pretty(facts)?;
     if raw.len() > FACTS_MAX_BYTES {
         let mut f = facts.clone();
@@ -53,11 +63,12 @@ pub fn save_facts(pdir: &Path, facts: &Facts) -> anyhow::Result<()> {
     }
     // Don't silently replace intact user answers with a truncated record.
     anyhow::ensure!(raw.len() <= FACTS_MAX_BYTES, "记忆超过 50 KB，保留原文件");
-    crate::cognition_store::write_atomic(&pdir.join("facts.json"), &raw)?;
+    stored(pdir)?;
+    store::write_atomic(&pdir.join("facts.json"), &raw)?;
     Ok(())
 }
 
-queries! { pub load_facts(pdir: &Path) -> Option<Facts> = crate::state::read_json(pdir.join("facts.json")); }
+queries! { pub load_facts(pdir: &Path) -> Option<Facts> = stored(pdir).ok().flatten(); }
 
 // Only the first 80 sorted entries are displayed, even for a very large repository.
 fn entries(dir: &Dir) -> BTreeSet<(String, bool)> {
@@ -113,10 +124,27 @@ pub fn on_event(state: &Arc<AppState>, e: &NormalizedEvent) {
     request(state, &mut state.core.lock(), &e.project_path, e.event_type == "session.ended");
 }
 
+fn local_answer(card: &Card) -> bool {
+    card.kind == "awareness" && card.review.is_none() && card.status == "answered" && !card.answer.trim().is_empty()
+}
+
+// A crash can separate the authoritative history write from consumed().
+// Merge only the recent, project-local answers in memory. Startup never
+// replaces an edited file, creates missing facts, or triggers a model call.
+pub(crate) fn restore_answers(core: &mut Core) {
+    let answers = core.history.iter().filter(|c| local_answer(c) && !c.project_path.trim().is_empty());
+    for (key, cards) in answers.into_group_map_by(|c| project_key(&c.project_path)) {
+        let Some(facts) = core.projects.get_mut(&key).and_then(|live| live.facts.as_mut()) else { continue };
+        for card in &cards[cards.len().saturating_sub(KEEP_AWARENESS)..] {
+            facts.remember(card);
+        }
+    }
+}
+
 impl Facts {
     // The assistant can refine project facts. Only local answers may speak for the user.
     fn remember(&mut self, card: &Card) -> bool {
-        return_if!(card.kind != "awareness" || card.status != "answered" || card.answer.is_empty(), false);
+        return_if!(!local_answer(card), false);
         let entry = format!("用户回答(知情度):{}", card.answer);
         return_if!(self.awareness_facts.contains(&entry), false);
         self.awareness_facts.push(entry);
@@ -137,6 +165,7 @@ impl Facts {
 }
 
 pub fn consumed(state: &Arc<AppState>, core: &mut Core, card: &Card) {
+    return_if!(state.profile().is_err());
     let Some(live) = core.projects.get_mut(&project_key(&card.project_path)) else { return };
     let Some(facts) = &mut live.facts else { return };
     when!(facts.remember(card) => save_facts(&state.project_dir(&card.project_path), facts).unwrap_or_else(|e| log::warn!("{e}")));
@@ -146,6 +175,7 @@ pub fn consumed(state: &Arc<AppState>, core: &mut Core, card: &Card) {
 }
 
 fn request(state: &Arc<AppState>, core: &mut Core, path: &str, merge: bool) {
+    return_if!(state.profile().is_err());
     let key = project_key(path);
     let Some(live) = core.projects.get_mut(&key).filter(|p| !p.memory.busy) else { return };
     let (refresh, dir) = (&mut live.memory, state.project_dir(path));
@@ -156,7 +186,10 @@ fn request(state: &Arc<AppState>, core: &mut Core, path: &str, merge: bool) {
         Some(llm::prompt::facts_merge_user(&fit_tokens(&facts_prompt_text(facts), 1200), &fit_tokens(&signals, 1200)))
     } else {
         return_if!(refresh.failures >= FACTS_FAIL_LIMIT && now_ts() < refresh.retry_at);
-        live.facts = load_facts(&dir);
+        match stored(&dir) {
+            Ok(facts) => live.facts = facts,
+            Err(_) => return log::warn!("本地记忆不可读，暂停生成并保留原记录。"),
+        }
         if live.facts.is_some() {
             refresh.failures = 0;
             return;
@@ -181,13 +214,14 @@ fn request(state: &Arc<AppState>, core: &mut Core, path: &str, merge: bool) {
         let facts = match result {
             Ok(facts) => facts,
             Err(reason) => {
-                if initial && !reason.starts_with(llm::budget::BUDGET_EXCEEDED_PREFIX) {
+                if initial && !llm::budget::deferred(&reason) {
                     live.memory.failures += 1;
                     live.memory.retry_at = now_ts() + FACTS_FAIL_COOLDOWN;
                 }
                 return log::warn!("更新项目记忆失败 {reason}");
             }
         };
+        return_if!(let Err(e) = state.profile(), log::warn!("项目记忆保存失败 {e}"));
         return_if!(let Err(e) = save_facts(&dir, &facts), log::warn!("项目记忆保存失败 {e}"));
         live.memory.failures = 0;
         live.facts = Some(facts);
@@ -280,6 +314,57 @@ mod tests {
         assert!(local.remember(&card("a", "第二")));
         core.project_live("a").facts = Some(local);
         assert_eq!(model.with_answers(&core, &key).awareness_facts, ["用户回答(知情度):第一", "用户回答(知情度):第二"]);
+    }
+
+    #[test]
+    fn startup_recovers_only_committed_local_answers_without_rewriting_project_facts() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
+        let key = project_key("app");
+        let project = dir.join("projects").join(&key);
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join("facts.json");
+        let original = r#"{"framework":"手动修订","awareness_facts":["个人备注","用户回答(知情度):第一"],"custom":42}"#;
+        fs::write(&path, original).unwrap();
+        let row = |id: &str, project: &str, kind: &str, status: &str, answer: &str| Card {
+            id: id.into(),
+            project_path: project.into(),
+            kind: kind.into(),
+            status: status.into(),
+            answer: answer.into(),
+            created_at: now_ts(),
+            ..Default::default()
+        };
+        let history = [
+            row("1", "app", "awareness", "answered", "第一"),
+            row("2", "other", "awareness", "answered", "其他项目"),
+            row("3", "app", "awareness", "dismissed", "手动跳过"),
+            row("4", "app", "tips", "answered", "其他卡片"),
+            row("5", "app", "awareness", "answered", "尚未写入记忆"),
+            row("6", "app", "awareness", "answered", "尚未写入记忆"),
+        ];
+        crate::state::write_json(dir.join("history.json"), &history).unwrap();
+        for _ in 0..2 {
+            let (mut core, _) = crate::state::load_persisted(dir).unwrap();
+            let expected = ["个人备注", "用户回答(知情度):第一", "用户回答(知情度):尚未写入记忆"];
+            assert_eq!(core.projects[&key].facts.as_ref().unwrap().awareness_facts, expected);
+            restore_answers(&mut core);
+            assert_eq!(Facts::default().with_answers(&core, &key).awareness_facts, expected);
+            assert_eq!(core.projects[&key].facts.as_ref().unwrap().framework, "手动修订");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            assert!(!core.projects.contains_key(&project_key("other")));
+        }
+    }
+
+    #[test]
+    fn unreadable_feedback_is_not_treated_as_a_first_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("facts.json");
+        let original = br#"{"awarenessFacts":["kept"]"#;
+        fs::write(&file, original).unwrap();
+        assert!(stored(dir.path()).is_err());
+        assert!(save_facts(dir.path(), &Facts::default()).is_err());
+        assert_eq!(fs::read(&file).unwrap(), original);
     }
 
     #[test]

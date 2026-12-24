@@ -81,7 +81,7 @@ fn brief_id(unit: &WorkUnit, category: Topic) -> String {
 
 /// Preserve the existing feed GUID when the original file evidence ages out.
 pub(crate) fn check_brief(u: &WorkUnit) -> (String, Topic) {
-    let category = gather(u, std::iter::empty()).into_iter().find(|(_, g)| !g.checks.is_empty()).map_or(Topic::Checks, |(t, _)| t);
+    let category = gather(u, std::iter::empty(), None).into_iter().find(|(_, g)| !g.checks.is_empty()).map_or(Topic::Checks, |(t, _)| t);
     (brief_id(u, category), category)
 }
 
@@ -259,7 +259,9 @@ pub(super) fn observations(unit: &WorkUnit) -> impl Iterator<Item = (Topic, &cra
     })
 }
 
-fn gather<'a>(unit: &'a WorkUnit, insights: impl Iterator<Item = &'a Insight>) -> BTreeMap<Topic, Evidence<'a>> {
+fn gather<'a>(
+    unit: &'a WorkUnit, insights: impl Iterator<Item = &'a Insight>, replay: Option<BTreeMap<&'a str, TestStatus>>,
+) -> BTreeMap<Topic, Evidence<'a>> {
     let (mut topics, changes) = (BTreeMap::<Topic, Evidence>::new(), &unit.change_set);
     let valid_files = changes.scope != ChangeScope::Unavailable && !changes.formatting_only;
     if changes.review.is_some() {
@@ -273,7 +275,7 @@ fn gather<'a>(unit: &'a WorkUnit, insights: impl Iterator<Item = &'a Insight>) -
             topics.entry(topic).or_default().files.insert(path);
         }
     }
-    let checks: BTreeMap<_, _> = unit.checks().map(|t| (t.evidence.as_str(), t.status)).collect();
+    let checks = replay.unwrap_or_else(|| unit.checks().map(|t| (t.evidence.as_str(), t.status)).collect());
     let target = |t: &Topic| !matches!(t, Topic::Risk | Topic::Documentation | Topic::Configuration);
     let checked = topics.keys().copied().filter(target).exactly_one().unwrap_or(Topic::Checks);
     if !checks.is_empty() {
@@ -321,12 +323,13 @@ pub(super) fn rebuild(snapshot: &CognitionSnapshot, old: &[BriefItem], zone: Opt
     let corrections: BTreeMap<_, _> = old.iter().filter_map(|i| Some((i.correction_of.as_ref()?, i))).collect();
     let mut result = BTreeMap::new();
     let related = snapshot.insights.iter().filter(|i| source(&i.id, "ins_")).into_group_map_by(|i| &i.work_unit_id);
+    let mut checks = snapshot.briefing_checks();
     let drafts = units(snapshot).flat_map(|(u, at)| {
-        gather(u, related.get(&u.id).into_iter().flatten().copied()).into_iter().map(move |(k, v)| u.draft(k, v, at, zone))
+        let evidence = gather(u, related.get(&u.id).into_iter().flatten().copied(), checks.events.remove(u.id.as_str()));
+        evidence.into_iter().map(move |(k, v)| u.draft(k, v, at, zone))
     });
     let stamp = |i: &BriefItem| (i.revision, i.published_at, i.archive_day);
     let current = snapshot.unresolved();
-    let rechecked = snapshot.rechecked();
     let retained = current
         .groups
         .iter()
@@ -334,7 +337,7 @@ pub(super) fn rebuild(snapshot: &CognitionSnapshot, old: &[BriefItem], zone: Opt
         .filter_map(|g| BriefItem::retained(&snapshot.project_key, g, zone));
     for mut item in drafts.chain(retained) {
         item.rechecked =
-            item.verification == Verification::Failed && item.source_refs.first().is_some_and(|id| rechecked.contains(id.as_str()));
+            item.verification == Verification::Failed && item.source_refs.first().is_some_and(|id| checks.rechecked.contains(id.as_str()));
         if let Some(&prior) = previous.get(&item.brief_id) {
             (item.revision, item.published_at, item.archive_day) = stamp(prior);
             item.updated_at = prior.updated_at;

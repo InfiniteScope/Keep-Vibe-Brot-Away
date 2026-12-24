@@ -3,6 +3,8 @@ use crate::events::NormalizedEvent;
 use serde_json::{Value, json};
 use std::io::Write;
 
+mod retry;
+
 const SESSION: &str = "11111111-2222-4333-8444-555555555555";
 const FIRST: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const SECOND: &str = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff";
@@ -297,13 +299,32 @@ fn a_closed_turn_explains_why_the_queue_can_stay_empty() {
 #[test]
 #[ignore = "Windows Tauri integration, run in a dedicated test process"]
 fn windows_repository_to_card() {
-    check_windows_card(None);
+    check_windows_card(None, Expected::Card);
 }
 
 #[cfg(windows)]
 #[test]
 #[ignore = "Only for an authorized working tree with visible changes; temporary KVBA state"]
 fn windows_readonly_worktree_to_card() {
+    check_windows_card(Some(authorized_checkout()), Expected::Card);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Windows Tauri integration, only manual evidence expected"]
+fn windows_preview_only_changes() {
+    check_windows_card(None, Expected::Manual);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Only for an authorized working tree with manual evidence and no automatic findings"]
+fn windows_readonly_worktree_preview() {
+    check_windows_card(Some(authorized_checkout()), Expected::Manual);
+}
+
+#[cfg(windows)]
+fn authorized_checkout() -> String {
     let project = std::env::var("KVBA_VERIFY_CODEX_PROJECT").unwrap();
     validate_project(&project).unwrap();
     assert_eq!(
@@ -311,11 +332,18 @@ fn windows_readonly_worktree_to_card() {
         fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()).unwrap(),
         "this smoke test only accepts this checkout"
     );
-    check_windows_card(Some(project));
+    project
 }
 
 #[cfg(windows)]
-fn check_windows_card(readonly: Option<String>) {
+#[derive(PartialEq)]
+enum Expected {
+    Card,
+    Manual,
+}
+
+#[cfg(windows)]
+fn check_windows_card(readonly: Option<String>, expected: Expected) {
     use tauri::{Listener, Manager};
     let mut f = Fixture::new();
     let data = tempfile::tempdir().unwrap();
@@ -324,7 +352,7 @@ fn check_windows_card(readonly: Option<String>) {
         f.repo.clone_from(project);
         f.watcher = Observer::new(project.clone(), NOW);
     } else {
-        assert!(std::process::Command::new("git").args(["init", "-q", &temp_repo]).status().unwrap().success());
+        crate::workunit::git::init_fixture(&temp_repo);
     }
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();
@@ -402,21 +430,85 @@ fn check_windows_card(readonly: Option<String>) {
     }
 
     if readonly.is_none() {
-        fs::write(Path::new(&temp_repo).join("Settings.vue"), r#"<label><input type="checkbox"><span>显示行号</span></label>"#).unwrap();
+        let (file, contents) = match expected {
+            Expected::Card => ("Settings.vue", r#"<label><input type="checkbox"><span>显示行号</span></label>"#),
+            Expected::Manual => ("tests/export.rs", "#[test] fn exports_the_selected_row() { assert_eq!([1].len(), 1); }"),
+        };
+        let file = Path::new(&temp_repo).join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, contents).unwrap();
     }
     append(&f.file, &finish(FIRST, 20));
-    deliver(&state, f.watcher.poll(&f.home, NOW + 21));
+    if readonly.is_none() {
+        // Deny access to this synthetic journal until the real store has
+        // rejected the ending. Its opener must survive the blocked poll.
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = state.project_dir(&f.repo).join("events.log");
+        let busy = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        f.watcher.dispatch(&f.home, NOW + 21, |batch| deliver(&state, batch));
+        assert_eq!(kinds(&f.watcher.pending), ["turn.ended"]);
+        {
+            let core = state.core.lock();
+            assert_eq!(core.events_ingested, 1);
+            assert_eq!(core.projects[&key].openings.len(), 1);
+            assert_eq!(core.codex.phase, Phase::Unavailable);
+            assert_eq!(core.codex_pending, 1);
+        }
+        drop(busy);
+        f.watcher.dispatch(&f.home, NOW + 22, |batch| deliver(&state, batch));
+        assert!(f.watcher.pending.is_empty());
+        assert_eq!(crate::state::stats_info(app.state()).codex_pending, 0);
+        assert_eq!(state.core.lock().events_ingested, 2);
+        assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 2);
+    }
+    f.watcher.dispatch(&f.home, NOW + 23, |batch| deliver(&state, batch));
     tauri::async_runtime::block_on(async {
         tokio::time::timeout(Duration::from_secs(15), async {
-            while state.core.lock().queue.is_empty() {
+            loop {
+                {
+                    let core = state.core.lock();
+                    if !core.queue.is_empty() || expected == Expected::Manual && last_check(&core) == Some("noFinding") {
+                        break;
+                    }
+                    // A completed inspection with no eligible finding will
+                    // never enqueue a card. Report the cause without file names.
+                    if let Some(status @ ("clean" | "noFinding" | "gitError" | "unchanged")) = last_check(&core) {
+                        let changes = &core.projects[&key].work_units.back().unwrap().change_set;
+                        panic!(
+                            "expected a deliverable working-tree change, status={status} files={} formatting_only={}",
+                            changes.files.len(),
+                            changes.formatting_only
+                        );
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("timed out waiting for a card, status={:?}", last_check(&state.core.lock())));
     });
     let stats = crate::state::stats_info(app.state());
     assert_eq!(stats.codex.phase, Phase::Ended);
+    if expected == Expected::Manual {
+        assert_eq!(stats.codex_check, Some("noFinding"));
+        let changes = {
+            let core = state.core.lock();
+            let project = &core.projects[&key];
+            assert_eq!(project.work_units.len(), 1);
+            assert!(project.insights.is_empty());
+            project.work_units[0].change_set.clone()
+        };
+        assert!(!changes.files.is_empty() && changes.collection_error.is_none());
+        assert!(changes.complete_review().unwrap().page.items.is_empty());
+        let preview = tauri::async_runtime::block_on(review::inspect(&f.repo, &changes, None, true)).unwrap().page;
+        assert!(!preview.items.is_empty());
+        assert!(preview.items.iter().all(|i| !i.sources.is_empty() && matches!(i.kind, review::Kind::Test | review::Kind::Interface)));
+        assert!(cards.try_recv().is_err());
+        assert!(crate::queue::queue_listen(app.state()).is_empty());
+        assert!(state.core.lock().history.is_empty());
+        eprintln!("sessions=2 projects=1 files={} preview_items={} evidence_cards=0", changes.files.len(), preview.items.len());
+        return;
+    }
     assert_eq!(stats.codex_check, Some("delivered"));
     cards.recv_timeout(Duration::from_secs(1)).expect("new card must reach Tauri listeners");
     assert_eq!(stats.events_ingested, 2);

@@ -218,3 +218,16 @@ fn tables_never_share_headings_or_bypass_draft_status() {
     let rows = docs.iter().flat_map(|d| from("docs/policy.md", d)).map(|r| r.decision).collect_vec();
     assert_eq!(rows, ["Mail a paper copy"]);
 }
+
+#[test]
+fn explicit_rejection_overrides_any_earlier_acceptance() {
+    let notices = ["> **Status:** Not accepted", "| Status | Not approved |", "> Status: Declined", "> 状态：未通过"];
+    let leaked = notices
+        .iter()
+        .filter(|notice| {
+            let doc = format!("# Sales\nStatus: Accepted\n## Policy\n{notice}\nDecision: Print a receipt.\nReason: Audit trail.");
+            accepted("docs/adr/receipt.md", &doc)
+        })
+        .collect_vec();
+    assert!(leaked.is_empty(), "{leaked:?}");
+}

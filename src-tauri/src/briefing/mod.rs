@@ -58,9 +58,11 @@ records! { derive(PartialEq, Eq)
         version: u32, key: String, preferences: Preferences, items: Vec<BriefItem>,
         #[serde(skip)] mobile: Vec<mobile::Edition>, rss: Option<rss::Feed>,
         #[serde(skip)] questions: Vec<qq::Question>,
+        #[serde(skip)] file_hash: Option<blake3::Hash>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pages: Option<pages::Channel>,
         #[serde(default, skip_serializing_if = "Option::is_none")] qq: Option<qq::Channel>,
         vault: Option<Binding>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] vault_attempt: Option<vault::Intent>,
         // Highest committed revision by stable destination and brief_id.
         exported: BTreeMap<String, BTreeMap<String, u32>>,
     }
@@ -74,21 +76,36 @@ impl Book {
         Self { version: 1, key: key.into(), preferences, ..Default::default() }
     }
 
-    fn valid(&self, key: &str) -> bool {
+    fn valid_items(&self, key: &str) -> bool {
         let project = format!("proj_{key}");
-        let valid_id = |id: &str| match id.split_once("-c") {
-            Some((id, n)) => hex(id, 24) && n.parse::<u32>().is_ok() && n.bytes().all(|b| b.is_ascii_digit()),
-            None => hex(id, 24),
-        };
-        let belongs = |i: &BriefItem| i.project_id == project && (1..u32::MAX).contains(&i.revision);
-        let entries = || self.items.iter().all(|i| belongs(i) && i.brief_id.strip_prefix("brief-").is_some_and(valid_id));
+        let mut originals = HashMap::new();
+        for item in &self.items {
+            return_if!(item.project_id != project || !(1..u32::MAX).contains(&item.revision), false);
+            if item.correction_of.is_none() {
+                return_if!(!item.brief_id.strip_prefix("brief-").is_some_and(|id| hex(id, 24)), false);
+                return_if!(originals.insert(&item.brief_id, item.revision).is_some(), false);
+            }
+        }
+        // Rebuild keeps one notice per original. Its GUID retains the revision
+        // that first issued it, even when the original is subsequently edited.
+        for item in &self.items {
+            let Some(parent) = &item.correction_of else { continue };
+            let Some(current) = originals.remove(parent) else { return false };
+            let Some((id, n)) = item.brief_id.rsplit_once("-c") else { return false };
+            return_if!(id != parent || n.starts_with(['0', '+']) || !n.parse::<u32>().is_ok_and(|v| (2..=current).contains(&v)), false);
+        }
+        true
+    }
+
+    fn valid(&self, key: &str) -> bool {
         let identity = self.version == 1 && self.key == key && self.preferences.validate().is_ok();
         let feeds = || self.rss.as_ref().is_none_or(rss::Feed::valid) && self.pages.as_ref().is_none_or(pages::Channel::valid);
         identity
             && feeds()
             && self.qq.as_ref().is_none_or(qq::Channel::valid)
             && self.vault.as_ref().is_none_or(|v| v.target.validate() && hex(&v.generation, 32))
-            && entries()
+            && self.vault_attempt.as_ref().is_none_or(vault::Intent::valid)
+            && self.valid_items(key)
     }
 
     queries! {
@@ -129,6 +146,9 @@ records! { runtime struct Project {
     simulation: Mutex<Option<qq::Session>>, fetched: Mutex<BTreeMap<String, model::Time>>,
     pairing: Mutex<Option<qq::Pending>>, bot: qq::Bot,
     publisher: pages::Publisher, holds: Mutex<BTreeMap<String, (i64, i64)>>,
+    // Export, recovery and publication jobs may own the last Project after
+    // both the desktop state and the scheduling service have been dropped.
+    lease: Option<Arc<crate::state::lease::Writer>>,
 } }
 
 impl Project {
@@ -142,16 +162,69 @@ impl Project {
         when!(current.as_ref().is_some_and(|book| book.granted(id)) => self.fetched.lock().insert(id.to_owned(), time));
     }
 
-    // Serialized by writer. Publish to readers only after atomic replacement.
+    // The profile lock covers that physical profile, not a directory linked
+    // into it after startup. Check both components before reading or writing.
+    fn check_directory(&self) -> io::Result<()> {
+        if let Some(lease) = &self.lease {
+            lease.verify_root()?;
+            let projects = self.directory.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            crate::state::lease::check_directory(projects)?;
+            crate::state::lease::check_directory(&self.directory)?;
+        }
+        Ok(())
+    }
+
+    fn read_disk(&self) -> Result<Option<Vec<u8>>> {
+        match self.check_directory() {
+            Ok(()) => cognition_store::read_bytes(&self.directory.join(STORE)).map_err(|_| INVALID),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            _ => Err(INVALID),
+        }
+    }
+
+    fn pause(&self) {
+        *self.current.write() = None;
+        *self.preview.lock() = None;
+    }
+
+    // Under writer. Atomic replacement alone would allow an older preview or
+    // receipt to overwrite a damaged book or restore a revoked authorization.
+    fn check_disk(&self, expected: Option<blake3::Hash>) -> Result<()> {
+        if self.read_disk().is_ok_and(|bytes| bytes.as_deref().map(blake3::hash) == expected) {
+            return Ok(());
+        }
+        self.pause();
+        Err("本机简报已更改或不可读，已暂停投递。请刷新简报，若仍失败请检查 briefings.json。")
+    }
+
+    fn checked_view(&self) -> Result<Arc<Book>> {
+        let _lock = self.writer.lock();
+        let book = self.view().ok_or(UNAVAILABLE)?;
+        self.check_disk(book.file_hash)?;
+        Ok(book)
+    }
+
     fn save(&self, book: Book) -> Result<()> {
+        self.check_disk(self.view().ok_or(UNAVAILABLE)?.file_hash)?;
+        self.persist(book)
+    }
+
+    // Caller holds writer and checked the disk once before committing.
+    fn persist(&self, mut book: Book) -> Result<()> {
         reject_if!(!book.valid(&self.key), INVALID);
-        match cognition_store::write_atomic(&self.directory.join(STORE), &serde_json::to_vec(&book).map_err(|_| WRITE_ERROR)?) {
+        let bytes = serde_json::to_vec(&book).map_err(|_| WRITE_ERROR)?;
+        if self.check_directory().is_err() {
+            self.pause();
+            return Err(INVALID);
+        }
+        match cognition_store::write_atomic(&self.directory.join(STORE), &bytes) {
             Ok(()) => {}
             Err(cognition_store::CognitionStoreError::Durability { .. }) => {
                 log::warn!("briefing target=local error=directory-sync")
             }
             Err(_) => return Err(WRITE_ERROR),
         }
+        book.file_hash = Some(blake3::hash(&bytes));
         let mut current = self.current.write();
         self.fetched.lock().retain(|id, _| book.granted(id));
         *current = Some(Arc::new(book));
@@ -160,23 +233,33 @@ impl Project {
 
     fn refresh(&self) -> Result<()> {
         let _lock = self.writer.lock();
-        self.rebuild().inspect_err(|_| *self.current.write() = None)
+        self.rebuild().inspect_err(|_| self.pause())
     }
 
     fn rebuild(&self) -> Result<()> {
-        let old = cognition_store::read_optional::<Book>(&self.directory.join(STORE)).map_err(|_| INVALID)?;
+        let bytes = self.read_disk()?;
+        let expected = bytes.as_deref().map(blake3::hash);
+        let old = bytes.as_deref().map(serde_json::from_slice::<Book>).transpose().map_err(|_| INVALID)?;
+        drop(bytes);
         reject_if!(old.as_ref().is_some_and(|b| !b.valid(&self.key)), INVALID);
         let (new, mut book) = (old.is_none(), old.unwrap_or_else(|| Book::new(&self.key)));
+        when!(new => *self.preview.lock() = None);
+        self.check_directory().map_err(|_| INVALID)?;
         let snapshot = cognition_store::load(&self.directory, &self.key).map_err(|_| INVALID)?;
         reject_if!(snapshot.is_none() && !book.items.is_empty(), INVALID);
         let prior = std::mem::take(&mut book.items);
         if let Some(s) = snapshot {
             book.items = model::rebuild(&s, &prior, book.preferences.zone());
-            book.mobile = mobile::build(&s, &book.items);
+            book.mobile = mobile::build_for(self, &s, &book.items);
+            when!(let Some(channel) = &mut book.pages => channel.observe_recoveries(&s, &book.mobile));
             book.questions = qq::questions(&s, &self.recovered.read());
         }
         let marks_changed = book.publish();
-        return_if!(new || marks_changed || book.items != prior, self.save(book));
+        if new || marks_changed || book.items != prior {
+            self.check_disk(expected)?;
+            return self.persist(book);
+        }
+        book.file_hash = expected;
         *self.current.write() = Some(Arc::new(book));
         Ok(())
     }
@@ -184,7 +267,7 @@ impl Project {
     fn export(&self) -> Result<()> {
         // Disk operations on the selected Vault cannot block feed readers.
         let _worker = self.export_worker.lock();
-        let book = self.view().ok_or(UNAVAILABLE)?;
+        let book = self.recover_vault(self.checked_view()?)?;
         let Some(binding) = &book.vault else { return Ok(()) };
         let (target, mut conflict) = (binding.target.id(), false);
         for (item, previous) in book.unwritten(&target) {
@@ -192,25 +275,40 @@ impl Project {
                 |b: &Book| b.vault.as_ref() == Some(binding) && b.preferences == book.preferences && b.visible().any(|current| current == item);
             reject_if!(!self.view().is_some_and(|b| authorized(&b)), CANCELLED);
             let text = vault::markdown(&book.preferences.alias, item, previous);
-            let staged =
-                vault::Staged::write(&binding.target, &book.key, item, &text).map_err(|_| "Vault 不可用、不可写或含目录链接。已暂停导出。")?;
+            let mut staged = vault::Staged::write(&binding.target, &book.key, item, &text).map_err(|_| vault::OFFLINE)?;
             // Serialize the last authorization check, no-clobber commit and
             // receipt with revocation. Staging intentionally runs outside it.
             let _lock = self.writer.lock();
             let current = self.view().ok_or(CANCELLED)?;
             reject_if!(!authorized(&current), CANCELLED);
+            self.check_disk(current.file_hash)?;
+            let mut next = (*current).clone();
+            next.vault_attempt = Some(staged.intent(self, &current, item).map_err(|_| vault::OFFLINE)?);
+            self.persist(next.clone())?;
+            #[cfg(test)]
+            crate::state::process_tests::checkpoint(Path::new("vault-note.md"), "staged");
+            self.check_disk(self.view().ok_or(CANCELLED)?.file_hash)?;
+            reject_if!(!staged.in_destination(&binding.target, &book.key, item).map_err(|_| vault::OFFLINE)?, vault::OFFLINE);
+            next.vault_attempt = None;
             if let Err(error) = staged.commit() {
+                self.save(next)?;
                 if error.kind() == io::ErrorKind::AlreadyExists {
                     conflict = true;
                     continue;
                 }
                 return Err("无法安全创建笔记，请确认 Vault 支持硬链接。");
             }
-            let mut next = (*current).clone();
+            // Keep the second name until the receipt is durable, including
+            // on a local write failure that returns without killing the app.
+            staged.cleanup = false;
+            #[cfg(test)]
+            crate::state::process_tests::checkpoint(Path::new("vault-note.md"), "linked");
+            reject_if!(!staged.linked().map_err(|_| vault::OFFLINE)?, vault::CONFLICT);
             next.exported.entry(target.clone()).or_default().insert(item.brief_id.clone(), item.revision);
             self.save(next)?;
+            staged.cleanup = true;
         }
-        reject_if!(conflict, "有同名笔记，已保留原文。请检查文件冲突。");
+        reject_if!(conflict, vault::CONFLICT);
         Ok(())
     }
 
@@ -229,15 +327,49 @@ impl Project {
 
 records! { runtime pub(crate) struct Briefings {
     projects: RwLock<BTreeMap<String, Arc<Project>>>, listener: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
-    qq_grant: Mutex<()>,
+    qq_grant: Mutex<()>, lease: Option<Arc<crate::state::lease::Writer>>,
 } }
 
+impl Drop for Briefings {
+    fn drop(&mut self) {
+        if let Some(task) = self.listener.get_mut().take() {
+            task.abort();
+        }
+    }
+}
+
 impl Briefings {
+    pub(crate) fn with_lease(lease: Arc<crate::state::lease::Writer>) -> Self {
+        Self { projects: Default::default(), listener: Default::default(), qq_grant: Default::default(), lease: Some(lease) }
+    }
+
     queries! { projects(&self) -> Vec<Arc<Project>> = self.projects.read().values().cloned().collect(); }
+
+    // A missing view during startup or a failed refresh is not a revocation.
+    // Check the saved binding without rebuilding the project or starting I/O
+    // on any channel. Only a new grant needs the disk fallback.
+    fn check_qq_owner(&self, project: &Project, app: &str, granting: bool) -> Result<()> {
+        for other in self.projects().into_iter().filter(|p| p.key != project.key) {
+            let claimed = if let Some(book) = other.view() {
+                book.qq.as_ref().is_some_and(|q| q.app == app)
+            } else if granting {
+                const UNVERIFIED: &str = "无法核对其他项目的 QQ 授权，请先检查本机简报记录。";
+                let Some(bytes) = other.read_disk().map_err(|_| UNVERIFIED)? else { continue };
+                let book: Book = serde_json::from_slice(&bytes).map_err(|_| UNVERIFIED)?;
+                reject_if!(!book.valid(&other.key), UNVERIFIED);
+                book.qq.is_some_and(|q| q.app == app)
+            } else {
+                false
+            };
+            reject_if!(claimed, "该 QQ 机器人已绑定其他项目，请在那里解绑后重试。");
+        }
+        Ok(())
+    }
 
     fn project(&self, key: &str, directory: PathBuf) -> Result<Arc<Project>> {
         reject_if!(!hex(key, 16), "无效项目。");
-        Ok(self.projects.write().entry(key.to_owned()).or_insert_with(|| Arc::new(Project::new(key.to_owned(), directory))).clone())
+        let create = || Arc::new(Project { lease: self.lease.clone(), ..Project::new(key.to_owned(), directory) });
+        Ok(self.projects.write().entry(key.to_owned()).or_insert_with(create).clone())
     }
 
     fn sync_listener(self: &Arc<Self>) -> Result<()> {
@@ -248,10 +380,11 @@ impl Briefings {
             let listener = std::net::TcpListener::bind(rss::ADDRESS)
                 .and_then(|l| l.set_nonblocking(true).map(|_| l))
                 .map_err(|_| "RSS 本机端口不可用，请检查端口占用后重试。")?;
-            let service = self.clone();
+            let service = Arc::downgrade(self);
+            let router = rss::router(self);
             *running = Some(spawn(async move {
-                when!(let Ok(l) = tokio::net::TcpListener::from_std(listener) => _ = axum::serve(l, rss::router(service.clone())).await);
-                *service.listener.lock() = None;
+                when!(let Ok(l) = tokio::net::TcpListener::from_std(listener) => _ = axum::serve(l, router).await);
+                when!(let Some(service) = service.upgrade() => *service.listener.lock() = None);
                 log::warn!("briefing target=rss error=listener");
             }));
         }
@@ -259,7 +392,7 @@ impl Briefings {
     }
 
     fn sync_channels(self: &Arc<Self>, project: &Arc<Project>) {
-        project.bot.schedule(project, false);
+        project.bot.schedule(self, project, false);
         let _ = self.sync_listener().inspect_err(|_| log::warn!("briefing target=rss error=bind"));
         project.schedule_export();
     }
@@ -279,3 +412,5 @@ impl Briefings {
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::mobile::verify_history;
+#[cfg(test)]
+pub(crate) use tests::test_vault_export;

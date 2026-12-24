@@ -261,6 +261,9 @@ impl store::CognitionSnapshot {
             if i.omitted > 0 {
                 out.push(format!("另有 {} 份候选文件因读取限制或状态变化未能核对。", i.omitted));
             }
+            if !i.hidden_dispute_files.is_empty() {
+                out.push(format!("有分歧的操作超过 12 项。另请核对以下文档中的结果说明。{}", i.hidden_dispute_files.iter().join("、")));
+            }
         }
         if self.project.migrated {
             out.push("从旧快照迁移，只能恢复升级时仍在窗口内的证据。".into());

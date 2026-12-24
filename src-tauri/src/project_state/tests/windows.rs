@@ -2,6 +2,38 @@
 use super::*;
 use desktop::access;
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) enum HandoffStep {
+    Read,
+    Goal,
+    Confirm(u64),
+}
+
+impl HandoffStep {
+    pub(crate) fn perform(self, state: &Arc<AppState>, path: &str, arm: impl FnOnce()) -> String {
+        state.core.lock().settings.codex_project = Some(path.to_owned());
+        tauri::async_runtime::block_on(async {
+            let run = |request| access(state, "settings", project_key(path), Period::Checkpoint, request);
+            let view = run(Request::Read).await.unwrap();
+            assert_eq!(view["saved"], true);
+            let operation = match self {
+                Self::Read => return view.to_string(),
+                Self::Goal => Request::Record(1, Entry { capability_id: None, ..entry(Kind::Goal, "逐日核对观测记录") }),
+                Self::Confirm(version) => Request::Acknowledge(version),
+            };
+            // Exclude initial discovery and a possible daily sampling write.
+            arm();
+            match run(operation).await {
+                Ok(updated) => updated.to_string(),
+                Err(error) => {
+                    assert!(error.contains("版本") || error.contains("变化"), "unexpected failure: {error}");
+                    "stale".into()
+                }
+            }
+        })
+    }
+}
+
 /// Time the settings command with a real, read-only checkout and a fresh
 /// profile. Excludes application launch, webview startup and layout.
 #[test]
@@ -42,7 +74,7 @@ fn windows_handoff_checkout() {
         // Only the isolated, branch-bound checkout projection is exported.
         // This process never opens the installed profile or a user's decisions.
         if std::env::var("KVBA_EXPORT_LOCAL_HANDOFF").as_deref() == Ok("1") {
-            let output = root.join(".kvba/verification/handoff-checkout");
+            let output = fixture_dir("handoff-checkout");
             fs::create_dir_all(&output).unwrap();
             fs::write(output.join("view.json"), serde_json::to_vec_pretty(&first).unwrap()).unwrap();
         }
@@ -78,7 +110,7 @@ fn windows_handoff_round_trip() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path().canonicalize().unwrap();
     let path = root.to_str().unwrap().trim_start_matches(r"\\?\");
-    assert!(std::process::Command::new("git").args(["init", "--quiet", "--template=", path]).status().unwrap().success());
+    crate::workunit::git::init_fixture(path);
     let key = project_key(path);
     fs::write(root.join("README.md"), "# Tide\n\n接收潮位记录，整理每日观测清单。\n").unwrap();
     fs::write(root.join("package.json"), r#"{"name":"tide","version":"1.0.0","scripts":{"test":"never-execute-this"}}"#).unwrap();
@@ -114,6 +146,9 @@ fn windows_handoff_round_trip() {
         assert_eq!(next["decisions"].as_array().unwrap().len(), 1);
         assert!(next["changes"].to_string().contains("每周汇总"));
         let disk = state.project_dir(path).join(store::COGNITION_FILE);
+        let duplicate = AppState::init_in(app.handle(), dir.path().to_owned()).err().expect("one writer per profile");
+        assert!(duplicate.is::<crate::state::lease::Busy>());
+        drop(state);
         let restarted = init();
         let view = access(&restarted, "settings", key.clone(), period, Request::Read).await.unwrap();
         assert_eq!(view["purpose"], "每周汇总观测记录");
@@ -134,6 +169,7 @@ fn windows_handoff_round_trip() {
         assert!(access(&restarted, "settings", key.clone(), period, Request::Record(2, constraint)).await.is_err());
         assert_eq!(restarted.core.lock().projects[&key].project.revision, 2);
         assert_eq!(fs::read(&disk).unwrap(), b"broken");
+        drop(restarted);
         let blocked = init();
         let volatile = access(&blocked, "settings", key.clone(), period, Request::Read).await.unwrap();
         assert_eq!(volatile["saved"], false);

@@ -78,6 +78,10 @@ async fn optional_passages_omit_both_sides_of_disputed_actions_and_refuse_change
     fs::create_dir(root.join("docs")).unwrap();
     for (file, body) in [
         ("README.md", "# Tide\n\nRecord local tide observations.\n## Workflows\n- **Export tides**: Select a date and generate a CSV file."),
+        (
+            "docs/duplicate.md",
+            "# Export\n\nRepeatable exports use the coastal station.\n## Workflows\n- **Export tides**: Select a date and generate a CSV file.",
+        ),
         ("docs/export.md", "# Tide station\n## Workflows\n- **Export tides**: Select a date and generate a ZIP file."),
         ("docs/setup.md", "# 观测网\n\n每天午夜统一汇总观测数据。"),
         ("docs/past.md", "# 旧指南\n> 状态：历史资料，已废弃。\n\n发送私信来查看老版本统计。"),
@@ -89,11 +93,41 @@ async fn optional_passages_omit_both_sides_of_disputed_actions_and_refuse_change
     let basic = sources::collect(&inventory, &Value::Null, None).unwrap().input();
     let extended = sources::collect(&inventory, &Value::Null, Some(path)).unwrap().input();
     assert!(extended.contains("午夜") && !basic.contains("午夜"));
-    for private in ["CSV", "ZIP", "老版本统计", "docs/"] {
+    for private in ["CSV", "ZIP", "coastal station", "老版本统计", "docs/"] {
         assert!(!extended.contains(private), "{extended}");
     }
     fs::write(root.join("docs/setup.md"), "Change in flight.").unwrap();
     assert!(matches!(sources::collect(&inventory, &Value::Null, Some(path)), Err(STALE)));
+}
+
+#[tokio::test]
+async fn a_disagreement_beyond_the_display_limit_stays_out_of_optional_passages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.to_str().unwrap().trim_start_matches(r"\\?\");
+    assert!(workunit::git::git_command(path, &["init", "--quiet", "--template="]).status().await.unwrap().success());
+    fs::create_dir(root.join("docs")).unwrap();
+    fs::write(root.join("README.md"), "# Reports\n\nRead local field observations.").unwrap();
+    for n in 0..13 {
+        for format in ["CSV", "ZIP"] {
+            let guide = format!(
+                "# Reporter\n\nCoastal station handles report {n}.\n## Features\n- **Export report {n}**: Select dates and generate a {format} file."
+            );
+            fs::write(root.join(format!("docs/{n:02}-{format}.md")), guide).unwrap();
+        }
+    }
+    fs::write(root.join("docs/other.md"), "# Observations\n\nInland stations use a separate index.").unwrap();
+    let inventory = baseline::scan(path).await.unwrap();
+    assert_eq!(inventory.capabilities.values().filter(|c| c.facets.contains_key("conflict")).count(), 12);
+    let saved: Inventory = serde_json::from_value(json!(inventory)).unwrap();
+    assert!(saved.context_valid());
+    assert_eq!(saved.hidden_dispute_files.len(), 2);
+    let input = sources::collect(&saved, &Value::Null, Some(path)).unwrap().input();
+    assert!(input.contains("Inland stations"), "{input}");
+    assert!(!contains_any(&input, &["Coastal station", "CSV", "ZIP"]), "{input}");
+    let mut invalid = saved;
+    invalid.hidden_dispute_files.insert("not-sampled.md".into());
+    assert!(!invalid.context_valid());
 }
 
 #[tokio::test]

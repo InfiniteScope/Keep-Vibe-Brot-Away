@@ -185,6 +185,26 @@ fn identity_hides_branch_names_and_distinguishes_detached_and_initial_states() {
 }
 
 #[tokio::test]
+async fn large_samples_recheck_both_ends_and_the_middle_after_analysis() {
+    let f = Fixture::new().await;
+    let names = (0..65).map(|n| format!("src/item-{n:02}.ts")).collect_vec();
+    for path in &names {
+        f.write(path, "export const value = 1;");
+    }
+    let list = names.join("\0");
+    let (_, sources) = sample(&f.path, list.as_bytes()).unwrap();
+    assert_eq!(sources.len(), names.len());
+    verify_contents(&f.path, &sources).unwrap();
+    for n in [0, 31, 32, 64] {
+        let file = &sources[n];
+        f.write(&file.path, "export const value = 2;");
+        assert_eq!(verify_contents(&f.path, &sources), Err(CHANGED), "entry {n}");
+        f.write(&file.path, &file.text);
+    }
+    verify_contents(&f.path, &sources).unwrap();
+}
+
+#[tokio::test]
 async fn portable_python_console_targets_and_explicit_io_use_bounded_local_sources() {
     let f = Fixture::new().await;
     f.write("README.md", "---\ntitle: not the project name\n---\n# Book Imprint\n\nIndex a notebook.\n\n- **输入**：本地笔记\n- **输出**：按页组织的索引\n- **限制**：只处理纯文本\n");
@@ -315,4 +335,28 @@ fn nested_tests_leave_room_for_late_production_files_and_can_reuse_empty_slots()
     assert!(picked.iter().any(|p| p.contains("/tests/")));
     let (unit_only, _) = candidates(tests.iter().map(|s| s.as_bytes()));
     assert_eq!(unit_only.len(), FILES);
+}
+
+#[test]
+fn embedded_markdown_stays_out_of_handoff_and_preview_without_hiding_later_facts() {
+    let text = "# Flow\n~~~~markdown\n~~~text\nExample → Sink\n~~~\n- **Simulate delivery**: Forward parcels to a sandbox.\nDecision: Store test parcels.\nReason: Fast demos.\nDraft → Sink\n~~~~\n- **Track delivery**: Display the current location.\nCourier → Depot";
+    let (inventory, _) = load(vec!["README.md"], 0, |_, _| Some(text.into()));
+    let passages = current_passages("README.md", text);
+    assert_eq!(passages.iter().map(|(n, _)| *n).collect_vec(), [11, 12], "{passages:?}");
+    let actions = inventory.capabilities.values().filter(|c| c.id.starts_with("flow-")).map(|c| c.name.as_str()).collect_vec();
+    assert_eq!(actions, ["Track delivery"]);
+    assert!(inventory.context.choices.is_empty());
+    let route = inventory.context.routes.iter().exactly_one().unwrap();
+    assert_eq!(route.steps, ["Courier", "Depot"]);
+    assert_eq!(route.evidence[0].line, Some(12));
+}
+
+#[test]
+fn test_entry_names_cannot_exhaust_the_production_sample() {
+    let production = (0..FILES - 20).map(|n| format!("src/services/order{n}.rs")).collect_vec();
+    let tests = (0..FILES).map(|n| format!("tests/case{n}/index.ts")).collect_vec();
+    let (picked, omitted) = candidates(tests.iter().chain(&production).map(|s| s.as_bytes()));
+    assert_eq!(picked.len(), FILES);
+    assert_eq!(picked.len() + omitted, production.len() + tests.len());
+    assert_eq!(picked.iter().filter(|s| s.starts_with("src/")).count(), production.len());
 }

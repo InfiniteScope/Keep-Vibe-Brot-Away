@@ -58,12 +58,16 @@ fn normalized(raw: &str) -> String {
 
 fn approved(s: &str) -> bool {
     let state = s.split(['（', '(', '｜', '|']).next().unwrap_or_default().trim();
-    !ignored(s)
+    !revoked(s)
         && matches!(state, "accepted" | "approved" | "adopted" | "ratified" | "已采纳" | "采纳" | "已接受" | "已通过" | "已批准" | "已决")
 }
 
 fn status_key(s: &str) -> bool {
     matches!(s, "status" | "state" | "document status" | "decision status" | "状态" | "文档状态" | "决策状态")
+}
+
+fn revoked(value: &str) -> bool {
+    ignored(value) || documents::superseded(value)
 }
 
 // Only the document's own metadata can establish acceptance. Do not search
@@ -128,7 +132,7 @@ fn veto(raw: &str) -> bool {
     } else {
         None
     };
-    pair.is_some_and(|(key, value)| status_key(&normalized(key)) && ignored(&normalized(value)))
+    pair.is_some_and(|(key, value)| status_key(&normalized(key)) && revoked(&normalized(value)))
 }
 
 fn current(path: &str, text: &str) -> bool {
@@ -136,7 +140,10 @@ fn current(path: &str, text: &str) -> bool {
     // General workflow detection excludes all RFCs. Lift only this one
     // exclusion here; a parent archive or a historical notice still vetoes it.
     let path = lower.split('/').filter(|d| !matches!(*d, "rfc" | "rfcs")).map(|d| if d == "rfc.md" { "record.md" } else { d }).join("/");
-    !ignored(&lower) && text.len() <= PER_FILE && documents::current(&path, text) && !text.lines().any(veto)
+    !ignored(&lower)
+        && text.len() <= PER_FILE
+        && documents::current(&path, text)
+        && !markdown::lines(text).any(|(_, line)| matches!(line, markdown::Line::Text(s) if veto(s)))
 }
 
 pub(super) fn accepted(path: &str, text: &str) -> bool {
@@ -465,7 +472,7 @@ fn extract(file: &Source, at: Option<usize>, out: &mut Vec<Tradeoff>) {
         columns.clear();
         let item = documents::item(raw).unwrap_or(raw);
         if (heading == Some(Status) || item.split_once([':', '：']).is_some_and(|(key, _)| field(key) == Some(Status)))
-            && ignored(&normalized(item))
+            && revoked(&normalized(item))
         {
             out.truncate(before);
             return;

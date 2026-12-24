@@ -1,4 +1,4 @@
-//! 归一化事件 Schema + 摄入 + 滚动落盘(每项目 events.log JSONL,最近 200 条)
+//! 归一化事件 Schema + 摄入 + 滚动落盘(每项目 events.log JSONL,最近 200 条且至多 8 MiB)
 
 use crate::prelude::*;
 
@@ -54,7 +54,7 @@ pub struct ExecutionEvidence {
     pub output_excerpt: String,
 }
 
-records! { derive(Debug, Default)
+records! { derive(Debug, Default, PartialEq, Eq)
     #[serde(default)] pub struct Excerpt {
         pub files: Vec<String>, pub diff_head: String, pub intent: String,
         pub has_error_path: bool, pub has_api_call: bool, pub todo_or_fixme: bool, pub line_delta: i64,
@@ -79,6 +79,9 @@ impl NormalizedEvent {
         pub(crate) session(&self) -> String =
             if self.session_id.is_empty() { format!("emitter:{}", self.emitter) } else { self.session_id.clone() };
         pub(crate) activity_key(&self) -> String = session_key(&self.emitter, &self.session());
+        legacy_shell_result(&self) -> bool =
+            self.event_type == "tool.completed" && self.execution.is_none() && self.excerpt.exit_code.is_some()
+                && matches!(self.tool_name.as_str(), "bash" | "powershell");
     }
 
     /// 校验 + 截断清洗(容错:适配器可能传脏数据)
@@ -165,16 +168,20 @@ fn fingerprint(seed: String, code: Option<i32>) -> String {
     short_id(if let Some(c) = code { format!("{seed}|exit:{c}") } else { seed }, 16)
 }
 
-/// **emitter 无关**的内容指纹:project|eventType|tool|intent|文件名|事件秒。
+/// 普通事件的内容指纹:project|eventType|tool|intent|文件名|事件秒。
 /// 刻意不含 id / emitter / diff 正文，但包含规范化 Agent 家族与 session：同一
 /// Claude 会话的 bridge/hook/watcher 仍可合并，不同 Agent 或并发会话不会互相
 /// 吞掉工具与测试证据。session 缺失时只能退化到 Agent 家族；边界再使用精确
 /// emitter，避免两个无 session 的适配器互相吞掉收口信号。
 /// 文件名只取 basename,避免一边给绝对路径、一边给相对路径。
+/// 有退出码的旧命令通知须匹配完整的归一化事件，避免吞掉同秒复查。
 pub fn content_fingerprint(e: &NormalizedEvent) -> String {
     // Local Codex records carry a stable id per session/turn/phase. Two short
     // turns with empty excerpts can legitimately end within the same second.
     return_if!(e.emitter == crate::codex::EMITTER, format!("codex-local:{}", e.id));
+    // Older shell hooks have no execution ID. Preserve distinct same-second
+    // retries and require the entire normalized notification to match.
+    return_if!(e.legacy_shell_result(), short_id(serde_json::to_vec(e).unwrap(), 16));
     let NormalizedEvent { project_path, event_type, tool_name, emitter, ts, session_id, excerpt, .. } = e;
     let (files, family) = (excerpt.files.iter().map(|f| base_name(f)).sorted_unstable().dedup().join(","), agent_family(emitter));
     let identity = if session_id.is_empty() { family.to_owned() } else { format!("{family}|{session_id}") };
@@ -206,10 +213,25 @@ pub const CONTENT_DEDUP_MAX: usize = 512;
 /// 短期判重:命中返回 true;未命中则登记。
 /// 纯函数(不依赖 AppState),事件到达顺序可能轻微乱序,故按时间窗整体清理。
 pub fn seen_or_record(buf: &mut VecDeque<(i64, String)>, ts: i64, fp: &str) -> bool {
-    buf.retain(|(t, _)| *t >= ts - CONTENT_DEDUP_SECS);
-    return_if!(buf.iter().any(|(_, f)| f == fp), true);
-    push_recent(buf, (ts, fp.to_string()), CONTENT_DEDUP_MAX);
+    return_if!(seen(buf, ts, fp), true);
+    remember(buf, ts, fp.to_owned());
     false
+}
+
+fn seen(buf: &mut VecDeque<(i64, String)>, ts: i64, fp: &str) -> bool {
+    let cutoff = ts.saturating_sub(CONTENT_DEDUP_SECS);
+    let hit = buf.iter().any(|(t, prior)| *t >= cutoff && prior == fp);
+    // A duplicate still ages out unrelated fingerprints. A miss only does
+    // so in remember(), once the new event has committed.
+    if hit {
+        buf.retain(|(t, _)| *t >= cutoff);
+    }
+    hit
+}
+
+fn remember(buf: &mut VecDeque<(i64, String)>, ts: i64, fp: String) {
+    buf.retain(|(t, _)| *t >= ts.saturating_sub(CONTENT_DEDUP_SECS));
+    push_recent(buf, (ts, fp), CONTENT_DEDUP_MAX);
 }
 
 queries! { pub(crate) truncate_chars(s: &str, max: usize) -> String = s.chars().take(max).collect(); }
@@ -221,6 +243,10 @@ fn normalize_seconds(ts: i64) -> i64 {
 /// 事件存储:内存窗口 + JSONL 滚动落盘(无实例状态,全部为关联函数)
 pub struct EventStore;
 
+#[derive(Debug, thiserror::Error)]
+#[error("事件日志未能保存，请检查数据目录后重试。")]
+pub(crate) struct StoreUnavailable;
+
 // The content cache deliberately expires after five seconds. A stable
 // execution or turn ID is stronger evidence, even after an application restart.
 fn replayed(live: &ProjectLive, ev: &NormalizedEvent) -> bool {
@@ -228,7 +254,9 @@ fn replayed(live: &ProjectLive, ev: &NormalizedEvent) -> bool {
         || (matches!(ev.emitter.as_str(), "qoder-hook" | "opencode-plugin") && ev.event_type == "turn.ended");
     let execution = ev.execution.as_ref().filter(|e| ev.event_type == "tool.completed" && !e.id.is_empty());
     if !boundary && execution.is_none() {
-        return false;
+        // A WorkUnit retains only a summary, so a reused wrapper ID alone
+        // cannot establish a legacy replay after the raw event has rotated.
+        return ev.legacy_shell_result() && live.events.contains(ev);
     }
     let session = ev.activity_key();
     live.events.iter().rev().any(|e| {
@@ -242,8 +270,33 @@ fn replayed(live: &ProjectLive, ev: &NormalizedEvent) -> bool {
     })
 }
 
+// Under the core lock. Do not consume an ID, change the active project or
+// schedule downstream work until its complete event window has been written.
+fn accept(
+    core: &mut Core, dir: &Path, key: &str, ev: &NormalizedEvent, fp: String,
+    accepted: impl FnOnce(&mut ProjectLive, Option<workunit::CompletedWorkUnit>),
+) -> anyhow::Result<bool> {
+    return_if!(core.projects.get(key).is_some_and(|live| replayed(live, ev)), Ok(false));
+    return_if!(seen(&mut core.recent_event_fp, ev.ts, &fp), Ok(false));
+    let mut initial = ProjectLive::default();
+    let live = core.projects.get_mut(key).unwrap_or(&mut initial);
+    let turn = crate::state::lease::project_directory(dir, key)
+        .map_err(anyhow::Error::from)
+        .and_then(|directory| recovery::commit(&directory.join("events.log"), live, ev))
+        .map_err(|e| {
+            log::warn!("项目 {key} 的事件日志未能保存。{e}");
+            StoreUnavailable
+        })?;
+    remember(&mut core.recent_event_fp, ev.ts, fp);
+    core.active_project = Some(key.to_owned());
+    core.last_event_in = Some(now_ts());
+    core.events_ingested += 1;
+    accepted(core.projects.entry(key.to_owned()).or_insert(initial), turn);
+    Ok(true)
+}
+
 impl EventStore {
-    /// 摄入事件:清洗 → 内容判重 → 入内存窗口 → 滚动落盘。
+    /// 摄入事件:清洗 → 内容判重 → 滚动落盘 → 分发。
     /// 返回 `None` 表示与 5s 内已摄入的事件内容重复(被静默丢弃,调用方仍应 ACK 200)。
     pub fn ingest(state: &Arc<AppState>, ev: NormalizedEvent) -> anyhow::Result<Option<NormalizedEvent>> {
         Self::ingest_if_current(state, ev, None)
@@ -262,31 +315,18 @@ impl EventStore {
             let (selected, local) = (core.settings.codex_project.as_deref(), ev.emitter == crate::codex::EMITTER);
             return_if!(!local && selected.is_some() && agent_family(&ev.emitter) == "codex", Ok(None));
             return_if!(local && selected != Some(&ev.project_path), Ok(None));
-            return_if!(core.projects.get(&key).is_some_and(|p| replayed(p, &ev)), Ok(None));
-            if seen_or_record(&mut core.recent_event_fp, ev.ts, &fp) {
-                log::debug!("忽略重复事件(指纹={fp}):emitter={}", ev.emitter);
-                return Ok(None);
-            }
-            core.active_project = Some(key.clone());
-            core.last_event_in = Some(now_ts());
-            core.events_ingested += 1;
             let link = local.then_some(core.connection);
-            let live = core.projects.entry(key.clone()).or_default();
-
-            state.briefings.activity(&key, &ev.activity_key(), ev.active_since(), ev.ts);
-            recovery::append(live, ev.clone());
-            if local {
-                review::Opening::update(state, live, &ev);
-            }
-            when!(crate::workunit::is_completion_boundary(&ev) => crate::workflow::schedule_boundary(state, live, &ev,link));
-        }
-
-        // 落盘失败不影响内存窗口(下次摄入会整体重写)
-        let dir = state.ensure_project_dir(&ev.project_path);
-        if let Some(live) = state.core.lock().projects.get(&key)
-            && let Err(e) = recovery::write(&dir.join("events.log"), live)
-        {
-            log::warn!("项目 {key} 的事件日志未能保存。{e}");
+            let dir = state.profile().map_err(|_| StoreUnavailable)?;
+            let saved = accept(&mut core, dir, &key, &ev, fp, |live, turn| {
+                state.briefings.activity(&key, &ev.activity_key(), ev.active_since(), ev.ts);
+                if local {
+                    review::Opening::update(state, live, &ev);
+                }
+                if let Some(turn) = turn {
+                    crate::workflow::schedule_boundary(state, live, &ev, turn, link);
+                }
+            })?;
+            return_if!(!saved, Ok(None));
         }
         emit(&state.app, "activity:changed", &());
         Ok(Some(ev))
@@ -405,6 +445,137 @@ mod tests {
         assert_ne!(content_fingerprint(&stop), content_fingerprint(&retry));
     }
 
+    // Feed the wire representation through the same two deduplication checks
+    // as ingest, closing each turn synchronously without a desktop runtime.
+    fn receive(live: &mut ProjectLive, recent: &mut VecDeque<(i64, String)>, wire: Value) -> bool {
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let e = serde_json::from_slice::<NormalizedEvent>(&bytes).unwrap().sanitize().unwrap();
+        if replayed(live, &e) || seen_or_record(recent, e.ts, &content_fingerprint(&e)) {
+            return false;
+        }
+        recovery::append(live, e.clone());
+        if workunit::is_completion_boundary(&e) {
+            let turn = recovery::aggregate(live, &e.id).unwrap();
+            assert!(live.record(&turn.work_unit, &[]));
+        }
+        true
+    }
+
+    fn shell(id: &str, ts: i64, code: i32) -> Value {
+        json!({"schema":SCHEMA,"emitter":"qoder-hook","sessionId":"s","projectPath":"C:/repo/app",
+            "eventType":"tool.completed","toolName":"bash","id":id,"ts":ts,
+            "excerpt":{"intent":"npm test","exitCode":code}})
+    }
+
+    fn stop(id: &str, ts: i64) -> Value {
+        json!({"schema":SCHEMA,"emitter":"qoder-hook","sessionId":"s","projectPath":"C:/repo/app",
+            "eventType":"turn.ended","toolName":"Stop","id":id,"ts":ts})
+    }
+
+    #[test]
+    fn an_unwritten_execution_and_boundary_can_each_be_retried_once() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        let key = project_key("C:/repo/app");
+        let dir = crate::state::lease::project_directory(root, &key).unwrap();
+        let log = dir.join("events.log");
+        let mut core = Core::default();
+        let mut check = shell("run", 1000, 1);
+        check["execution"] = json!({"id":"exec-1","cwd":"C:/repo/app","command":"npm test","resultSource":"adapter","exitCode":1});
+        let end = stop("end", 1001);
+        let receive = |core: &mut Core, msg: &Value, downstream: bool| {
+            let e = serde_json::from_value::<NormalizedEvent>(msg.clone()).unwrap().sanitize().unwrap();
+            accept(core, root, &key, &e, content_fingerprint(&e), |live, turn| {
+                assert!(downstream, "failed and duplicate writes must not reach the worker");
+                assert_eq!(live.events.back(), Some(&e));
+                assert_eq!(turn.is_some(), e.event_type == "turn.ended");
+                assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), live.events.len());
+            })
+        };
+        fs::create_dir(&log).unwrap();
+        assert!(receive(&mut core, &check, false).unwrap_err().is::<StoreUnavailable>());
+        assert!(core.recent_event_fp.is_empty() && core.active_project.is_none() && core.projects.is_empty());
+        assert_eq!(core.events_ingested, 0);
+        fs::rename(&log, dir.join("aside")).unwrap();
+        assert!(receive(&mut core, &check, true).unwrap());
+        assert!(!receive(&mut core, &check, false).unwrap());
+
+        let saved = fs::read_to_string(&log).unwrap();
+        let changed = saved.replace("exec-1", "exec-2");
+        assert_ne!(changed, saved);
+        fs::write(&log, &changed).unwrap();
+        assert!(receive(&mut core, &end, false).unwrap_err().is::<StoreUnavailable>());
+        assert_eq!(fs::read_to_string(&log).unwrap(), changed);
+        assert_eq!((core.projects[&key].events.len(), core.recent_event_fp.len(), core.events_ingested), (1, 1, 1));
+        fs::write(&log, saved).unwrap();
+        assert!(receive(&mut core, &end, true).unwrap());
+        assert!(!receive(&mut core, &end, false).unwrap());
+        assert_eq!(core.events_ingested, 2);
+
+        // Simulate interruption before the asynchronous worker committed.
+        for _ in 0..2 {
+            let (mut restarted, blocked) = crate::state::load_persisted(root).unwrap();
+            assert!(blocked.is_empty());
+            let live = &restarted.projects[&key];
+            assert_eq!((live.events.len(), live.work_units.len()), (2, 1));
+            assert_eq!(live.snapshot(&key).unresolved().groups.len(), 1);
+            assert!(!receive(&mut restarted, &check, false).unwrap());
+            assert!(!receive(&mut restarted, &end, false).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_legacy_shell_replay_after_the_short_window_cannot_clear_a_later_failure() {
+        let (mut live, mut recent) = (ProjectLive::default(), VecDeque::new());
+        let key = project_key("C:/repo/app");
+        let original = shell("a", 1000, 0);
+        for msg in [original.clone(), stop("one", 1001), shell("b", 1010, 1), stop("two", 1011)] {
+            assert!(receive(&mut live, &mut recent, msg));
+        }
+        assert_eq!(live.snapshot(&key).unresolved().groups.len(), 1);
+        let accepted = receive(&mut live, &mut recent, original);
+        assert!(receive(&mut live, &mut recent, stop("three", 1012)));
+        assert_eq!(live.snapshot(&key).unresolved().groups.len(), 1);
+        assert!(!accepted);
+        // Reusing a wrapper ID at a different time is a real retry.
+        assert!(receive(&mut live, &mut recent, shell("a", 1013, 0)));
+        assert!(receive(&mut live, &mut recent, stop("four", 1014)));
+        assert!(live.snapshot(&key).unresolved().groups.is_empty());
+    }
+
+    #[test]
+    fn powershell_replay_requires_the_whole_normalized_event() {
+        let (mut live, mut recent) = (ProjectLive::default(), VecDeque::new());
+        let mut first = shell("shared", 1000, 0);
+        first["toolName"] = json!("powershell");
+        first["excerpt"]["files"] = json!(["web/test.js"]);
+        let mut other = first.clone();
+        other["excerpt"]["files"] = json!(["api/test.js"]);
+        assert!(receive(&mut live, &mut recent, first.clone()));
+        assert!(receive(&mut live, &mut recent, other));
+        recent.clear();
+        assert!(!receive(&mut live, &mut recent, first));
+    }
+
+    #[test]
+    fn distinct_same_second_shell_runs_and_scoped_checks_stay_independent() {
+        let (mut live, mut recent) = (ProjectLive::default(), VecDeque::new());
+        let key = project_key("C:/repo/app");
+        for (id, boundary, code) in [("a", "one", 0), ("a", "two", 1), ("b", "three", 0)] {
+            assert!(receive(&mut live, &mut recent, shell(id, 1000, code)), "{boundary}");
+            assert!(receive(&mut live, &mut recent, stop(boundary, 1000)));
+            assert_eq!(live.snapshot(&key).unresolved().groups.is_empty(), code == 0);
+        }
+        for (id, cwd, code, pending) in [("c", "web", 1, 1), ("d", "api", 0, 1), ("e", "web", 0, 0)] {
+            let mut call = shell("a", 1000, code);
+            call["execution"] =
+                json!({"id":id,"cwd":format!("C:/repo/app/{cwd}"),"command":"npm test","resultSource":"adapter","exitCode":code});
+            assert!(receive(&mut live, &mut recent, call));
+            assert!(receive(&mut live, &mut recent, stop(id, 1000)));
+            assert_eq!(live.snapshot(&key).unresolved().groups.len(), pending);
+        }
+    }
+
     #[test]
     fn boundary_fingerprint_keeps_concurrent_sessions_separate() {
         let mut first = ev("claude-code-bridge", "1", "", "回合结束", &[], 1000);
@@ -445,9 +616,11 @@ mod tests {
     fn seen_or_record_dedups_within_window_then_forgets() {
         let mut buf = VecDeque::new();
         let fp = content_fingerprint(&ev("bridge", "1", "edit", "x", &["a.ts"], 1000));
+        assert!(!seen_or_record(&mut buf, 999, "older"));
         assert!(!seen_or_record(&mut buf, 1000, &fp));
         assert!(seen_or_record(&mut buf, 1000, &fp), "同一秒内应判重");
         assert!(seen_or_record(&mut buf, 1000 + CONTENT_DEDUP_SECS, &fp), "保鲜期边界内仍判重");
+        assert_eq!(buf.len(), 1, "命中重复事件也会清理过期条目");
         assert!(!seen_or_record(&mut buf, 1000 + CONTENT_DEDUP_SECS + 1, &fp), "超窗后应重新放行");
         assert_eq!(buf.len(), 1, "过期条目应被清掉");
     }
