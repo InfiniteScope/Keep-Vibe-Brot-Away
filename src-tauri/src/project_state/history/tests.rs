@@ -1,11 +1,9 @@
 use super::*;
-use std::process::Command;
 
 fn git(path: &str, args: &[&str]) -> String {
-    let r = Command::new("git")
+    let r = crate::workunit::git::git_command(path, &[])
+        .into_std()
         .args([
-            "-C",
-            path,
             "-c",
             "user.name=Example",
             "-c",

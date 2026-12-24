@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { processProof } from "./gauntlet-processes.mjs";
+import { processProof, timerProof } from "./gauntlet-processes.mjs";
 
 const { values } = parseArgs({ options: {
   history: { type: "boolean" }, screenshots: { type: "boolean" }, adapters: { type: "string" }, stress: { type: "boolean" },
@@ -91,16 +91,16 @@ const isolated = (name, ...tests) => run(name, "cargo", [
   "test", ...locked, "--lib", "--", "--ignored", "--exact", "--nocapture", ...tests,
 ], new RegExp("test result: ok[.] " + tests.length + " passed; 0 failed; 0 ignored;"));
 
-function processDrill(name, testName, rounds) {
+function processDrill(name, testName, verify) {
   const output = isolated(name, "state::process_tests::" + testName);
   const step = report.steps.at(-1);
-  const result = processProof(output, windows, rounds);
+  const result = verify(output);
   if (!result) {
     step.passed = false;
-    fail(name + " did not account for its child processes and recovery checkpoints");
+    fail(name + " did not account for its child processes and recovery results");
   }
   step.processes = result;
-  console.log("  Workers", result.started, "finished", result.finished, "killed at checkpoints", result.killed);
+  console.log("  Workers", result.started, "finished", result.finished, "killed", result.killed);
 }
 
 if (!values["process-only"]) {
@@ -118,8 +118,11 @@ if (!values["process-only"]) {
   run("rust", "cargo", ["test", ...locked], /test result: ok\. [1-9]\d* passed;/);
   isolated("scale", "project_state::tests::scale::measure_handoff_round_trips");
 }
-processDrill("crash-recovery", "crash_recovery", 1);
-if (values.stress) processDrill("writer-stress", "stress_writers", 4);
+processDrill("crash-recovery", "crash_recovery", text => processProof(text, windows, 1));
+if (values.stress) {
+  processDrill("writer-stress", "stress_writers", text => processProof(text, windows, 4));
+  processDrill("timed-restarts", "timed_restarts", timerProof);
+}
 if (!values["process-only"]) {
   if (windows) {
     isolated("cards", "codex::tests::windows_repository_to_card");

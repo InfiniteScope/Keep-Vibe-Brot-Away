@@ -182,8 +182,7 @@ pub(super) fn interrupted_handoff() {
     let mut lab = Lab::new();
     let root = lab.root.path().join("fixture");
     fs::create_dir(&root).unwrap();
-    let result = workunit::git::git_command(root.to_str().unwrap(), &["init", "--quiet", "--template="]).into_std().output().unwrap();
-    assert!(result.status.success(), "{result:?}");
+    workunit::git::init_fixture(root.to_str().unwrap());
     fs::write(root.join("README.md"), "# Tide\n\n核对潮位观测。\n").unwrap();
     let view = |lab: &mut Lab| -> Value { serde_json::from_str(&lab.one(Action::Handoff(Read), None).finish()).unwrap() };
     let initial = view(&mut lab);

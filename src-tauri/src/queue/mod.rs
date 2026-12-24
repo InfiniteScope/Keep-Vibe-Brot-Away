@@ -240,7 +240,7 @@ fn resolve(core: &mut Core, dir: &Path, id: &str, action: Resolution) -> Result<
     Ok(card)
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 pub(crate) fn test_answer(core: &mut Core, dir: &Path, id: &str, answer: Option<&str>) -> Result<(), &'static str> {
     let action = answer.map_or(Resolution::Mute, |text| Resolution::Answer(text.into()));
     resolve(core, dir, id, action).map(drop)

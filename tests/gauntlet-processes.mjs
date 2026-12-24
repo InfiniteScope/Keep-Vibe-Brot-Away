@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { processProof } from "../tools/gauntlet-processes.mjs";
+import { processProof, timerProof } from "../tools/gauntlet-processes.mjs";
 
 // Small synthetic logs exercise the verifier only. Process drills provide
 // the actual measurements in separate, freshly created evidence directories.
@@ -27,6 +27,17 @@ function sample(windows = true, rounds = 1) {
     granted: writes * 12 + 1, rejected: writes * 12 - 1, migrations: rounds * 2 };
 }
 const log = data => "running 1 test\r\nkvba-processes " + JSON.stringify(data) + "\r\ntest result: ok.\r\n";
+
+test("timed restarts require a final reader and reconcile each acknowledged or recovered operation", () => {
+  const good = { started: 97, finished: 1, killed: 96, acknowledged: 87, recovered: 13, committed: 100, journals: 23, temporaries: 44 };
+  const row = data => "kvba-timers " + JSON.stringify(data) + "\r\n";
+  assert.deepEqual(timerProof(row(good)), good);
+  for (const invalid of [
+    "", row(null), row([]), row(good) + row(good), row(good) + "kvba-timers {",
+    ...[{ started: 96 }, { finished: 0 }, { killed: 95 }, { recovered: -1 }, { acknowledged: "87" },
+      { acknowledged: 0, committed: 13 }, { committed: 99 }, { journals: 97 }, { temporaries: null }].map(changes => row({ ...good, ...changes })),
+  ]) assert.equal(timerProof(invalid), null);
+});
 
 test("accepts the platform's complete worker proof and a four-round stress proof", () => {
   for (const windows of [true, false]) for (const rounds of [1, 4]) {

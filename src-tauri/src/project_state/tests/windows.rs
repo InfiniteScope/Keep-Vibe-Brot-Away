@@ -110,7 +110,7 @@ fn windows_handoff_round_trip() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path().canonicalize().unwrap();
     let path = root.to_str().unwrap().trim_start_matches(r"\\?\");
-    assert!(std::process::Command::new("git").args(["init", "--quiet", "--template=", path]).status().unwrap().success());
+    crate::workunit::git::init_fixture(path);
     let key = project_key(path);
     fs::write(root.join("README.md"), "# Tide\n\n接收潮位记录，整理每日观测清单。\n").unwrap();
     fs::write(root.join("package.json"), r#"{"name":"tide","version":"1.0.0","scripts":{"test":"never-execute-this"}}"#).unwrap();

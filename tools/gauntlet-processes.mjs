@@ -2,15 +2,30 @@
 // Require independent accounting by operation and by publication boundary.
 const positive = n => Number.isSafeInteger(n) && n > 0;
 
-export function processProof(output, windows, rounds) {
-  const lines = [...output.matchAll(/^kvba-processes (\{.*\})$/gm)];
-  if (lines.length !== 1 || !positive(rounds)) return null;
-  let counts;
+function record(output, marker) {
+  const lines = output.split(/\r?\n/).filter(line => line.startsWith(marker));
+  if (lines.length !== 1) return null;
   try {
-    counts = JSON.parse(lines[0][1]);
+    const data = JSON.parse(lines[0].slice(marker.length));
+    return data && typeof data === "object" && !Array.isArray(data) ? data : null;
   } catch {
     return null;
   }
+}
+
+export function timerProof(output) {
+  const data = record(output, "kvba-timers ");
+  if (!data) return null;
+  const { started, finished, killed, acknowledged, recovered, committed, journals, temporaries } = data;
+  const possible = n => Number.isSafeInteger(n) && n >= 0 && n <= killed;
+  return killed === 96 && finished === 1 && started === killed + finished
+    && [acknowledged, committed].every(positive) && [recovered, journals, temporaries].every(possible)
+    && committed === acknowledged + recovered ? data : null;
+}
+
+export function processProof(output, windows, rounds) {
+  const counts = record(output, "kvba-processes ");
+  if (!counts || !positive(rounds)) return null;
   const { started, finished, killed, checkpoints, interrupted, candidates, winners, prompts, granted, rejected, migrations } = counts;
   const balanced = table => table && typeof table === "object" && !Array.isArray(table)
     && Object.values(table).every(positive) && Object.values(table).reduce((a, b) => a + b, 0) === killed;

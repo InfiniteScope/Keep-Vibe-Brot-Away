@@ -158,7 +158,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let path = repo.path().to_str().unwrap();
-        assert!(std::process::Command::new("git").args(["init", "-q", path]).status().unwrap().success());
+        crate::workunit::git::init_fixture(path);
         let mut context = tauri::generate_context!();
         context.config_mut().app.windows.clear();
         let app = tauri::Builder::default().any_thread().build(context).unwrap();

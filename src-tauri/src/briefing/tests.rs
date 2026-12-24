@@ -767,9 +767,8 @@ fn conflicting_note_does_not_block_unrelated_exports() {
 #[test]
 #[ignore = "requires the full repository history through 05b0db6"]
 fn replay_repository_history() {
-    use std::process::Command;
     fn git(args: &[&str]) -> String {
-        let output = Command::new("git").args(["--no-optional-locks", "-c", "core.quotepath=false", "-C", ".."]).args(args).output().unwrap();
+        let output = crate::workunit::git::git_command("..", args).into_std().output().unwrap();
         assert!(output.status.success(), "repository history unavailable");
         String::from_utf8(output.stdout).unwrap()
     }
@@ -894,7 +893,7 @@ fn windows_ingest_to_rss() {
     let repo = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let path = repo.path().to_str().unwrap();
-    assert!(std::process::Command::new("git").args(["init", "-q", path]).status().unwrap().success());
+    crate::workunit::git::init_fixture(path);
     fs::write(repo.path().join("login.rs"), SECRET).unwrap();
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();

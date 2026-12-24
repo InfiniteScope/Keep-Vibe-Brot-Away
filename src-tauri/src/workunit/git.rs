@@ -98,6 +98,13 @@ pub(crate) fn git_command(project_path: &str, args: &[&str]) -> Command {
     command
 }
 
+/// Test fixtures must not initialize the repository that launched Cargo.
+#[cfg(test)]
+pub(crate) fn init_fixture(root: &str) {
+    let output = git_command(root, &["init", "--quiet", "--template="]).into_std().output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 pub(crate) async fn bounded(root: &str, args: &[&str], input: &[u8], limit: usize, seconds: u64) -> Option<Vec<u8>> {
     capture(git_command(root, args), input, limit, seconds).await.ok()?
 }

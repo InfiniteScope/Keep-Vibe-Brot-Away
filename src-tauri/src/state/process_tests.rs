@@ -10,6 +10,7 @@ use std::time::Instant;
 
 mod auxiliary;
 mod cards;
+mod timer;
 use cards::incoming;
 #[cfg(windows)]
 mod desktop;
@@ -31,6 +32,8 @@ enum Action {
     Deferred,
     BatchBlocked,
     Vault,
+    TimedWrite,
+    Inspect,
     #[cfg(windows)]
     Immediate,
     Snapshot(Option<String>),
@@ -179,6 +182,13 @@ impl Process {
         result
     }
 
+    fn stop_child(&mut self) {
+        self.child.kill().unwrap();
+        assert!(!self.child.wait().unwrap().success());
+        assert!(!self.base.join(format!("{}-result", self.id)).exists());
+        COUNTS.with_borrow_mut(|c| c.killed += 1);
+    }
+
     fn kill_paused(mut self) {
         assert!(
             self.wait(Some(PAUSED)),
@@ -187,9 +197,7 @@ impl Process {
             self.action,
             fs::read_to_string(&self.log).unwrap()
         );
-        self.child.kill().unwrap();
-        assert!(!self.child.wait().unwrap().success());
-        assert!(!self.base.join(format!("{}-result", self.id)).exists());
+        self.stop_child();
         let (file, phase) = self.stop.as_ref().unwrap();
         let kind = match self.action {
             Action::Answer => "answer",
@@ -207,7 +215,7 @@ impl Process {
             Action::Immediate => "immediate",
             Action::Snapshot(_) => "snapshot",
             Action::Restart => "restart",
-            Action::Conflicted | Action::BatchBlocked => unreachable!(),
+            Action::Conflicted | Action::BatchBlocked | Action::TimedWrite | Action::Inspect => unreachable!(),
             #[cfg(windows)]
             Action::Turn(_) => "turn",
             #[cfg(windows)]
@@ -216,7 +224,6 @@ impl Process {
             Action::Handoff(_) => "handoff",
         };
         COUNTS.with_borrow_mut(|c| {
-            c.killed += 1;
             *c.checkpoints.entry(format!("{file}/{phase}")).or_default() += 1;
             *c.interrupted.entry(kind).or_default() += 1;
         });
@@ -375,6 +382,7 @@ fn run(req: &Request) -> String {
     let (mut core, blocked) = load_persisted(&dir).unwrap();
     assert!(blocked.is_empty());
     match req.action {
+        Action::TimedWrite | Action::Inspect => timer::run(req, &dir, &mut core),
         #[cfg(not(windows))]
         Action::Deferred => auxiliary::deliver(&dir, &mut core),
         Action::Insert => {
@@ -713,4 +721,10 @@ fn stress_writers() {
         println!("completed recovery iteration={iteration}");
     }
     report();
+}
+
+#[test]
+#[ignore = "interrupt synthetic writes without selecting a file or a publication checkpoint"]
+fn timed_restarts() {
+    timer::exercise();
 }

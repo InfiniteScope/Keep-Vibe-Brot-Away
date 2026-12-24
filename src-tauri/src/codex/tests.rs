@@ -352,7 +352,7 @@ fn check_windows_card(readonly: Option<String>, expected: Expected) {
         f.repo.clone_from(project);
         f.watcher = Observer::new(project.clone(), NOW);
     } else {
-        assert!(std::process::Command::new("git").args(["init", "-q", &temp_repo]).status().unwrap().success());
+        crate::workunit::git::init_fixture(&temp_repo);
     }
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();

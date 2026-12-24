@@ -493,8 +493,8 @@ pub(in crate::briefing) async fn manifest_turns() -> [WorkUnit; 3] {
     let manifest = path.join("package.json");
     let old = format!(r#"{{"name":"{SECRET}","private":true,"scripts":{{"test":"{SECRET}"}}}}"#);
     let command = |args: &[&str]| {
-        let result = std::process::Command::new("git")
-            .current_dir(root)
+        let result = git::git_command(root, &[])
+            .into_std()
             .args([
                 "-c",
                 "core.hooksPath=.git/disabled-hooks",
@@ -510,7 +510,7 @@ pub(in crate::briefing) async fn manifest_turns() -> [WorkUnit; 3] {
             .unwrap();
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     };
-    command(&["init", "-q"]);
+    git::init_fixture(root);
     std::fs::write(&manifest, &old).unwrap();
     command(&["add", "--", "package.json"]);
     command(&["commit", "-qm", "original"]);
@@ -733,8 +733,7 @@ pub(in crate::briefing) async fn workflow_turn() -> WorkUnit {
     let root = path.to_str().unwrap().trim_start_matches(r"\\?\");
     let jobs = path.join(".github/workflows");
     std::fs::create_dir_all(&jobs).unwrap();
-    let git = std::process::Command::new("git").current_dir(root).args(["init", "-q"]).output().unwrap();
-    assert!(git.status.success());
+    git::init_fixture(root);
     for (name, body) in [("verify", "run: npm test"), ("archive", "uses: actions/upload-artifact@v4\n        with:\n          path: out")] {
         let yaml = format!("on: push\njobs:\n  {name}:\n    runs-on: ubuntu-latest\n    steps:\n      - name: {SECRET}\n        {body}\n");
         std::fs::write(jobs.join(format!("{name}.yml")), yaml).unwrap();
