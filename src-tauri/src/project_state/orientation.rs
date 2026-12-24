@@ -176,7 +176,7 @@ pub(crate) async fn analyze_handoff(
     if preview.token != token || !preview.ready {
         return Err(STALE);
     }
-    let config = llm::reserve(&state).map_err(|_| "请检查模型配置和本日预算。")?;
+    let config = llm::reserve(&state).map_err(|e| llm::budget::storage_error(&e).unwrap_or("请检查模型配置和本日预算。"))?;
     {
         let core = state.core.lock();
         if token != fingerprint(&project_key, version, &preview.input, (&config.0, &config.1, &config.2), core.connection, docs) {

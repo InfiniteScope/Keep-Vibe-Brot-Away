@@ -181,7 +181,7 @@ fn request(state: &Arc<AppState>, core: &mut Core, path: &str, merge: bool) {
         let facts = match result {
             Ok(facts) => facts,
             Err(reason) => {
-                if initial && !reason.starts_with(llm::budget::BUDGET_EXCEEDED_PREFIX) {
+                if initial && !llm::budget::deferred(&reason) {
                     live.memory.failures += 1;
                     live.memory.retry_at = now_ts() + FACTS_FAIL_COOLDOWN;
                 }

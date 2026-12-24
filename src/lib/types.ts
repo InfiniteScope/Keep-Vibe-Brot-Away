@@ -52,7 +52,7 @@ export interface Facts {
   decisions: string[]; awarenessFacts: string[]; generatedAt: number;
 }
 
-export interface BudgetInfo { used: number; limit: number; rejected: number }
+export interface BudgetInfo { used: number; limit: number; rejected: number; warning: string | null }
 export interface EndpointInfo { port: number; helloToken: string; eventToken: string }
 export type CapsuleState = "idle" | "active" | "popup";
 

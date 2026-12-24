@@ -199,8 +199,9 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
         <label class="row">
           <span>每日 LLM 调用上限</span>
           <input v-model.number="s!.dailyBudget" type="number" min="1" step="1" class="ctrl narrow" />
-          <span class="hint">已用 {{ data.budget?.used ?? 0 }}/{{ data.budget?.limit ?? DEFAULT_DAILY_BUDGET }} 次</span>
+          <span v-if="!data.budget?.warning" class="hint">已用 {{ data.budget?.used ?? 0 }}/{{ data.budget?.limit ?? DEFAULT_DAILY_BUDGET }} 次</span>
         </label>
+        <p v-if="data.budget?.warning" class="warn" role="alert">{{ data.budget.warning }}</p>
         <label class="row switch-row" v-for="(title, field) in switches" :key="field">
           <span>{{ title }}</span>
           <input v-model="s![field]" type="checkbox" class="switch" />

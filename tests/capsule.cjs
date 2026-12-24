@@ -1077,6 +1077,28 @@ test("保存只提交点击时的设置和密钥，等待期间输入的下一�
   assert.deepEqual(errors, []);
 });
 
+test("每日预算无法核实时不显示零用量，恢复后按实际额度显示", async t => {
+  const errors = [];
+  const page = await openView(t, "settings", "dark", errors);
+  await page.getByText("暂停提问").waitFor();
+  await page.evaluate(async () => {
+    const { mock, __TAURI_INTERNALS__: bridge } = window, prior = bridge.invoke;
+    mock.budget = { used:0, limit:80, rejected:0, warning:"无法核实今日用量，已暂停模型分析。请检查本机日期和 budget.json。" };
+    bridge.invoke = async (cmd, args) => cmd === "budget_info" ? structuredClone(mock.budget) : prior(cmd, args);
+    await mock.fire("tauri://focus");
+  });
+  await page.getByText("无法核实今日用量", {exact:false}).waitFor();
+  assert.equal(await page.getByText("已用 0/80 次").count(),0);
+  assert.equal(await page.getByLabel("每日 LLM 调用上限").inputValue(),"80");
+  await page.evaluate(async () => {
+    window.mock.budget = { used:17, limit:80, rejected:0, warning:null };
+    await window.mock.fire("tauri://focus");
+  });
+  await page.getByText("已用 17/80 次").waitFor();
+  assert.equal(await page.getByText("无法核实今日用量", {exact:false}).count(),0);
+  assert.deepEqual(errors, []);
+});
+
 test("历史和决策日志读取失败时保留上次结果，可重试且不会误报为空", async t => {
   const errors = [];
   const page = await openView(t, "settings", "light", errors);

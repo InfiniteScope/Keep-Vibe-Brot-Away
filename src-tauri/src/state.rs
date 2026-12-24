@@ -98,7 +98,7 @@ pub struct Core {
     pub cooldowns: CooldownMap, pub stats: Stats,
     /// Rolling gate history and deferred work share the snapshot cadence.
     pub decision_log: VecDeque<crate::gate::DecisionEntry>, pub pending_batch: VecDeque<BatchItem>,
-    pub budget: DailyBudget, pub budget_toast_shown: bool,
+    pub budget: DailyBudget, pub budget_toast_shown: bool, pub(crate) budget_write_failed: bool,
     /// Accepted events distinguish a quiet session from a broken adapter.
     pub last_event_in: Option<i64>, pub events_ingested: u64,
     /// A bridge and a watcher can report the same activity under different event IDs.
@@ -356,7 +356,9 @@ pub(crate) fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String
     let now = now_ts();
     restore_cards(&mut core, dir, now);
     core.cooldowns = read_json(dir.join("cooldown.json")).unwrap_or_default();
-    core.budget = read_json::<DailyBudget>(dir.join("budget.json")).filter(|b| b.date == local_date()).unwrap_or_default();
+    if let Err(error) = llm::budget::refresh(&mut core, dir) {
+        log::warn!("{error}");
+    }
     core.stats = read_json(dir.join("stats.json")).unwrap_or_else(Stats::today);
     core.stats.roll_to_today();
     core.pending_batch = read_json(dir.join("batch.json")).unwrap_or_default();
@@ -456,7 +458,6 @@ pub(crate) fn save_auxiliary(dir: &Path, core: &Core) {
     // Settings changes have their own writers. A queue sweep must not
     // replace a damaged settings file with the fallback defaults.
     let _ = write_json(dir.join("cooldown.json"), &core.cooldowns);
-    let _ = write_json(dir.join("budget.json"), &core.budget);
     let _ = write_json(dir.join("stats.json"), &core.stats);
     let _ = write_json(dir.join("batch.json"), &core.pending_batch);
 
