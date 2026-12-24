@@ -58,6 +58,7 @@ records! { derive(PartialEq, Eq)
         version: u32, key: String, preferences: Preferences, items: Vec<BriefItem>,
         #[serde(skip)] mobile: Vec<mobile::Edition>, rss: Option<rss::Feed>,
         #[serde(skip)] questions: Vec<qq::Question>,
+        #[serde(skip)] file_hash: Option<blake3::Hash>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pages: Option<pages::Channel>,
         #[serde(default, skip_serializing_if = "Option::is_none")] qq: Option<qq::Channel>,
         vault: Option<Binding>,
@@ -142,16 +143,54 @@ impl Project {
         when!(current.as_ref().is_some_and(|book| book.granted(id)) => self.fetched.lock().insert(id.to_owned(), time));
     }
 
-    // Serialized by writer. Publish to readers only after atomic replacement.
+    fn read_disk(&self) -> Result<Option<Vec<u8>>> {
+        let path = self.directory.join(STORE);
+        match fs::symlink_metadata(&path) {
+            Ok(info) if info.is_file() => fs::read(path).map(Some).map_err(|_| INVALID),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            _ => Err(INVALID),
+        }
+    }
+
+    fn pause(&self) {
+        *self.current.write() = None;
+        *self.preview.lock() = None;
+    }
+
+    // Under writer. Atomic replacement alone would allow an older preview or
+    // receipt to overwrite a damaged book or restore a revoked authorization.
+    fn check_disk(&self, expected: Option<blake3::Hash>) -> Result<()> {
+        if self.read_disk().is_ok_and(|bytes| bytes.as_deref().map(blake3::hash) == expected) {
+            return Ok(());
+        }
+        self.pause();
+        Err("本机简报已更改或不可读，已暂停投递。请刷新简报，若仍失败请检查 briefings.json。")
+    }
+
+    fn checked_view(&self) -> Result<Arc<Book>> {
+        let _lock = self.writer.lock();
+        let book = self.view().ok_or(UNAVAILABLE)?;
+        self.check_disk(book.file_hash)?;
+        Ok(book)
+    }
+
     fn save(&self, book: Book) -> Result<()> {
+        self.check_disk(self.view().ok_or(UNAVAILABLE)?.file_hash)?;
+        self.persist(book)
+    }
+
+    // Caller holds writer and checked the disk once before committing.
+    fn persist(&self, mut book: Book) -> Result<()> {
         reject_if!(!book.valid(&self.key), INVALID);
-        match cognition_store::write_atomic(&self.directory.join(STORE), &serde_json::to_vec(&book).map_err(|_| WRITE_ERROR)?) {
+        let bytes = serde_json::to_vec(&book).map_err(|_| WRITE_ERROR)?;
+        match cognition_store::write_atomic(&self.directory.join(STORE), &bytes) {
             Ok(()) => {}
             Err(cognition_store::CognitionStoreError::Durability { .. }) => {
                 log::warn!("briefing target=local error=directory-sync")
             }
             Err(_) => return Err(WRITE_ERROR),
         }
+        book.file_hash = Some(blake3::hash(&bytes));
         let mut current = self.current.write();
         self.fetched.lock().retain(|id, _| book.granted(id));
         *current = Some(Arc::new(book));
@@ -160,23 +199,31 @@ impl Project {
 
     fn refresh(&self) -> Result<()> {
         let _lock = self.writer.lock();
-        self.rebuild().inspect_err(|_| *self.current.write() = None)
+        self.rebuild().inspect_err(|_| self.pause())
     }
 
     fn rebuild(&self) -> Result<()> {
-        let old = cognition_store::read_optional::<Book>(&self.directory.join(STORE)).map_err(|_| INVALID)?;
+        let bytes = self.read_disk()?;
+        let expected = bytes.as_deref().map(blake3::hash);
+        let old = bytes.as_deref().map(serde_json::from_slice::<Book>).transpose().map_err(|_| INVALID)?;
+        drop(bytes);
         reject_if!(old.as_ref().is_some_and(|b| !b.valid(&self.key)), INVALID);
         let (new, mut book) = (old.is_none(), old.unwrap_or_else(|| Book::new(&self.key)));
+        when!(new => *self.preview.lock() = None);
         let snapshot = cognition_store::load(&self.directory, &self.key).map_err(|_| INVALID)?;
         reject_if!(snapshot.is_none() && !book.items.is_empty(), INVALID);
         let prior = std::mem::take(&mut book.items);
         if let Some(s) = snapshot {
             book.items = model::rebuild(&s, &prior, book.preferences.zone());
-            book.mobile = mobile::build(&s, &book.items);
+            book.mobile = mobile::build_for(self, &s, &book.items);
             book.questions = qq::questions(&s, &self.recovered.read());
         }
         let marks_changed = book.publish();
-        return_if!(new || marks_changed || book.items != prior, self.save(book));
+        if new || marks_changed || book.items != prior {
+            self.check_disk(expected)?;
+            return self.persist(book);
+        }
+        book.file_hash = expected;
         *self.current.write() = Some(Arc::new(book));
         Ok(())
     }
@@ -184,7 +231,7 @@ impl Project {
     fn export(&self) -> Result<()> {
         // Disk operations on the selected Vault cannot block feed readers.
         let _worker = self.export_worker.lock();
-        let book = self.view().ok_or(UNAVAILABLE)?;
+        let book = self.checked_view()?;
         let Some(binding) = &book.vault else { return Ok(()) };
         let (target, mut conflict) = (binding.target.id(), false);
         for (item, previous) in book.unwritten(&target) {
@@ -199,6 +246,7 @@ impl Project {
             let _lock = self.writer.lock();
             let current = self.view().ok_or(CANCELLED)?;
             reject_if!(!authorized(&current), CANCELLED);
+            self.check_disk(current.file_hash)?;
             if let Err(error) = staged.commit() {
                 if error.kind() == io::ErrorKind::AlreadyExists {
                     conflict = true;
@@ -208,7 +256,7 @@ impl Project {
             }
             let mut next = (*current).clone();
             next.exported.entry(target.clone()).or_default().insert(item.brief_id.clone(), item.revision);
-            self.save(next)?;
+            self.persist(next)?;
         }
         reject_if!(conflict, "有同名笔记，已保留原文。请检查文件冲突。");
         Ok(())

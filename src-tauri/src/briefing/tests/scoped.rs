@@ -288,6 +288,49 @@ fn other_sessions_cannot_cut_short_a_quiet_recovery_when_both_turns_retire() {
 }
 
 #[test]
+fn a_busy_foreign_session_cannot_drop_a_recovery_held_by_a_new_tool_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = turn(1, &[]).activity_key();
+    let mut live = ProjectLive::default();
+    let mut expected = None;
+    let at = |delta| Time::from_timestamp(WHEN + delta, 0).unwrap();
+    // A tool event arrives before the original deadline. More than one
+    // window of unrelated turns then finishes before the extended deadline.
+    for n in 1..=103 {
+        let runs: &[(&str, &str, i32)] = match n {
+            1 => &[(WEB, "npm test", 1)],
+            2 => &[(WEB, "npm test", 0)],
+            _ => &[],
+        };
+        let mut u = turn(n, runs);
+        if n > 2 {
+            u.session_id = "busy".into();
+        }
+        u.start_at = WHEN + if n <= 2 { n } else { n + 900 };
+        u.end_at = u.start_at;
+        assert!(live.record(&u, &[]));
+        if ![2, 102, 103].contains(&n) {
+            continue;
+        }
+        let s = live.snapshot(KEY);
+        let service = Briefings::default();
+        let p = service.project(KEY, dir.path().join(KEY)).unwrap();
+        service.activity(KEY, &session, WHEN + 800, WHEN + 800);
+        cognition_store::save(&p.directory, KEY, &s).unwrap();
+        p.refresh().unwrap();
+        let book = p.view().unwrap();
+        assert!(s.unresolved().groups.is_empty());
+        let early = p.plan(&book, at(1100));
+        assert_eq!(early.next, Some(at(1700)), "turn {n}");
+        let ready = p.plan(&book, at(1700));
+        let (before, after) = (early.xml("示例"), ready.xml("示例"));
+        assert!(before.contains("待确认") && after.contains("已复查"));
+        let pair = (short_id(before, 32), short_id(after, 32));
+        assert_eq!(&pair, expected.get_or_insert_with(|| pair.clone()), "turn {n}");
+    }
+}
+
+#[test]
 fn archived_v2_keys_match_only_the_same_execution_scope_after_upgrade() {
     const ROOT: &str = "/project/private_web";
     let failure = turn(1, &[(ROOT, "npm test", 1)]);

@@ -396,6 +396,104 @@ fn preview_is_project_bound_single_use_and_expires_on_revision() {
 }
 
 #[test]
+fn stale_preferences_cannot_restore_a_revoked_feed_after_another_instance_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));
+    confirm(&p, Proposal::Rss);
+    let preview =
+        p.preview(Proposal::Preferences { preferences: Preferences { alias: "新名称".into(), timezone: "".into(), learning: false } }).unwrap();
+    let other = Project::new(KEY.into(), p.directory.clone());
+    other.refresh().unwrap();
+    other.apply(Action::DisableRss).unwrap();
+    let path = p.directory.join(STORE);
+    let revoked = fs::read(&path).unwrap();
+    assert!(p.apply(Action::Confirm { token: preview["token"].as_str().unwrap().into() }).is_err());
+    assert!(p.view().is_none());
+    assert_eq!(fs::read(&path).unwrap(), revoked);
+    p.refresh().unwrap();
+    assert!(p.view().unwrap().rss.is_none());
+    assert_ne!(p.view().unwrap().preferences.alias, "新名称");
+}
+
+#[test]
+fn stale_vault_authorization_cannot_stage_a_note_after_revocation() {
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let p = project_for(&Briefings::default(), &data, &snap(vec![unit(1, "login.rs")]));
+    confirm(&p, Proposal::Vault { root: vault.path().into(), folder: "KVBA".into() });
+    let other = Project::new(KEY.into(), p.directory.clone());
+    other.refresh().unwrap();
+    other.apply(Action::DisableVault).unwrap();
+    assert!(p.export().is_err());
+    assert!(!vault.path().join("KVBA").exists());
+    assert!(p.view().is_none());
+    p.refresh().unwrap();
+    assert!(p.view().unwrap().vault.is_none());
+}
+
+#[test]
+fn stale_confirmations_never_overwrite_a_deleted_or_broken_book() {
+    for replacement in [None, Some(b"{".as_slice())] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));
+        let token = p.preview(Proposal::Rss).unwrap()["token"].as_str().unwrap().into();
+        let path = p.directory.join(STORE);
+        if let Some(bytes) = replacement {
+            fs::write(&path, bytes).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        assert!(p.apply(Action::Confirm { token }).is_err());
+        assert!(p.view().is_none());
+        assert_eq!(fs::read(&path).ok().as_deref(), replacement);
+        assert_eq!(p.refresh().is_ok(), replacement.is_none());
+        assert!(p.view().is_none_or(|book| book.rss.is_none()));
+    }
+}
+
+#[test]
+fn stale_preview_cannot_survive_rebuilding_a_missing_book_even_when_contents_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));
+    let token = p.preview(Proposal::Rss).unwrap()["token"].as_str().unwrap().into();
+    fs::remove_file(p.directory.join(STORE)).unwrap();
+    p.refresh().unwrap();
+    assert!(p.apply(Action::Confirm { token }).is_err());
+    assert!(p.view().unwrap().rss.is_none());
+}
+
+#[test]
+fn existing_noncanonical_books_remain_writable_after_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));
+    confirm(&p, Proposal::Rss);
+    let path = p.directory.join(STORE);
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    json["pages"] = serde_json::Value::Null;
+    json["qq"] = serde_json::Value::Null;
+    fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    p.refresh().unwrap();
+    assert!(p.view().unwrap().rss.is_some());
+    p.apply(Action::DisableRss).unwrap();
+    p.refresh().unwrap();
+    assert!(p.view().unwrap().rss.is_none());
+    assert!(!fs::read_to_string(path).unwrap().contains("fileHash"));
+}
+
+#[test]
+fn stale_confirmation_does_not_consume_a_newer_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));
+    let token = || p.preview(Proposal::Rss).unwrap()["token"].as_str().unwrap().to_owned();
+    let (old, fresh) = (token(), token());
+    assert!(p.apply(Action::Confirm { token: old }).is_err());
+    assert!(p.view().unwrap().rss.is_none());
+    assert!(p.apply(Action::Confirm { token: fresh.clone() }).unwrap().is_some());
+    assert!(p.apply(Action::Confirm { token: fresh }).is_err());
+    assert_eq!(p.view().unwrap().rss.as_ref().unwrap().credentials.len(), 1);
+}
+
+#[test]
 fn corrupted_or_mismatched_storage_does_not_publish_or_get_overwritten() {
     let dir = tempfile::tempdir().unwrap();
     let p = project_for(&Briefings::default(), &dir, &snap(vec![unit(1, "login.rs")]));

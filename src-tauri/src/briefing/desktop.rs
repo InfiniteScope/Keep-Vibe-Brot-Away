@@ -156,8 +156,9 @@ impl Project {
         let (mut next, mut issued) = (std::borrow::Cow::Borrowed(&*current), None);
         match action {
             Action::Confirm { token } => {
-                let valid = |p: &Preview| p.token == token && p.when.elapsed() < Duration::from_secs(300) && p.original == current;
-                let preview = self.preview.lock().take().filter(valid).ok_or("预览已过期或项目内容已更新，请重新预览。")?;
+                let valid = |p: &Preview| p.when.elapsed() < Duration::from_secs(300) && p.original == current;
+                let preview =
+                    self.preview.lock().take_if(|p| p.token == token).filter(valid).ok_or("预览已过期或项目内容已更新，请重新预览。")?;
                 next = std::borrow::Cow::Owned(preview.next);
                 let issue = |kind| next.to_mut().rss.as_mut().ok_or(INVALID)?.issue(Utc::now(), kind);
                 issued = preview.issue.map(issue).transpose()?;
@@ -173,7 +174,10 @@ impl Project {
             Action::DisablePages => next.to_mut().pages = None,
             Action::DisableVault => next.to_mut().vault = None,
             Action::DisableQq => next.to_mut().qq = None,
-            Action::Retry | Action::RetryQq => return Ok(None),
+            Action::Retry | Action::RetryQq => {
+                self.check_disk(current.file_hash)?;
+                return Ok(None);
+            }
         }
         self.save(next.into_owned())?;
         *self.simulation.lock() = None;
@@ -246,6 +250,7 @@ project_commands! {
     briefing_pair(p, _service) -> Value {
         let _lock = p.writer.lock();
         let book = p.view().ok_or(UNAVAILABLE)?;
+        p.check_disk(book.file_hash)?;
         Ok(json!(book.pages.as_ref().ok_or("请先开启 Pages 同步。")?.pair(&book.key)?))
     }
 

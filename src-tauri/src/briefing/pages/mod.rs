@@ -141,7 +141,7 @@ impl Project {
         *phase.lock() = Phase::Publishing;
         let encrypted = channel.encrypt(&book.key, seq, xml.as_bytes())?;
         github::preflight(&channel.repo).await?;
-        let latest = self.view().ok_or(CANCELLED)?;
+        let latest = self.checked_view()?;
         reject_if!(latest.pages.as_ref() != Some(channel), CANCELLED);
         return_if!(self.plan(&latest, Utc::now()).xml(&latest.preferences.alias) != xml, Ok(Some(0)));
         let (sha, recovered) = channel.put(&book.key, seq, &encrypted).await?;
