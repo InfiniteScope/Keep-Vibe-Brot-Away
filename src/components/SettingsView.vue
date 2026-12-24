@@ -64,13 +64,17 @@ watch(tab, refreshTab);
 
 const [saving, submit] = useAction(message => noteSaved("保存失败：" + message));
 const save = submit(async (test: boolean = false) => {
-  if (!s.value) return;
-  const submitted = { ...s.value };
+  if (!data.value) return;
+  // The tray can change pause before the focus refresh comes back. Send
+  // only fields the user edited, even when saving keys or testing a model.
+  const { settings, original } = data.value;
+  const submitted = Object.fromEntries(editable.filter(k => settings[k] !== original[k]).map(k => [k, settings[k]] as const));
   const submittedKeys = Object.entries(keys);
-  const { provider, model, baseUrl, dailyBudget, autostart, p0ReplaceQueue, paused } = submitted;
-  await api.settingsPut({ provider, model, baseUrl: baseUrl || null, autostart, p0ReplaceQueue, paused,
-    dailyBudget: Number(dailyBudget) || DEFAULT_DAILY_BUDGET });
-  if (data.value) data.value.original = submitted;
+  const patch = { ...submitted };
+  if ("baseUrl" in patch) patch.baseUrl ||= null;
+  if ("dailyBudget" in patch) patch.dailyBudget = Number(patch.dailyBudget) || DEFAULT_DAILY_BUDGET;
+  await api.settingsPut(patch);
+  Object.assign(data.value.original, submitted);
   for (const [name, key] of submittedKeys) {
     if (!key) continue;
     await api.secretsPut(name, key);

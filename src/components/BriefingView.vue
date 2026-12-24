@@ -113,11 +113,16 @@ async function read(reset: boolean, approved?: Preview) {
   const data = await briefing.view(key.value);
   if (reset) {
     const next = form(data);
-    // A retry, revocation or channel shutdown doesn't submit reading settings.
-    // Keep edits made before or during that request, only for this project.
-    const base = approved ?? view.value?.preferences;
-    if (view.value?.key === data.key && base && preferenceKeys.some(k => prefs.value[k] !== base[k])) {
-      next.prefs = prefs.value;
+    // Keep edits made before or during unrelated channel actions. A changed
+    // vault destination or a project switch must load its own saved values.
+    if (view.value?.key === data.key) {
+      const previous = form(view.value);
+      const base = approved ?? previous.prefs;
+      if (preferenceKeys.some(k => prefs.value[k] !== base[k])) next.prefs = prefs.value;
+      if (next.root === previous.root && next.folder === previous.folder) {
+        next.root = root.value;
+        next.folder = folder.value;
+      }
     }
     Object.assign(draft, next);
   }
@@ -133,7 +138,7 @@ const refresh = perform(async (chosen?: string, handoff = false) => {
     // resolving its destination. Do not replace the selection or its draft.
     if (editing.value) return;
     names.value = projects;
-    handoff = handoff || (!key.value && !props.openQqOnLaunch && !!linked);
+    handoff = handoff || (!key.value && pending !== "qq" && !!linked);
     chosen = (handoff ? linked ?? active : key.value in projects ? key.value : active) ?? Object.keys(projects)[0] ?? "";
   }
   if (chosen !== key.value) {
@@ -167,6 +172,11 @@ async function launch(next: "handoff" | "qq") {
   refocus();
   if (loading.value) { pending = next; return; }
   if (editing.value) return;
+  // A project may have arrived since the last empty project list.
+  if (next === "qq" && !key.value) {
+    pending = next;
+    return refresh();
+  }
   if (next === "qq") return mode.value === "qq" ? qqPanel.value?.reopen() : openChannels("qq");
   const previous = handoffPanel.value, previousKey = key.value;
   await refresh(undefined, true);
@@ -176,6 +186,7 @@ watch(loading, working => {
   if (working || !pending) return;
   const next = pending;
   pending = undefined;
+  if (next === "qq" && !key.value) return; // Retry only on another explicit launch.
   void launch(next);
 });
 defineExpose({ editing, openQq: () => launch("qq"), openHandoff: () => launch("handoff") });

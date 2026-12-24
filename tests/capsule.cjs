@@ -60,7 +60,7 @@ function mockDesktop(label) {
           listeners.get(args.event).add(args.handler);
           return args.handler;
         case "stats_info": return structuredClone(stats);
-        case "settings_get": return { provider: "openai", dailyBudget: 80 };
+        case "settings_get": return { provider: "openai", dailyBudget: 80, paused: false };
         case "briefing_projects": return { active: "0123456789abcdef", projects: { "0123456789abcdef": "TestProject" } };
         case "briefing_view": return {
           key: args.key, today: "2026-12-14", items: [], selected: [], next: null, rss: null, vault: null,
@@ -269,6 +269,40 @@ test("初次 QQ 入口等待简报时改点接手，只有再点 QQ 才会为接
   await page.getByRole("timer").waitFor();
   const starts = (await calls()).filter(([cmd, args]) => cmd === "briefing_qq" && args.action.kind === "start");
   assert.deepEqual(starts.map(([,args]) => args.key), [payload.projectKey]);
+  assert.deepEqual(errors, []);
+});
+
+test("首次没有项目时再次打开 QQ，重新查找项目且只启动一次配对", async t => {
+  const errors = [];
+  const page = await openView(t, "settings", "light", errors);
+  await page.getByText("暂停提问").waitFor();
+  await page.evaluate(async () => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke, mock = window.mock;
+    mock.stats.codexProject = null;
+    mock.calls = [];
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === "briefing_projects") {
+        mock.calls.push("projects");
+        if (!mock.arrived) return { active:null, linked:null, projects:{} };
+      }
+      if (cmd === "briefing_qq" && args.action.kind === "start") {
+        mock.calls.push(args.key);
+        return { ticket:"sample", bot:"0000", code:"KVBA 00000000", ttlSeconds:300 };
+      }
+      return prior(cmd, args);
+    };
+    await mock.fire("settings:qqbot");
+  });
+  await page.getByText("还没有项目记录", {exact:true}).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.mock.calls), ["projects"]);
+  await page.evaluate(async () => {
+    window.mock.arrived = true;
+    window.dispatchEvent(new Event("focus"));
+    await window.mock.fire("settings:qqbot");
+  });
+  assert.equal(await page.evaluate(() => window.mock.calls.filter(c => c === "projects").length), 2);
+  await page.getByRole("timer").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.mock.calls), ["projects", "projects", "0123456789abcdef"]);
   assert.deepEqual(errors, []);
 });
 
@@ -914,13 +948,14 @@ test("切换项目马上隐藏凭证，未确认的预览不会带到另一个�
   assert.deepEqual(errors, []);
 });
 
-test("关闭订阅只更新渠道状态，不会覆盖同一项目尚未确认的阅读设置", async t => {
+test("关闭订阅只更新渠道状态，保留同一项目的阅读设置和归档草稿", async t => {
   const errors = [];
   const page = await openView(t, "settings", "dark", errors);
   await page.evaluate(() => {
     const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
     let rss = {path:"/feed", listening:true, credentials:[]};
     bridge.invoke = async (cmd, args) => {
+      if (cmd === "briefing_projects") return {active:"a", projects:{a:"一号", b:"二号"}};
       if (cmd === "briefing_view") return {...await prior(cmd, args), rss};
       if (cmd === "briefing_apply" && args.action.kind === "disableRss") rss = null;
       return prior(cmd, args);
@@ -930,13 +965,24 @@ test("关闭订阅只更新渠道状态，不会覆盖同一项目尚未确认�
   await page.getByRole("tab",{name:"项目简报"}).click();
   await click("管理渠道");
   const alias = page.getByLabel("公开别名");
+  const root = page.getByLabel("Vault 路径"), folder = page.getByLabel("子目录");
   await alias.fill("未发布的别名");
+  await root.fill("C:/dev/FakeNotes");
+  const release = await holdReply(page, "briefing_apply");
   await click("关闭订阅");
+  await page.waitForFunction(() => !!window.mock.releaseReply);
+  await folder.fill("ops");
+  await release();
   await page.getByText(/已停止后续投递/).waitFor();
   assert.equal(await alias.inputValue(), "未发布的别名");
+  assert.deepEqual([await root.inputValue(), await folder.inputValue()], ["C:/dev/FakeNotes", "ops"]);
   await click("预览设置");
   await page.getByRole("heading", {name:"确认输出 · 未发布的别名"}).waitFor();
   assert.deepEqual(await page.evaluate(() => window.mock.writes.map(([,args]) => args.action.kind)), ["disableRss"]);
+  await page.getByLabel("选择项目").selectOption("b");
+  await click("管理渠道");
+  assert.deepEqual([await root.inputValue(), await folder.inputValue()], ["", "KVBA"]);
+  assert.equal(await alias.inputValue(), "示例");
   assert.deepEqual(errors, []);
 });
 
@@ -962,6 +1008,42 @@ test("从接手页回到设置时保留未保存的模型配置，托盘状态�
   assert.equal(await page.getByLabel("模型名").inputValue(), "draft-model");
   assert.equal(await page.getByLabel("自定义 BaseURL").inputValue(), "https://example.invalid/api");
   assert.equal(await page.getByLabel("每日 LLM 调用上限").inputValue(), "12");
+  assert.deepEqual(errors, []);
+});
+
+test("托盘暂停后焦点刷新尚未返回，保存模型不会恢复提问", async t => {
+  const errors = [];
+  const page = await openView(t, "settings", "light", errors);
+  const paused = page.getByLabel("暂停提问"), save = page.getByRole("button", {name:"保存", exact:true});
+  await page.getByLabel("模型名").fill("edited-model");
+  assert.equal(await paused.isChecked(), false);
+  await page.evaluate(async () => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke, mock = window.mock;
+    const saved = { ...await prior("settings_get"), paused:true };
+    mock.stats.paused = true;
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === "settings_get") return structuredClone(saved);
+      if (cmd === "settings_put") {
+        mock.writes.push(args.patch);
+        Object.assign(saved, args.patch);
+        return;
+      }
+      return prior(cmd, args);
+    };
+    await mock.fire("activity:changed");
+  });
+  const release = await holdReply(page, "settings_get");
+  await page.evaluate(() => { void window.mock.fire("tauri://focus"); });
+  await page.waitForFunction(() => !!window.mock.releaseReply);
+  await save.click();
+  await page.getByText("已保存", {exact:true}).waitFor();
+  await release();
+  await page.waitForFunction(() => !document.querySelector(".save-row .primary").disabled);
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), [{model:"edited-model"}]);
+  assert.equal(await paused.isChecked(), true);
+  await paused.uncheck();
+  await save.click();
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), [{model:"edited-model"}, {paused:false}]);
   assert.deepEqual(errors, []);
 });
 
