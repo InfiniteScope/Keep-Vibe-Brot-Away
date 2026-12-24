@@ -31,6 +31,18 @@ pub(crate) struct Writer {
     identity: (u64, u64),
 }
 
+#[cfg(unix)]
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // flock belongs to the open file description. A concurrent fork can
+        // keep both descriptions alive until exec, even with CLOEXEC. Do not
+        // let that delay handing the lease to the next standalone operation.
+        // Release the directory last so replacing the anchor cannot bypass it.
+        let _ = self._file.unlock();
+        let _ = self._directory.unlock();
+    }
+}
+
 impl Writer {
     /// A lease follows the directory handle through a rename. A stored
     /// pathname does not. Refuse operations on a replacement directory,
@@ -158,6 +170,26 @@ mod tests {
         drop(next);
         assert!(fs::read(data.join(LOCK_NAME)).unwrap().is_empty());
         assert!(!staged.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn duplicated_descriptors_do_not_extend_the_last_writers_lease() {
+        let data = tempfile::tempdir().unwrap();
+        let (_, first) = acquire(data.path()).unwrap();
+        // dup shares the open file description just as fork does. Keep the
+        // descriptors open throughout, so the test needs no scheduler timing.
+        let file = first._file.try_clone().unwrap();
+        let directory = first._directory.try_clone().unwrap();
+        let last = first.clone();
+        drop(first);
+        assert!(acquire(data.path()).unwrap_err().is::<Busy>());
+        drop(last);
+        let (_, next) = acquire(data.path()).unwrap();
+        drop((file, directory));
+        assert!(acquire(data.path()).unwrap_err().is::<Busy>());
+        drop(next);
+        acquire(data.path()).unwrap();
     }
 
     #[test]
