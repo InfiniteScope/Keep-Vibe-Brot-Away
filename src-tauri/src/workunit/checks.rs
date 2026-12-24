@@ -213,12 +213,28 @@ impl CheckKey {
 pub(crate) struct CheckOutcome<'a> {
     pub test: &'a TestResult,
     pub ended_at: Option<i64>,
+    // Only set when this result has no usable clock. Keep the last
+    // comparable completion without assigning that time to this callback.
+    pub prior_end: Option<i64>,
+    unclocked: Option<&'a TestResult>,
 }
 
 impl CheckOutcome<'_> {
-    // Tied seconds and incomparable clocks retain the ingestion order.
-    pub fn predates(&self, previous: Option<i64>) -> bool {
-        self.ended_at.zip(previous).is_some_and(|(at, prior)| at < prior)
+    pub fn latest_completion(&self) -> Option<i64> {
+        self.ended_at.or(self.prior_end)
+    }
+
+    pub fn after(mut self, previous: Option<i64>) -> Option<Self> {
+        if self.ended_at.zip(previous).is_some_and(|(at, prior)| at < prior) {
+            // Every dated result of this turn predates the previous turn.
+            // An undated callback still counts in its original arrival order.
+            self.test = self.unclocked?;
+            self.ended_at = None;
+        }
+        if self.ended_at.is_none() {
+            self.prior_end = self.prior_end.max(previous);
+        }
+        Some(self)
     }
 }
 
@@ -266,12 +282,21 @@ impl WorkUnit {
             let key = CheckKey::new(test, execution, anonymous, &self.id);
             let ended_at = execution
                 .and_then(|e| ((1..=self.end_at).contains(&e.ended_at) && (0..=e.ended_at).contains(&e.started_at)).then_some(e.ended_at));
-            let result = CheckOutcome { test, ended_at };
-            if latest.get(&key).is_none_or(|old| {
-                test.status != TestStatus::Unknown && (old.test.status == TestStatus::Unknown || !result.predates(old.ended_at))
-            }) {
-                latest.insert(key, result);
+            let mut result = CheckOutcome { test, ended_at, prior_end: None, unclocked: None };
+            if let Some(old) = latest.get(&key) {
+                if test.status == TestStatus::Unknown {
+                    continue;
+                }
+                if old.test.status != TestStatus::Unknown {
+                    let Some(next) = result.after(old.latest_completion()) else { continue };
+                    result = next;
+                    result.unclocked = old.unclocked;
+                }
             }
+            if ended_at.is_none() {
+                result.unclocked = Some(test);
+            }
+            latest.insert(key, result);
         }
         latest
     }

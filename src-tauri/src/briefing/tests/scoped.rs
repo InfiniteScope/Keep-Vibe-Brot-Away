@@ -607,6 +607,121 @@ fn timed_turn(n: i64, runs: &[(i64, i32)]) -> WorkUnit {
 }
 
 #[test]
+fn an_unclocked_callback_does_not_erase_a_known_completion_inside_the_turn() {
+    for (code, status) in [(1, TestStatus::Failed), (0, TestStatus::Passed)] {
+        for first in [code, 1 - code] {
+            let u = timed_turn(1, &[(20, first), (0, code), (10, 1 - code)]);
+            let result = u.check_outcomes().into_values().next().unwrap();
+            assert_eq!(result.test.status, status);
+            assert_eq!(result.test.evidence, u.executions[1].event_id);
+            assert_eq!(result.ended_at, None);
+            for at in [20, 21] {
+                let later = timed_turn(1, &[(20, first), (0, code), (at, 1 - code)]);
+                assert_eq!(later.checks().next().unwrap().evidence, later.executions[2].event_id);
+            }
+        }
+    }
+}
+
+fn replay_after_unclocked_retry(code: i32) {
+    let failed = code == 1;
+    let runs = [(20, code), (30, code), (10, 1 - code)];
+    // Every way of partitioning these callbacks into turns. The second
+    // execution's start follows its end, so its own clock is unusable.
+    for boundaries in [&[1, 2, 3][..], &[1, 3], &[2, 3], &[3]] {
+        let mut begin = 0;
+        let mut units = vec![];
+        for &end in boundaries {
+            let mut u = timed_turn(end as i64, &runs[begin..end]);
+            if (begin..end).contains(&1) {
+                u.executions[1 - begin].started_at = WHEN + 31;
+            }
+            units.push(u);
+            begin = end;
+        }
+        let mut s = snap(units);
+        for cut in 0..=boundaries.len() {
+            let state = s.unresolved();
+            assert_eq!(!state.groups.is_empty(), failed, "turns {boundaries:?}, cut {cut}");
+            assert_eq!(state.passed.is_empty(), failed);
+            assert_eq!(pending_xml(&s).contains("待确认"), failed);
+            if failed {
+                assert!(state.groups[0].open[0].ended_at.is_none());
+                assert!(s.rechecked().is_empty());
+            } else {
+                assert!(state.passed[0].ended_at.is_none());
+            }
+            for at in [20, 21] {
+                let mut after = s.clone();
+                after.work_units.push(timed_turn(4, &[(at, 1 - code)]));
+                assert_eq!(after.unresolved().groups.is_empty(), failed);
+            }
+            if !s.work_units.is_empty() {
+                s.project.retire(&s.work_units.remove(0));
+                s = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+                assert!(s.project.valid(KEY));
+            }
+        }
+    }
+}
+
+#[test]
+fn unclocked_failure_cannot_let_a_stale_pass_clear_the_alert() {
+    replay_after_unclocked_retry(1);
+}
+
+#[test]
+fn unclocked_success_cannot_let_a_stale_failure_reopen_the_alert() {
+    replay_after_unclocked_retry(0);
+}
+
+#[test]
+fn a_new_unclocked_result_still_counts_when_a_late_callback_shares_its_turn() {
+    for code in [1, 0] {
+        let mut s = snap(vec![timed_turn(1, &[(20, 1 - code)]), timed_turn(2, &[(0, code), (10, 1 - code)])]);
+        let id = s.work_units[1].id.clone();
+        for cut in 0..=2 {
+            assert_eq!(s.unresolved().groups.is_empty(), code == 0);
+            assert_eq!(pending_xml(&s).contains("待确认"), code == 1, "code {code}, cut {cut}");
+            if cut < 2 {
+                let items = model::rebuild(&s, &[], None);
+                let item = items.iter().find(|i| i.source_refs.first() == Some(&id)).unwrap();
+                assert_eq!(item.verification, if code == 1 { Verification::Failed } else { Verification::Passed });
+                assert_eq!(item.pending(), code == 1);
+                s.project.retire(&s.work_units.remove(0));
+            }
+        }
+    }
+}
+
+#[test]
+fn retained_completion_is_optional_and_cannot_be_a_second_or_future_clock() {
+    for (code, path) in [(1, "/groups/0/open/0"), (0, "/passed/0")] {
+        let mut s = snap(vec![]);
+        s.project.retire(&timed_turn(1, &[(20, code)]));
+        let second = timed_turn(2, &[(0, code)]);
+        s.project.retire(&second);
+        let mut raw = serde_json::to_value(&s.project.checks).unwrap();
+        let callback = raw.pointer(path).unwrap();
+        assert_eq!(callback["priorEnd"], WHEN + 20);
+        assert!(callback.get("endedAt").is_none());
+        for (field, time) in [("priorEnd", 0), ("priorEnd", second.end_at + 1), ("endedAt", WHEN + 30)] {
+            let mut bad = raw.clone();
+            bad.pointer_mut(path).unwrap()[field] = time.into();
+            s.project.checks = serde_json::from_value(bad).unwrap();
+            assert!(!s.project.valid(KEY));
+        }
+        // Older records did not remember the comparable execution. Neither
+        // the turn boundary nor the current time can stand in for it.
+        raw.pointer_mut(path).unwrap().as_object_mut().unwrap().remove("priorEnd");
+        s.project.checks = serde_json::from_value(raw).unwrap();
+        assert!(s.project.valid(KEY));
+        s.work_units.push(timed_turn(3, &[(10, 1 - code)]));
+        assert_eq!(s.unresolved().groups.is_empty(), code == 1);
+    }
+}
+
+#[test]
 fn execution_completion_orders_a_turn_without_reordering_the_raw_evidence() {
     for (runs, expected, index) in [
         ([(20, 1), (10, 0)], TestStatus::Failed, 0),

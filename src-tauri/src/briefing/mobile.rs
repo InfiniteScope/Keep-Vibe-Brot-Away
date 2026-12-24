@@ -305,7 +305,7 @@ pub(super) fn build_for(project: &Project, snapshot: &CognitionSnapshot, items: 
     let history = &snapshot.project.checks;
     for p in &history.passed {
         let session = prior.entry((p.session.clone(), false)).or_default();
-        session.pending.passed.insert(p.key, p.ended_at);
+        session.pending.passed.insert(p.key, p.latest_completion());
         when!(p.rechecked => session.cleared.insert(p.key));
     }
     for g in history.groups.iter().filter(|g| !history.digests.contains_key(&g.session)) {
