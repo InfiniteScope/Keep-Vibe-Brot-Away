@@ -1,9 +1,16 @@
 // Run after npm run build, with Playwright available to Node. The browser
 // only sees the local build and this fake IPC transport, never real settings.
-const { test } = require("node:test");
+const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const { chromium } = require("playwright");
+
+// Reuse only the process. Each view owns a separate browser context.
+let browser;
+before(async () => {
+  browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });
+});
+after(async () => browser?.close());
 
 async function capture(page, scheme, name) {
   const out = process.env.KVBA_UI_EVIDENCE;
@@ -90,9 +97,10 @@ function mockDesktop(label) {
   };
 }
 
-async function openView(browser, label, colorScheme, errors) {
+async function openView(t, label, colorScheme, errors) {
   const [width, height] = { "capsule-panel": [344, 452], settings: [460, 600], "capsule-dot": [48, 48] }[label];
   const page = await browser.newPage({ viewport: { width, height }, locale: "zh-CN", colorScheme });
+  t.after(() => page.close());
   if (process.env.KVBA_UI_EVIDENCE) await page.clock.setFixedTime(new Date("2026-12-18T05:03:00Z"));
   page.on("pageerror", e => errors.push(e.message));
   page.setDefaultTimeout(5000);
@@ -108,8 +116,8 @@ async function openView(browser, label, colorScheme, errors) {
 
 // The optional fixture is the exact Rust handoff response. Production assets
 // run in an isolated desktop with an intentionally different active project.
-async function handoffDesktop(browser, scheme, errors) {
-  const page = await openView(browser, "settings", scheme, errors);
+async function handoffDesktop(t, scheme, errors) {
+  const page = await openView(t, "settings", scheme, errors);
   await page.getByText("暂停提问").waitFor();
   const file = process.env.KVBA_TEST_HANDOFF;
   const payload = file ? JSON.parse(require("node:fs").readFileSync(file, "utf8")) : {
@@ -193,10 +201,8 @@ async function holdReply(page, command) {
 }
 
 test("接手快捷键等待项目列表时开始编辑，迟到的列表不能切走项目或丢弃草稿", async t => {
-  const browser = await chromium.launch({headless:true, channel:process.env.KVBA_BROWSER || undefined});
-  t.after(() => browser.close());
   const errors = [];
-  const { page, payload, other, click, calls } = await handoffDesktop(browser, "light", errors);
+  const { page, payload, other, click, calls } = await handoffDesktop(t, "light", errors);
   await page.evaluate(() => window.mock.launch());
   await page.locator(".handoff h2").first().waitFor();
   const release = await holdReply(page, "briefing_projects");
@@ -220,10 +226,8 @@ test("接手快捷键等待项目列表时开始编辑，迟到的列表不能�
 });
 
 test("接手页等待初次快照时收到 QQ 入口，读取结束后仍会打开", async t => {
-  const browser = await chromium.launch({headless:true, channel:process.env.KVBA_BROWSER || undefined});
-  t.after(() => browser.close());
   const errors = [];
-  const { page, calls } = await handoffDesktop(browser, "dark", errors);
+  const { page, calls } = await handoffDesktop(t, "dark", errors);
   const release = await holdReply(page, "project_handoff");
   await page.evaluate(() => window.mock.launch());
   await page.waitForFunction(() => !!window.mock.releaseReply);
@@ -236,11 +240,9 @@ test("接手页等待初次快照时收到 QQ 入口，读取结束后仍会打�
 });
 
 test("接手入口从胶囊直达已接入项目，重复打开保留草稿，确认只提交正在阅读的版本", async t => {
-  const browser = await chromium.launch({headless:true,channel:process.env.KVBA_BROWSER || undefined});
-  t.after(() => browser.close());
   const errors = [];
-  const { page, click, payload, other, calls, check } = await handoffDesktop(browser, "light", errors);
-  const panel = await openView(browser, "capsule-panel", "light", errors);
+  const { page, click, payload, other, calls, check } = await handoffDesktop(t, "light", errors);
+  const panel = await openView(t, "capsule-panel", "light", errors);
   await panel.exposeFunction("showSettings", section => page.evaluate(name => window.mock.fire("settings:" + name), section));
   await panel.evaluate(() => {
     const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
@@ -296,10 +298,8 @@ test("接手入口从胶囊直达已接入项目，重复打开保留草稿，�
 });
 
 test("接手页按需读取渠道，窄屏切换项目和 QQ 入口，处理中不遗漏再次打开", async t => {
-  const browser = await chromium.launch({headless:true,channel:process.env.KVBA_BROWSER || undefined});
-  t.after(() => browser.close());
   const errors = [];
-  const { page, click, payload, other, calls, check } = await handoffDesktop(browser,"dark",errors);
+  const { page, click, payload, other, calls, check } = await handoffDesktop(t,"dark",errors);
   await page.setViewportSize({width:320,height:600});
   await page.getByRole("tab",{name:"项目简报"}).click();
   const heading = () => page.locator(".handoff h2").first().waitFor();
@@ -358,10 +358,8 @@ test("接手页按需读取渠道，窄屏切换项目和 QQ 入口，处理中�
 
 for (const scheme of ["light", "dark"]) {
   test("主会话名称、项目变更卡、阅读与独立练习 · " + scheme, async t => {
-    const browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });
-    t.after(() => browser.close());
     const errors = [];
-    const panel = await openView(browser, "capsule-panel", scheme, errors);
+    const panel = await openView(t, "capsule-panel", scheme, errors);
     const click = name => panel.getByRole("button", { name, exact: true }).click();
     await panel.getByText("2 个会话进行中").waitFor();
     await panel.getByText("队列 0/3").waitFor();
@@ -482,7 +480,7 @@ for (const scheme of ["light", "dark"]) {
     await click("返回队列");
     assert.equal(await panel.evaluate(() => window.mock.writes.length), 1);
 
-    const settings = await openView(browser, "settings", scheme, errors);
+    const settings = await openView(t, "settings", scheme, errors);
     await settings.getByLabel("显示这些项目的文件夹名").check();
     await settings.getByText("OtherApp", { exact: true }).waitFor();
     await capture(settings, scheme, "settings");
@@ -505,7 +503,7 @@ for (const scheme of ["light", "dark"]) {
     await action("返回阅读");
     assert.equal(await settings.getByRole("button", { name: "学习", exact: true }).count(), 0);
     assert.equal(await settings.evaluate(() => window.mock.writes.some(([cmd]) => cmd === "briefing_apply")), false);
-    const dot = await openView(browser, "capsule-dot", scheme, errors);
+    const dot = await openView(t, "capsule-dot", scheme, errors);
     await dot.locator(".kvba-dot.live").waitFor();
     await capture(dot, scheme, "dot");
     assert.match(await dot.locator(".kvba-dot").getAttribute("title"), /2 个会话进行中/);
@@ -513,10 +511,8 @@ for (const scheme of ["light", "dark"]) {
   });
 
   test("多项变化目录、长标题跳转、依据重置与单项无目录 · " + scheme, async t => {
-    const browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });
-    t.after(() => browser.close());
     const errors = [];
-    const panel = await openView(browser, "capsule-panel", scheme, errors);
+    const panel = await openView(t, "capsule-panel", scheme, errors);
     const click = name => panel.getByRole("button", { name, exact: true }).click();
     const longTitle = "一个很长的项目变更标题用来验证窄面板目录不溢出且可直达跳转-".repeat(3);
 
@@ -661,10 +657,8 @@ for (const scheme of ["light", "dark"]) {
 }
 
 test("QQ 配对期间窗口失焦，迟来的配对码保持遮挡", async t => {
-  const browser = await chromium.launch({headless:true, channel:process.env.KVBA_BROWSER || undefined});
-  t.after(() => browser.close());
   const errors = [];
-  const page = await openView(browser, "settings", "light", errors);
+  const page = await openView(t, "settings", "light", errors);
   await page.getByText("暂停提问").waitFor();
   await page.evaluate(() => {
     const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
@@ -687,10 +681,8 @@ test("QQ 配对期间窗口失焦，迟来的配对码保持遮挡", async t => 
 
 for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
   test("手机订阅预览、授权、失焦遮罩、撤销与状态 · " + scheme, async t => {
-    const browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });
-    t.after(() => browser.close());
     const errors = [];
-    const page = await openView(browser, "settings", scheme, errors);
+    const page = await openView(t, "settings", scheme, errors);
     await page.setViewportSize({width, height:600});
     const out = process.env.KVBA_UI_EVIDENCE;
     const dummy = out ? require(path.join(out, "dummy-qr.json")) : {text:"KVBA1:demo", path:"M0 0h1v1z", size:21};
@@ -841,10 +833,8 @@ for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
 }
 
 test("切换项目马上隐藏凭证，未确认的预览不会带到另一个项目", async t => {
-  const browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });
-  t.after(() => browser.close());
   const errors = [];
-  const page = await openView(browser, "settings", "light", errors);
+  const page = await openView(t, "settings", "light", errors);
   await page.evaluate(() => {
     const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
     window.mock.attempt = 0;
@@ -892,10 +882,8 @@ test("切换项目马上隐藏凭证，未确认的预览不会带到另一个�
 });
 
 test("关闭订阅只更新渠道状态，不会覆盖同一项目尚未确认的阅读设置", async t => {
-  const browser = await chromium.launch({headless:true,channel:process.env.KVBA_BROWSER || undefined});
-  t.after(() => browser.close());
   const errors = [];
-  const page = await openView(browser, "settings", "dark", errors);
+  const page = await openView(t, "settings", "dark", errors);
   await page.evaluate(() => {
     const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
     let rss = {path:"/feed", listening:true, credentials:[]};
@@ -920,10 +908,8 @@ test("关闭订阅只更新渠道状态，不会覆盖同一项目尚未确认�
 });
 
 test("从接手页回到设置时保留未保存的模型配置，托盘状态仍会更新", async t => {
-  const browser = await chromium.launch({headless:true, channel:process.env.KVBA_BROWSER || undefined});
-  t.after(() => browser.close());
   const errors = [];
-  const { page } = await handoffDesktop(browser, "light", errors);
+  const { page } = await handoffDesktop(t, "light", errors);
   await page.getByLabel("Provider").selectOption("anthropic");
   await page.getByLabel("模型名").fill("draft-model");
   await page.getByLabel("自定义 BaseURL").fill("https://example.invalid/api");
@@ -947,10 +933,8 @@ test("从接手页回到设置时保留未保存的模型配置，托盘状态�
 });
 
 test("保存只提交点击时的设置和密钥，等待期间输入的下一个草稿不会丢失", async t => {
-  const browser = await chromium.launch({headless:true, channel:process.env.KVBA_BROWSER || undefined});
-  t.after(() => browser.close());
   const errors = [];
-  const page = await openView(browser, "settings", "dark", errors);
+  const page = await openView(t, "settings", "dark", errors);
   const key = page.locator("input[type=password]"), model = page.getByLabel("模型名");
   await model.fill("submitted-model");
   await key.fill("first-fake-key");
@@ -979,10 +963,8 @@ test("保存只提交点击时的设置和密钥，等待期间输入的下一�
 });
 
 test("常驻窗口处理乱序回包、保存失败、切换筛选后恢复更新和胶囊菜单", async t => {
-  const browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });
-  t.after(() => browser.close());
   const errors = [];
-  const panel = await openView(browser, "capsule-panel", "light", errors);
+  const panel = await openView(t, "capsule-panel", "light", errors);
   await panel.getByText("队列 0/3").waitFor();
   await panel.evaluate(async () => {
     const { mock, __TAURI_INTERNALS__: bridge } = window, prior = bridge.invoke;
@@ -1005,7 +987,7 @@ test("常驻窗口处理乱序回包、保存失败、切换筛选后恢复更�
     ["queue_answer", {cardId:"sample", answer:"保留"}], ["queue_dismiss", {cardId:"sample"}],
   ]);
 
-  const dot = await openView(browser, "capsule-dot", "dark", errors);
+  const dot = await openView(t, "capsule-dot", "dark", errors);
   await dot.evaluate(() => {
     const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
     bridge.invoke = async (cmd, args) => {
@@ -1025,7 +1007,7 @@ test("常驻窗口处理乱序回包、保存失败、切换筛选后恢复更�
     ["tip","settings","hide","Separator","quit"],"practice","settings_open","capsule_hide","quit_app","plugin:menu|popup",
   ]);
 
-  const page = await openView(browser, "settings", "light", errors);
+  const page = await openView(t, "settings", "light", errors);
   await page.getByText("暂停提问").waitFor();
   await page.evaluate(() => {
     const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
@@ -1072,10 +1054,8 @@ test("常驻窗口处理乱序回包、保存失败、切换筛选后恢复更�
 
 for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
   test("QQ 好友配对、项目确认、试读与解绑 · " + scheme, async t => {
-    const browser = await chromium.launch({ headless: true, channel: process.env.KVBA_BROWSER || undefined });
-    t.after(() => browser.close());
     const errors = [];
-    const page = await openView(browser, "settings", scheme, errors);
+    const page = await openView(t, "settings", scheme, errors);
     await page.setViewportSize({ width, height: 600 });
     await page.evaluate(() => {
       const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
