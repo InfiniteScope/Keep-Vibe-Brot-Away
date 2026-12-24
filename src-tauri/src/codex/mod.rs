@@ -4,6 +4,8 @@ use crate::prelude::*;
 use kvba_codex_local::Phase;
 pub(crate) use kvba_codex_local::{Activity, EMITTER, same_root};
 
+pub(crate) mod leave;
+
 /// An in-flight observation of A cannot be applied after A → B → A,
 /// even if the user changes projects within a single polling interval.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -19,6 +21,7 @@ fn apply_settings(core: &mut Core, settings: Settings) {
         }
         core.connection = Connection { generation: core.connection.generation.wrapping_add(1), since_ms: Utc::now().timestamp_millis() };
         core.codex_pending = 0;
+        core.codex_leave.revoke();
     }
     core.settings = settings;
     core.codex = Activity::default();
@@ -80,25 +83,6 @@ pub(crate) fn validate_project(project: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-#[tauri::command]
-pub(crate) fn codex_set_project(
-    window: tauri::WebviewWindow, state: App<'_>, project: Option<String>, show_all: Option<bool>, show_names: Option<bool>,
-) -> Result<(), &'static str> {
-    reject_if!(window.label() != "settings", "请在设置窗口中管理 Codex 接入。");
-    let project = project.map(|p| repository_root(p.trim())).transpose()?;
-    let mut core = state.core.lock();
-    let mut settings = core.settings.clone();
-    settings.codex_all_sessions = project.is_some() && show_all.unwrap_or(false);
-    settings.codex_show_names = settings.codex_all_sessions && show_names.unwrap_or(false);
-    settings.codex_project = project;
-    crate::settings::save_profile(&state, &settings).map_err(|_| "无法保存接入设置。")?;
-    apply_settings(&mut core, settings);
-    drop(core);
-    crate::briefing::recover(&state);
-    emit(&state.app, "activity:changed", &());
-    Ok(())
-}
-
 fn sessions_path() -> Option<PathBuf> {
     let custom = std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty());
     let home = custom.map(PathBuf::from).or_else(|| std::env::home_dir().map(|dir| dir.join(".codex")))?;
@@ -132,7 +116,7 @@ struct Batch<'a> {
 
 impl Batch<'_> {
     fn current(&self, core: &Core) -> bool {
-        core.connection == self.connection && core.settings.codex_project.as_deref() == Some(self.project)
+        !core.codex_leave.exiting && core.connection == self.connection && core.settings.codex_project.as_deref() == Some(self.project)
     }
 }
 
@@ -250,6 +234,7 @@ fn deliver(state: &Arc<AppState>, mut batch: Batch<'_>) -> Vec<NormalizedEvent> 
     let waiting = if attempted { pending.len() } else { batch.waiting };
     let count_changed = core.codex_pending != waiting;
     core.codex_pending = waiting;
+    let prompt_changed = core.codex_leave.finish_batch(waiting);
     if waiting > 0 {
         batch.activity = Activity { phase: Phase::Unavailable, ..Default::default() };
     } else if batch.waiting > 0 {
@@ -271,13 +256,22 @@ fn deliver(state: &Arc<AppState>, mut batch: Batch<'_>) -> Vec<NormalizedEvent> 
         core.codex = batch.activity;
     }
     drop(core);
+    if prompt_changed {
+        leave::changed(&state.app);
+    }
     when!(changed || count_changed => emit(&state.app, "activity:changed", &()));
     pending
 }
 
 fn tick(state: &Arc<AppState>, last: Option<Observer>) -> Option<Observer> {
+    // Cover cursor advancement as well as the gap between two event writes.
+    // This thread is spawned with spawn_blocking, never the native event loop.
+    let _poll = state.codex_poll.blocking_lock();
     let (project, all, names, connection) = {
         let core = state.core.lock();
+        if core.codex_leave.exiting {
+            return None;
+        }
         let s = &core.settings;
         (s.codex_project.clone()?, s.codex_all_sessions, s.codex_show_names, core.connection)
     };
@@ -289,12 +283,13 @@ fn tick(state: &Arc<AppState>, last: Option<Observer>) -> Option<Observer> {
 }
 
 pub(crate) fn start(state: Arc<AppState>) {
+    let retry = state.core.lock().codex_leave.retry.clone();
     let state = Arc::downgrade(&state);
     spawn(async move {
         let mut observer = None;
         while let Some(state) = state.upgrade() {
             observer = spawn_blocking(move || tick(&state, observer)).await.ok().flatten();
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), retry.notified()).await;
         }
     });
 }

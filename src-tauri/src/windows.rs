@@ -129,7 +129,10 @@ pub fn setup(app: &AppHandle) {
                 match label {
                     PANEL => close(&app),
                     DOT => set_hidden(&app, true),
-                    _ => hide(&app, label),
+                    _ => {
+                        crate::codex::leave::cancel(&app);
+                        hide(&app, label);
+                    }
                 }
             }
             WindowEvent::Moved(p) if label == PANEL => {
@@ -170,6 +173,7 @@ window_commands! {
     capsule_show(app) => set_hidden(&app, false);
     settings_open(app, section: Option<String>) => {
         let Some(w) = app.get_webview_window("settings") else {return};
+        let _ = w.unminimize();
         let _ = w.center();
         let _ = w.show();
         let _ = w.set_focus();

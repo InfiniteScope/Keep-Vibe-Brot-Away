@@ -27,14 +27,27 @@ const mode = ref<CapsuleState>("idle");
 const page = ref<"queue" | "practice" | "changes">("queue");
 const expanded = ref(false);
 const [working, perform] = useAction(showToast);
-const customOpen = ref(false), customText = ref("");
 const shownCards = computed(() => cards.value.slice(0, MAX_PENDING));
 const showActivity = computed(() => shownCards.value.length && stats.value?.codexProject);
 const currentInsight = computed(() => currentCard.value?.insight ?? null);
 const asking = computed(() => currentCard.value?.type === "awareness" && !currentInsight.value);
 
-function clearAnswer() { customText.value = ""; customOpen.value = false; }
-watch(() => currentCard.value?.id, clearAnswer);
+// Keep drafts only for live cards. Reordering, refreshing or hiding the panel
+// must not replace the object captured by an in-flight submission.
+type Draft = { projectPath: string; createdAt: number; open: boolean; text: string; saving: boolean };
+const drafts = ref(new Map<string, Draft>());
+const draft = computed(() => currentCard.value && drafts.value.get(currentCard.value.id));
+watch(cards, queue => {
+  const live = new Map<string, Draft>();
+  for (const { id, projectPath, createdAt, status, review } of queue) {
+    if (review || status !== "pending") continue;
+    const old = drafts.value.get(id);
+    live.set(id, old && old.projectPath === projectPath && old.createdAt === createdAt
+      ? old : { projectPath, createdAt, open: false, text: "", saving: false });
+  }
+  drafts.value = live;
+}, { flush: "sync" });
+function clearAnswer(target: Draft) { target.text = ""; target.open = false; }
 watch(() => stats.value?.codexProject, (next, old) => {
   if (old !== undefined && next !== undefined && mode.value !== "idle") showQueue();
 });
@@ -54,10 +67,15 @@ async function inspectActivity() {
 const act = perform(async (action: (id: string) => Promise<unknown>) => {
   const id = currentCard.value?.id;
   if (!id) return;
+  const origin = draft.value;
+  if (origin) origin.saving = true;
   try {
     await action(id);
-    if (id === currentCard.value?.id) clearAnswer();
-  } finally { await refresh(); }
+    if (origin) clearAnswer(origin);
+  } finally {
+    await refresh();
+    if (origin) origin.saving = false;
+  }
 });
 
 const answer = (text: string) => act(async id => {
@@ -66,7 +84,7 @@ const answer = (text: string) => act(async id => {
 });
 
 function submitCustom() {
-  const text = customText.value.trim();
+  const text = draft.value?.text.trim();
   if (text) return answer(asking.value ? text : `自定义: ${text}`);
 }
 
@@ -111,7 +129,7 @@ useFocus(focused => {
 
 useEvent<{ mode: string; cardId?: string | null }>("panel:show", async ({ mode: next, cardId }) => {
   const request = ++navigation;
-  const editing = mode.value === "active" && (customOpen.value || customText.value || document.activeElement instanceof HTMLTextAreaElement);
+  const editing = mode.value === "active" && (draft.value?.open || draft.value?.text || document.activeElement instanceof HTMLTextAreaElement);
   if (next === "active" && (page.value !== "queue" || editing || working.value)) {
     await Promise.all([refresh(), refreshActivity()]);
     return;
@@ -141,7 +159,7 @@ useEvent<{ mode: string; cardId?: string | null }>("panel:show", async ({ mode: 
         <span class="queue-info">{{ queueFailed ? "队列未更新" : `队列 ${cards.length}/${MAX_PENDING}` }}</span>
       </div>
       <div class="head-actions line">
-        <button v-if="page !== 'practice' && (stats?.codexProject || stats?.activeProject)" class="text pressable handoff-link" title="查看当前能力、上次确认后的变化和待复查项" :disabled="working" @click="openHandoff">接手</button>
+        <button v-if="page !== 'practice' && (stats?.codexProject || stats?.activeProject)" class="text pressable handoff-link" title="查看已接入项目的简报，不中断运行中的会话" :disabled="working" @click="openHandoff">接手</button>
         <button v-if="page !== 'practice' && stats?.codexProject" class="text pressable head-tip" title="查看当前工作区和最近提交的差异" :disabled="working || (loading && page === 'changes')" @click="showChanges">
           {{ page === 'changes' ? "刷新" : "看变化" }}
         </button>
@@ -200,25 +218,26 @@ useEvent<{ mode: string; cardId?: string | null }>("panel:show", async ({ mode: 
       <div class="card-note" v-if="currentCard.status === 'stale'">该卡引用的文件被再次修改,已标记为过时。</div>
 
       <!-- 操作区 -->
-      <div class="actions flow gap">
-        <template v-if="!customOpen && !asking">
+      <div v-if="draft" class="actions flow gap">
+        <p class="answer-note">提交后可在「设置 → 历史」查看答复。</p>
+        <template v-if="!draft.open && !asking">
           <button class="primary" :disabled="working" @click="answer('满意')">满意</button>
           <button class="tonal" :disabled="working" @click="answer('不满意')">不满意</button>
-          <button class="outlined" :disabled="working" @click="customOpen = true">自定义…</button>
+          <button class="outlined" :disabled="draft.saving" @click="draft.open = true">自定义…</button>
         </template>
         <template v-else>
-          <textarea v-model="customText" class="custom-input" rows="2" maxlength="120"
+          <textarea v-model="draft.text" :readonly="draft.saving" class="custom-input" rows="2" maxlength="120"
             :placeholder="asking ? (currentCard.theme === 'framework-unknown' ? '例如 Vue 3 或 Spring Boot' : '在这里输入你的回答') : '写下你的判断或补充…'"
             :aria-label="asking ? '你的回答' : '自定义反馈'" @keydown.ctrl.enter="submitCustom" />
           <div class="flow push tight">
-            <button v-if="!asking" class="text" @click="customOpen = false">取消</button>
-              <button class="primary" :disabled="working || !customText.trim()" @click="submitCustom">{{ asking ? "提交回答" : "提交" }}</button>
+            <button v-if="!asking" class="text" :disabled="draft.saving" @click="clearAnswer(draft)">取消</button>
+            <button class="primary" :disabled="working || !draft.text.trim()" @click="submitCustom">{{ asking ? "提交回答" : "提交" }}</button>
           </div>
         </template>
       </div>
       <footer class="line compact">
-        <button class="text foot-btn" @click="act(api.queueDismiss)">{{ asking ? "不确定，跳过" : "跳过" }}</button>
-        <button class="text foot-btn" @click="act(api.queueMuteTheme)">不再问这类</button>
+        <button v-if="draft" class="text foot-btn" :disabled="working" @click="act(api.queueDismiss)">{{ asking ? "不确定，跳过" : "跳过" }}</button>
+        <button v-if="draft" class="text foot-btn" :disabled="working" @click="act(api.queueMuteTheme)">暂停此类 1 小时</button>
         <div class="switch line push tight">
           <button v-if="cards.length > 1" class="chev" aria-label="上一张" @click="go(-1)">
             <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
@@ -315,11 +334,12 @@ useEvent<{ mode: string; cardId?: string | null }>("panel:show", async ({ mode: 
 .evidence-row code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .evidence-row span, .confidence { color: var(--subtle); }
 .actions { margin-top: auto; flex-wrap: wrap; }
+.answer-note { width: 100%; font-size: var(--fs-sm); color: var(--subtle); }
 .custom-input {
   flex: 1 0 100%; min-width: 0; min-height: 44px; border: 1px solid var(--outline); border-radius: var(--r-xs); padding: 8px;
   font-family: var(--font); background: var(--surface); color: var(--ink); resize: none;
 }
-.foot-btn { height: 30px; }
+.foot-btn { height: 30px; padding: 0 6px; white-space: nowrap; }
 .chev {
   width: 26px; height: 26px; border-radius: 50%; font-size: 16px; line-height: 1;
   transition: transform var(--dur-1) var(--ease-out), background-color var(--dur-2) ease;

@@ -21,8 +21,11 @@ const rows = computed(() => {
   <ul v-if="rows.length" class="sessions" aria-label="Codex 主会话">
     <li v-for="(s, i) in rows" :key="i" :class="s.phase">
       <div class="session grow">
-        <strong><span :title="s.name">{{ s.name }}</span><span v-if="s.number"> · {{ s.number }}</span></strong>
-        <small><template v-if="!s.linked && s.projectName">仅状态 · </template>{{ clock.format(s.startedAt * 1000) }} 开始 · {{ timeAgo(s.lastActivityAt, now) }}{{ s.phase === "ended" ? "结束" : s.phase === "interrupted" ? "中断" : "更新" }}</small>
+        <strong>
+          <span :title="s.name">{{ s.name }}</span><span v-if="s.number"> · {{ s.number }}</span>
+          <span class="session-scope" :class="{ linked: s.linked }">{{ s.linked ? "当前仓库" : "仅状态" }}</span>
+        </strong>
+        <small>{{ clock.format(s.startedAt * 1000) }} 开始 · {{ timeAgo(s.lastActivityAt, now) }}{{ s.phase === "ended" ? "结束" : s.phase === "interrupted" ? "中断" : "更新" }}</small>
       </div>
       <span class="phase tight">{{ labels[s.phase] }}</span>
     </li>
@@ -44,8 +47,10 @@ li, strong, .phase { display: flex; }
 .recent summary:hover { color: var(--secondary); }
 li { align-items: center; gap: 8px; padding: 9px 2px; }
 li + li { border-top: 1px solid var(--divider); }
-strong { white-space: nowrap; font-size: var(--fs-md); font-weight: 600; }
+strong { align-items: baseline; white-space: nowrap; font-size: var(--fs-md); font-weight: 600; }
 strong span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.session-scope { flex: none; margin-left: 7px; font-size: var(--fs-sm); color: var(--subtle); font-weight: 500; }
+.session-scope.linked { color: var(--secondary); }
 small, .phase { color: var(--subtle); font-size: var(--fs-sm); }
 small { display: block; margin-top: 2px; }
 .phase { align-items: center; white-space: nowrap; }

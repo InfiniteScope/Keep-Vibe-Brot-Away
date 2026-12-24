@@ -13,6 +13,7 @@ records! {view derive(Clone,Debug)
     }
     pub(super) struct Pass {
         pub id:String, pub label:String, pub at:i64, pub detail:String, pub stale:bool,
+        pub scope:String, pub limit:&'static str,
     }
 }
 
@@ -90,6 +91,8 @@ impl store::CognitionSnapshot {
                     at: p.at,
                     stale,
                     detail: format!("{scope}。{head}。{limit}{status}"),
+                    scope,
+                    limit,
                 }
             })
             .collect()

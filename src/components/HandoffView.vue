@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from "vue";
-import { handoff, isWorkflow, when, type Destination, type Decision, type DecisionInput, type Handoff, type Period } from "../lib/handoff";
+import { groupPasses, handoff, isWorkflow, when, type Destination, type Decision, type DecisionInput, type Handoff, type Period } from "../lib/handoff";
 import Capabilities from "./handoff/Capabilities.vue";
+import CheckOverview from "./handoff/CheckOverview.vue";
 import Citations from "./handoff/Citations.vue";
 import DecisionEditor from "./handoff/DecisionEditor.vue";
 import DecisionLog from "./handoff/DecisionLog.vue";
@@ -17,6 +18,8 @@ const labels = { added: "新增", removed: "移除", changed: "变化", resolved
 const draft = shallowRef<DecisionInput>();
 const error = ref(""), feedback = ref("");
 const changes = ref<HTMLElement>(), checks = ref<HTMLElement>(), abilities = ref<HTMLElement>();
+const review = ref<InstanceType<typeof ReviewChecks>>();
+const groups = computed(() => data.value ? groupPasses(data.value) : []);
 const relationships = ref<InstanceType<typeof RelationshipReader>>();
 const coverage = ref<HTMLDetailsElement>(), decisions = ref<HTMLElement>(), history = ref<HTMLDetailsElement>();
 const workflows = computed(() => data.value?.capabilities.filter(cap => isWorkflow(cap) && !cap.facets.conflict) ?? []);
@@ -97,8 +100,8 @@ async function request(task: Request, selected = period.value, entry?: DecisionI
       feedback.value = "记录已保存在本机。";
     } else if (task === "acknowledge" && shown) {
       feedback.value = fresh.version > shown.version
-        ? "已确认第 " + shown.version + " 版。阅读期间有新变化，请继续核对。"
-        : "已更新阅读位置，未决事项继续保留。";
+        ? "已将第 " + shown.version + " 版标为已读。阅读期间有新变化，请继续核对。"
+        : "已更新阅读位置，检查结果和未决事项保持不变。";
     }
   } catch (e) {
     if (ticket === generation) error.value = String(e) || "读取项目失败。请检查本机记录。";
@@ -154,13 +157,14 @@ function jump(target?: HTMLElement) {
             </div>
             <div class="reading-meta reading-options">
               <time v-if="data.updatedAt">{{ when(data.updatedAt) }} 更新</time>
-              <code v-if="data.head" :title="data.head">{{ data.head.slice(0, 8) }}</code>
+              <span v-if="data.head">Git 提交 <code :title="data.head">{{ data.head.slice(0, 8) }}</code></span>
               <span v-if="data.dirty" class="caution">有未提交改动</span>
               <span v-if="!data.linked">仅本机记录</span>
             </div>
           </header>
           <p v-if="!data.saved" class="warning" role="alert">当前结果仅本次可见。请刷新并确认保存成功后再记录决策或阅读位置。</p>
           <p v-if="!current" class="caution reading-note">以下是上次保存的内容。尚未核对当前仓库。</p>
+          <CheckOverview :data="data" :groups="groups" @reveal="review?.reveal($event)" />
           <SemanticBrief :data="data" :disabled="disabled">
             <p v-if="data.purpose" class="purpose">{{ intro }}<button v-if="longPurpose" :aria-expanded="expanded"
               class="reading-link inline-evidence" @click="expanded = !expanded">{{ expanded ? "收起说明" : "完整说明" }}</button></p>
@@ -171,22 +175,18 @@ function jump(target?: HTMLElement) {
               </button>
             </p>
             <RelationshipReader ref="relationships" :data="data" :current="!!current" :disabled="disabled" @record="edit('decision')" />
-            <p v-if="data.reading?.net" class="reading-point">
-              <b>{{ period === "month" ? "这段时间" : "确认后" }}</b>{{ data.reading.net }}
-            </p>
-            <p v-else-if="data.reading?.recent" class="reading-point">
-              <b>最近工作</b>{{ data.reading.recent }}
-              <button v-if="data.history?.groups.length" class="reading-link inline-evidence" @click="openTarget('history')">
-                {{ whyInSummary && why?.source === "commit" ? "理由见 " + why.commit.slice(0, 8) : "查提交" }}
-              </button>
-            </p>
             <template #priority="{ interpreted }">
               <section v-if="!interpreted || outstanding || data.reading?.disputed || data.reading?.target === 'decisions'" class="next-step">
                 <div class="reading-row">
                   <h3>{{ outstanding ? "先处理" : "下一步" }}</h3>
-                  <span v-if="data.reading && current" class="reading-meta">
-                    {{ data.reading.checks ? "本版有 " + data.reading.checks + " 条通过记录" : "本版暂无检查通过记录" }}
-                  </span>
+                  <span v-if="data.reading && current && !data.passed.length" class="reading-meta">暂无检查通过记录</span>
+                  <div class="reading-options">
+                    <button v-if="outstanding" class="reading-link" @click="jump(checks)">{{ outstanding }} 项待确认</button>
+                    <button v-else-if="data.reading && data.reading.target !== 'changes'" class="reading-link" @click="openTarget(data.reading.target)">
+                      {{ actions[data.reading.target] }}
+                    </button>
+                    <button v-if="data.changes.length" class="reading-link" @click="jump(changes)">查看 {{ data.changes.length }} 项变化</button>
+                  </div>
                 </div>
                 <template v-if="example">
                   <p>对照一条「{{ example.name }}」的实际记录</p>
@@ -196,17 +196,15 @@ function jump(target?: HTMLElement) {
                   </dl>
                 </template>
                 <p v-else>{{ data.next }}</p>
-                <div class="reading-options">
-                  <button v-if="outstanding" class="reading-link" @click="jump(checks)">{{ outstanding }} 项待确认</button>
-                  <button v-else-if="data.reading && data.reading.target !== 'changes'" class="reading-link" @click="openTarget(data.reading.target)">
-                    {{ actions[data.reading.target] }}
-                  </button>
-                  <button v-if="data.changes.length" class="reading-link" @click="jump(changes)">查看 {{ data.changes.length }} 项变化</button>
-                </div>
               </section>
-              <p v-if="!interpreted && data.reading?.net && data.reading.recent" class="reading-point">
+              <p v-if="!interpreted && data.reading?.net" class="reading-point">
+                <b>{{ period === "month" ? "这段时间" : "上次已读后" }}</b>{{ data.reading.net }}
+              </p>
+              <p v-if="!interpreted && data.reading?.recent" class="reading-point">
                 <b>最近工作</b>{{ data.reading.recent }}
-                <button v-if="data.history?.groups.length" class="reading-link inline-evidence" @click="openTarget('history')">查提交</button>
+                <button v-if="data.history?.groups.length" class="reading-link inline-evidence" @click="openTarget('history')">
+                  {{ whyInSummary && why?.source === "commit" ? "理由见 " + why.commit.slice(0, 8) : "查提交" }}
+                </button>
               </p>
               <details v-if="why?.source === 'user'" class="reason" :key="why.id" :open="why.text.length + why.reason.length + why.cost.length < 106">
                 <summary>你的选择及理由</summary>
@@ -251,7 +249,7 @@ function jump(target?: HTMLElement) {
             <div class="reading-row">
               <h3>净变化</h3>
               <div role="group" aria-label="比较范围" class="period">
-                <button :aria-pressed="period === 'checkpoint'" :disabled="!!busy" @click="request('read', 'checkpoint')">上次确认后</button>
+                <button :aria-pressed="period === 'checkpoint'" :disabled="!!busy" @click="request('read', 'checkpoint')">上次已读后</button>
                 <button :aria-pressed="period === 'month'" :disabled="!!busy" @click="request('read', 'month')">近 30 天</button>
               </div>
             </div>
@@ -272,7 +270,7 @@ function jump(target?: HTMLElement) {
               @update="edit($event.kind, null, $event.capabilityId, $event)" @withdraw="edit('withdraw', null, null, $event)" />
           </div>
           <div ref="checks" tabindex="-1">
-            <ReviewChecks :data="data" :disabled="disabled" @accept="edit('accept', $event)" @link="edit('link', $event)" />
+            <ReviewChecks ref="review" :data="data" :groups="groups" :disabled="disabled" @accept="edit('accept', $event)" @link="edit('link', $event)" />
           </div>
         </div>
       </div>
@@ -284,14 +282,15 @@ function jump(target?: HTMLElement) {
             <button class="reading-link" :disabled="!!busy" @click="request('read')">刷新当前版本</button>
           </div>
           <p v-if="feedback" role="status">{{ feedback }}</p>
+          <p class="reading-meta">仅更新本机阅读位置，不代表批准，风险仍保留。</p>
           <div class="reading-row">
             <span class="reading-meta" v-if="data.acknowledgedAt">
-              上次确认<template v-if="data.acknowledgedVersion !== null">第 {{ data.acknowledgedVersion }} 版</template>
+              本机已读<template v-if="data.acknowledgedVersion !== null">至第 {{ data.acknowledgedVersion }} 版</template>
               <br /><time>{{ when(data.acknowledgedAt) }}</time>
             </span>
-            <span class="reading-meta" v-else>尚未确认阅读位置</span>
+            <span class="reading-meta" v-else>还没有已读版本</span>
             <button :class="acknowledged ? 'outlined' : 'primary'" :disabled="disabled || acknowledged" @click="request('acknowledge')">
-              {{ busy === "acknowledge" ? "确认中…" : acknowledged ? "第 " + data.version + " 版已确认" : "已了解第 " + data.version + " 版" }}
+              {{ busy === "acknowledge" ? "标记中…" : acknowledged ? "第 " + data.version + " 版已读" : "标记第 " + data.version + " 版已读" }}
             </button>
           </div>
         </div>

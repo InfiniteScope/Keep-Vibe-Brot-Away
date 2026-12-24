@@ -3,13 +3,17 @@ import { invoke } from "@tauri-apps/api/core";
 import type { BudgetInfo, Card, ChangeReview, DecisionEntry, EndpointInfo, Facts, PracticeSet, Settings, StatsInfo } from "./types";
 
 type SettingsPatch = Partial<Pick<Settings, "provider" | "baseUrl" | "model" | "dailyBudget" | "autostart" | "p0ReplaceQueue" | "paused">>;
+type LeavePrompt = { id: string; count: number; action: "exit" | "disconnect" | "switch" };
 const read = <T = void>(command: string) => () => invoke<T>(command);
 const cardAction = (command: string) => (cardId: string) => invoke<void>(command, { cardId });
 
 export const api = {
   settingsGet: read<Settings>("settings_get"),
   settingsPut: (patch: SettingsPatch) => invoke<void>("settings_put", { patch }),
-  codexSetProject: (project: string | null, showAll = false, showNames = false) => invoke<void>("codex_set_project", { project, showAll, showNames }),
+  codexSetProject: (project: string | null, showAll = false, showNames = false) => invoke<boolean>("codex_set_project", { project, showAll, showNames }),
+  codexLeavePrompt: read<LeavePrompt | null>("codex_leave_prompt"),
+  codexResolveLeave: (id: string, discard: boolean) => invoke<void>("codex_resolve_leave", { id, discard }),
+  codexRetry: read("codex_retry"),
   queueListen: read<Card[]>("queue_listen"),
   queueAnswer: (cardId: string, answer: string) => invoke<Card>("queue_answer", { cardId, answer }),
   queueMarkRead: cardAction("queue_mark_read"), queueDismiss: cardAction("queue_dismiss"),

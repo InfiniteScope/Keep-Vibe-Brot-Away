@@ -102,6 +102,7 @@ pub struct Core {
     pub projects: HashMap<String, ProjectLive>, pub active_project: Option<String>,
     pub(crate) codex: crate::codex::Activity, pub(crate) codex_pending: usize, pub capsule_state: String,
     pub(crate) connection: crate::codex::Connection,
+    pub(crate) codex_leave: crate::codex::leave::Guard,
     pub queue: VecDeque<Card>, pub history: Vec<Card>, pub last_card_at: Option<i64>,
     pub(crate) card_files: queue::CardFiles,
     pub cooldowns: CooldownMap, pub stats: Stats,
@@ -192,6 +193,9 @@ impl Core {
 /// 全局应用状态(Tauri manage 的是一份 Arc,供命令与 HTTP 任务共享)
 pub struct AppState {
     pub(crate) briefings: Arc<crate::briefing::Briefings>,
+    /// Serializes a complete adapter poll with departure decisions. Acquire
+    /// before core, never wait for it on the window event loop.
+    pub(crate) codex_poll: tokio::sync::Mutex<()>,
     pub core: Mutex<Core>,
     pub(crate) key_writer: Mutex<()>,
     pub(crate) settings_revision: Mutex<crate::settings::Revision>,
@@ -224,7 +228,19 @@ impl AppState {
         let briefings = Arc::new(crate::briefing::Briefings::with_lease(lease.clone()));
         let (app, core, endpoint) = (app.clone(), Mutex::new(core), Default::default());
         let settings_revision = Mutex::new(revision);
-        Ok(Arc::new(Self { app, data_dir, core, cognition_blocked, endpoint, briefings, lease, settings_revision, key_writer: Mutex::new(()) }))
+        let codex_poll = tokio::sync::Mutex::new(());
+        Ok(Arc::new(Self {
+            app,
+            data_dir,
+            core,
+            cognition_blocked,
+            endpoint,
+            briefings,
+            lease,
+            settings_revision,
+            key_writer: Mutex::new(()),
+            codex_poll,
+        }))
     }
 
     queries! { pub project_dir(&self, path: &str) -> PathBuf = self.data_dir.join("projects").join(project_key(path)); }

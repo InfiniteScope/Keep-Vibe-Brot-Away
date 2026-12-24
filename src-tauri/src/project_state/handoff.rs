@@ -87,14 +87,14 @@ impl store::CognitionSnapshot {
         };
         let Some(base) = prior else {
             let label = match period {
-                Period::Checkpoint => "尚未确认过版本。本次先看现状，确认后开始比较。",
+                Period::Checkpoint => "还没有已读版本。本次先看现状，标记已读后即可对比后续变化。",
                 Period::Month => "近 30 天缺少可比较的记录，本次只列现状。",
             };
             return Comparison { label: label.into(), base: None, complete: false };
         };
         if base.segment != t.segment {
             return Comparison {
-                label: "分支或提交历史不连续，本次只列现状。确认当前版本后重新开始比较。".into(),
+                label: "分支或提交历史不连续，本次只列现状。标记已读后，将从当前版本开始比较。".into(),
                 base: None,
                 complete: false,
             };

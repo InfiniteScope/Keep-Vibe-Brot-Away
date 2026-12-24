@@ -47,7 +47,7 @@ function mockDesktop() {
   };
   const report = {
     projectKey: "one", version: 12, saved: true, updatedAt: at, acknowledgedAt: at - 86400, acknowledgedVersion: 10,
-    name: "KVBA", purpose: "跟踪编程助手改了什么，哪些结果还待确认。", linked: true, head: "b4dca29a8378698b48ff2", dirty: true,
+    name: "KVBA", purpose: "跟踪编程助手改了什么，哪些结果还待确认。", linked: true, head: "b4dca29a8378698b48ff2", dirty: false,
     next: "改绑后，核对旧好友的排队请求和目录编号是否失效。",
     coverage: ["实际收件尚未验证。"], comparison: { label: "与第 10 版比较", since: at - 86400, complete: true },
     capabilities: [cap, { ...cap, id: "flow-qq-old", name: "手机简报", purpose: "手机可读取项目里的精选变化。", needsReview: false }],
@@ -58,7 +58,7 @@ function mockDesktop() {
     })),
     scenarios: [{question: "改绑后旧好友还能查详情吗？", fact: "每次访问都核对好友。", risk: "可能收到旧请求。", check: "重发旧编号。"}],
     decisions: [], pending: [{id: "f1", accepted: false, at, title: "npm 测试失败", detail: "原目录还没有通过记录。", next: "在相同目录复查。", evidence}],
-    passed: [{ id: "p1", at, label: "Rust 测试", detail: "仅本次执行通过。", stale: false }],
+    passed: [{ id: "p1", at, label: "Rust 测试", scope: "仓库根目录", limit: "仅本次执行通过。", detail: "仅本次执行通过。", stale: false }],
   };
   const two = { ...report, projectKey: "two", version: 2, name: "独立仓库", purpose: "", head: null, dirty: false, linked: false,
     coverage: [], next: "连接仓库后再确认。", acknowledgedVersion: null, acknowledgedAt: null,
@@ -143,10 +143,52 @@ async function fits(page) {
   assert.deepEqual(over, []);
 }
 
+function scopedChecks() {
+  const report = window.mock.report;
+  report.reading = { current: true, checks: 1, target: "checks", flow: null, rationale: null, recent: "", net: "新增待确认项".repeat(18) };
+  report.next = "npm 测试未通过。先定位第一处报错，区分用例失败和测试未能启动。修复后重跑原命令。";
+  report.pending[0].evidence = [
+    {kind: "workspace", label: "无关目录", path: "private/workspace", line: null},
+    {kind: "execution", label: "npm 测试 · 目录 …/web", path: "", line: null},
+  ];
+  Object.assign(report.passed[0], {
+    label: "npm 测试", scope: "目录 …/desktop", limit: "仅记录该命令成功退出，未核对用例范围。",
+    detail: "执行记录详见本地摘要。收口时的提交为 b4dca29a。",
+  });
+}
+
 for (const [width, scheme] of [[460, "light"], [320, "dark"]]) {
+  test("首屏区分跨目录的同名检查，键盘直达通过记录 · " + width + "px", async t => {
+    const page = await open(t, width, scheme, scopedChecks);
+    const summary = page.getByRole("group", {name: "检查范围"});
+    assert.equal(await summary.count(), 1, "首屏缺少检查范围");
+    assert.match(await summary.innerText(), /未通过.*npm 测试 · 目录 …\/web/s);
+    assert.doesNotMatch(await summary.innerText(), /无关目录|private|执行记录详见/);
+    assert.match(await summary.innerText(), /未核对用例范围/);
+    assert.match(await summary.innerText(), /目录和参数/);
+    const pass = summary.getByRole("button", {name: /1 条通过.*npm 测试.*目录 …\/desktop/});
+    assert.equal(await pass.count(), 1);
+    const box = await summary.boundingBox(), footer = await page.locator(".receipt").boundingBox();
+    assert.ok(box.y >= 106 && box.y + box.height <= footer.y, "首屏应完整看到失败与通过的范围");
+    await fits(page);
+    await capture(page, "scope-" + scheme);
+    await button(page, "刷新").focus();
+    await page.keyboard.press("Tab");
+    assert.ok(await pass.evaluate(el => el === document.activeElement));
+    await page.keyboard.press("Enter");
+    const detail = page.locator("details[open] > summary:focus");
+    assert.match(await detail.innerText(), /通过记录（1）/);
+    const visible = await page.getByText(/执行记录详见/).boundingBox();
+    assert.ok(visible.y >= 106 && visible.y + visible.height <= footer.y, "键盘打开后应能看到记录");
+    assert.equal((await last(page)).name, "project_handoff");
+    await capture(page, "scope-detail-" + scheme);
+  });
+
   test("接手页 · " + width + "px " + scheme + " · 证据与阅读位置", async t => {
     const page = await open(t, width, scheme);
-    await button(page, "已了解第 12 版").waitFor();
+    assert.match(await page.locator(".handoff header").first().innerText(), /Git 提交.*b4dca29a/s);
+    assert.match(await page.locator(".receipt").innerText(), /本机.*不代表批准.*风险/s);
+    await button(page, "标记第 12 版已读").waitFor();
     await capture(page, scheme);
     await fits(page);
     await page.locator(".citations summary").first().click();
@@ -156,7 +198,7 @@ for (const [width, scheme] of [[460, "light"], [320, "dark"]]) {
     await click(page, "近 30 天");
     await page.getByText("30 天记录不完整").waitFor();
     await capture(page, scheme + "-changes");
-    await click(page, "上次确认后");
+    await click(page, "上次已读后");
     await page.getByText("查看解释", {exact:true}).click();
     await page.getByText("重发旧编号。", {exact:false}).waitFor();
     await page.getByText("查看项目记录", {exact:false}).click();
@@ -167,14 +209,81 @@ for (const [width, scheme] of [[460, "light"], [320, "dark"]]) {
     await fits(page);
     assert.ok(await page.evaluate(() => window.mock.calls.every(c => c.name === "project_handoff")));
     await page.evaluate(() => window.mock.report.version++);
-    await click(page, "已了解第 12 版");
-    await button(page, "已了解第 13 版").waitFor();
+    await click(page, "标记第 12 版已读");
+    await button(page, "标记第 13 版已读").waitFor();
     assert.deepEqual(await last(page), { name:"acknowledge_handoff",args:{ projectKey:"one",period:"checkpoint",version:12 }});
-    await click(page, "已了解第 13 版");
-    assert.ok(await button(page, "第 13 版已确认").isDisabled());
+    await click(page, "标记第 13 版已读");
+    assert.ok(await button(page, "第 13 版已读").isDisabled());
+    assert.equal(await button(page, "接受当前风险").count(), 1);
+    assert.deepEqual(await page.evaluate(() => window.mock.report.decisions), []);
     await page.getByText("npm 测试失败", {exact:true}).waitFor();
   });
 }
+
+test("目录末段和检查名相同也不合并记录，换项目后清除展开的证据", async t => {
+  const page = await open(t, 320, "dark", scopedChecks);
+  await page.evaluate(() => {
+    const {report} = window.mock;
+    report.passed[0].scope = "目录 …/web";
+    report.passed.push({...report.passed[0], id: "p2"});
+    report.reading.checks = 2;
+    report.pending[0].evidence.push({...report.pending[0].evidence[1]});
+  });
+  await click(page, "刷新");
+  const summary = page.getByRole("group", {name: "检查范围"});
+  assert.match(await summary.innerText(), /2 条未通过.*web.*2 条通过.*web.*目录和参数/s);
+  await summary.getByRole("button", {name: /2 条通过/}).click();
+  assert.equal(await page.locator("details[open] article.reading-entry").count(), 2);
+  assert.equal(await button(page, "接受当前风险").count(), 1);
+  await page.evaluate(() => window.choose("two"));
+  await page.getByText("独立仓库", {exact:true}).waitFor();
+  assert.equal(await summary.count(), 0);
+  assert.equal(await page.locator("details[open]").count(), 0);
+  assert.doesNotMatch(await page.locator(".handoff").innerText(), /npm 测试|…\/web/);
+});
+
+test("编译、历史和已接受风险分开，缺失范围或当前仓库不可读不冒充本次通过", async t => {
+  const page = await open(t, 320, "dark", scopedChecks);
+  await page.evaluate(() => {
+    const {report} = window.mock;
+    report.pending[0].accepted = true;
+    report.next = "当前风险已有接受理由，检查结果仍按实际执行显示。";
+    report.passed.unshift(...Array.from({length: 4}, (_,i) => ({
+      ...report.passed[0], id: "old-" + i, stale: true, scope: "执行目录未核实",
+    })));
+    Object.assign(report.passed.at(-1), {
+      label: "测试编译", scope: "目录 …/" + "a".repeat(64), limit: "只编译了测试，未执行用例。",
+    });
+  });
+  await click(page, "刷新");
+  const summary = page.getByRole("group", {name: "检查范围"});
+  assert.equal(await summary.count(), 1);
+  assert.match(await summary.innerText(), /未通过.*web.*已接受风险/s);
+  assert.match(await summary.innerText(), /只编译了测试，未执行用例/);
+  assert.equal(await summary.getByRole("button", {name: /1 条通过.*测试编译/}).count(), 1);
+  const history = summary.getByRole("button", {name: /4 条历史通过.*执行目录未核实/});
+  await fits(page);
+  await capture(page, "scope-history");
+  await history.focus();
+  await page.keyboard.press("Space");
+  assert.match(await page.locator("details[open] > summary:focus").innerText(), /历史通过记录（4）/);
+  assert.equal(await page.locator("details[open]").getByRole("button", {name: "关联能力"}).count(), 0);
+  for (const condition of ["dirty", "offline", "unknown", "legacy", "no-head"]) {
+    await page.evaluate(condition => {
+      const {report} = window.mock;
+      report.passed = [{ ...report.passed.at(-1), scope: condition === "legacy" ? undefined : "仓库根目录" }];
+      report.dirty = condition === "dirty";
+      report.linked = condition !== "offline";
+      report.reading.current = condition !== "unknown";
+      report.head = condition === "no-head" ? null : "b4dca29a";
+    }, condition);
+    await click(page, "刷新");
+    assert.doesNotMatch(await summary.innerText(), /1 条通过/, condition);
+    assert.match(await summary.innerText(), /1 条历史通过.*需重新核对/s, condition);
+    assert.equal(await button(page, "关联能力").count(), 0);
+    await fits(page);
+  }
+});
 
 test("首次接手区分提交和净变化，切换项目时清除展开的历史", async t => {
   const page = await open(t, 320, "dark", () => {
@@ -189,7 +298,7 @@ test("首次接手区分提交和净变化，切换项目时清除展开的历�
       {...cap, id: "flow-import", name: "导入观测表", purpose: "批量读取观测记录。"},
     ];
     report.changes = [];
-    report.comparison = {label: "尚未确认过版本", since: null, complete: false};
+    report.comparison = {label: "尚未标记任何版本已读", since: null, complete: false};
     report.history = {
       note: "最近的本机提交", count: 1,
       groups: [{title: "潮位数据", detail: "补齐缺失日期", commits: [
@@ -329,7 +438,7 @@ test("更换项目后，延迟读写响应不能带回旧项目", async t => {
   await page.evaluate(() => window.choose("two"));
   await page.getByText("独立仓库", {exact:true}).waitFor();
   await page.evaluate(() => window.mock.resume());
-  assert.ok(await button(page,"已了解第 2 版").isDisabled());
+  assert.ok(await button(page,"标记第 2 版已读").isDisabled());
   assert.ok(await button(page,"记录决策").isDisabled());
   await page.evaluate(() => window.choose("one"));
   await click(page,"记录决策");
@@ -475,7 +584,7 @@ test("刷新、切换项目或弃用旧版本后，迟来的解读都不会覆�
     if (task === "refresh") {
       await page.evaluate(() => window.mock.report.version++);
       await click(page, "刷新");
-      await button(page, "已了解第 13 版").waitFor();
+      await button(page, "标记第 13 版已读").waitFor();
     } else {
       await page.evaluate(() => window.choose("two"));
       await page.getByText("独立仓库", {exact:true}).waitFor();
@@ -684,6 +793,17 @@ if (process.env.KVBA_UI_CHECKOUT) {
       const top = await page.locator(".next-step h3").boundingBox();
       const footer = await page.locator(".receipt").boundingBox();
       assert.ok(top.y + top.height < footer.y, "首屏应看见下一步");
+      const current = data.passed.find(pass => pass.scope && !pass.stale);
+      if (current && data.linked && data.reading?.current !== false && data.head && !data.dirty) {
+        const summary = page.getByRole("group", {name: "检查范围"});
+        const text = await summary.innerText();
+        assert.ok(text.includes(current.label) && text.includes(current.scope));
+        if (current.limit) assert.ok(text.includes(current.limit));
+      }
+      if (data.pending.some(issue => !issue.accepted)) {
+        const jump = await page.getByRole("button", {name: /项待确认$/}).boundingBox();
+        assert.ok(jump.y + jump.height < footer.y, "待确认按钮不能被已读区遮挡");
+      }
       if (data.context) {
         for (const [tab, selector, shot] of [["业务流程",".route .node","route"],["设计取舍",".tradeoff","choice"],["接口调用",".call","code"]]) {
           const launch = contextTab(page,tab);

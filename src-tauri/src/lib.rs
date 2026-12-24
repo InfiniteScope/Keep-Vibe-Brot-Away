@@ -274,7 +274,7 @@ pub fn run() {
         .invoke_handler(commands! {
             windows { capsule_set_state, dock_snap, panel_open, panel_close, capsule_hide, capsule_show, settings_open }
             settings { settings_get, settings_put }
-            codex { codex_set_project }
+            codex { leave::codex_set_project, leave::codex_leave_prompt, leave::codex_resolve_leave, leave::codex_retry }
             practice { practice_questions }
             project_state { desktop::project_handoff, desktop::acknowledge_handoff, desktop::record_project_decision, orientation::preview_handoff_analysis, orientation::analyze_handoff }
             workunit { review::review_worktree }
@@ -287,6 +287,7 @@ pub fn run() {
             llm { budget::budget_info, llm_test_connection }
             tray { quit_app }
         })
-        .run(context)
-        .expect("KVBA 启动失败");
+        .build(context)
+        .expect("KVBA 启动失败")
+        .run(codex::leave::on_event);
 }
