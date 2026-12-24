@@ -102,7 +102,7 @@ fn competing_answers() {
         let (core, _) = load_persisted(&lab.profile()).unwrap();
         assert_eq!(core.cooldowns.is_muted("test", now_ts()), muted);
         assert_eq!(core.history[0].id, ID);
-        assert_eq!(core.history[0].answer, if muted { "不再问这类" } else { ANSWER });
+        assert_eq!(core.history[0].answer, if muted { "暂停此类 1 小时" } else { ANSWER });
         assert_clean(&lab.profile());
     }
     println!("answer_and_mute contenders=12 commits=2 refused=10 late_replays_refused=4");

@@ -1151,6 +1151,25 @@ test("每日预算无法核实时不显示零用量，恢复后按实际额度�
   assert.deepEqual(errors, []);
 });
 
+test("旧静默记录显示一小时，用户恰好输入相同文字时保持原文", async t => {
+  const errors = [];
+  const page = await openView(t, "settings", "light", errors);
+  await page.getByText("暂停提问").waitFor();
+  await page.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, invoke = bridge.invoke;
+    const card = { type: "awareness", answer: "不再问这类", createdAt: 100 };
+    bridge.invoke = async (cmd, args) => cmd === "history_list" ? [
+      { ...card, id: "mute", status: "dismissed", text: "旧静默记录" },
+      { ...card, id: "answer", status: "answered", text: "用户原答复" },
+    ] : invoke(cmd, args);
+  });
+  await page.getByRole("tab", { name: "历史" }).click();
+  const record = text => page.locator(".h-item").filter({ hasText: text }).locator(".h-answer").innerText();
+  assert.equal(await record("旧静默记录"), "你的答复 · 暂停此类 1 小时");
+  assert.equal(await record("用户原答复"), "你的答复 · 不再问这类");
+  assert.deepEqual(errors, []);
+});
+
 test("历史和决策日志读取失败时保留上次结果，可重试且不会误报为空", async t => {
   const errors = [];
   const page = await openView(t, "settings", "light", errors);
