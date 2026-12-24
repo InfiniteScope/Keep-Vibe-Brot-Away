@@ -29,6 +29,10 @@ enum Action {
     Configure,
     Provider,
     Deferred,
+    BatchBlocked,
+    Vault,
+    #[cfg(windows)]
+    Immediate,
     Snapshot(Option<String>),
     Answer,
     Mute,
@@ -74,6 +78,12 @@ struct Counts {
     started: usize,
     finished: usize,
     killed: usize,
+    candidates: usize,
+    winners: usize,
+    granted: u64,
+    rejected: u64,
+    prompts: usize,
+    migrations: usize,
     checkpoints: std::collections::BTreeMap<String, usize>,
     interrupted: BTreeMap<&'static str, usize>,
 }
@@ -170,7 +180,13 @@ impl Process {
     }
 
     fn kill_paused(mut self) {
-        assert!(self.wait(Some(PAUSED)), "checkpoint not reached");
+        assert!(
+            self.wait(Some(PAUSED)),
+            "checkpoint {:?} not reached in {:?}: {}",
+            self.stop,
+            self.action,
+            fs::read_to_string(&self.log).unwrap()
+        );
         self.child.kill().unwrap();
         assert!(!self.child.wait().unwrap().success());
         assert!(!self.base.join(format!("{}-result", self.id)).exists());
@@ -186,9 +202,12 @@ impl Process {
             Action::Configure => "settings",
             Action::Provider => "provider",
             Action::Deferred => "deferred",
+            Action::Vault => "vault",
+            #[cfg(windows)]
+            Action::Immediate => "immediate",
             Action::Snapshot(_) => "snapshot",
             Action::Restart => "restart",
-            Action::Conflicted => unreachable!(),
+            Action::Conflicted | Action::BatchBlocked => unreachable!(),
             #[cfg(windows)]
             Action::Turn(_) => "turn",
             #[cfg(windows)]
@@ -228,6 +247,9 @@ impl Lab {
         let log = base.join(request.marker("log"));
         let output = fs::File::create_new(&log).unwrap();
         let mut cmd = Command::new(std::env::current_exe().unwrap());
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            cmd.env_remove(key).env_remove(key.to_ascii_lowercase());
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -235,6 +257,10 @@ impl Lab {
         }
         let child = cmd
             .args(["--ignored", "--exact", "--nocapture", ENTRY])
+            // The proxy matcher distinguishes domain wildcards from IPs.
+            // Include numeric loopback even if a system proxy is configured.
+            .env("NO_PROXY", "localhost,127.0.0.1,::1")
+            .env("no_proxy", "localhost,127.0.0.1,::1")
             .env(REQUEST, serde_json::to_string(&request).unwrap())
             .current_dir(&base)
             .stdin(Stdio::piped())
@@ -269,6 +295,12 @@ impl Lab {
 fn run(req: &Request) -> String {
     let profile = Path::new(PROFILE);
     match &req.action {
+        Action::Vault => {
+            let note = crate::briefing::test_vault_export(profile, Path::new("vault")).unwrap();
+            return note.to_str().unwrap().to_owned();
+        }
+        #[cfg(windows)]
+        Action::Immediate => return desktop::immediate(profile),
         #[cfg(windows)]
         Action::Deferred => return desktop::deliver(profile),
         #[cfg(windows)]
@@ -334,9 +366,10 @@ fn run(req: &Request) -> String {
         Err(error) if error.is::<lease::Busy>() => return "busy".into(),
         Err(error) => panic!("{error}"),
     };
-    if matches!(req.action, Action::Conflicted) {
+    if matches!(req.action, Action::Conflicted | Action::BatchBlocked) {
         let error = load_persisted(&dir).err().expect("conflict must prevent startup");
-        assert!(error.to_string().contains(".kvba-resolution.json"), "{error}");
+        let expected = if matches!(req.action, Action::BatchBlocked) { "batch.json" } else { ".kvba-resolution.json" };
+        assert!(error.to_string().contains(expected), "{error}");
         return "preserved".into();
     }
     let (mut core, blocked) = load_persisted(&dir).unwrap();
@@ -445,6 +478,10 @@ fn same_base(lab: &mut Lab, rounds: usize) {
         assert_eq!(winners.len(), 1, "{results:?}");
         let persisted = store::load(&dir, KEY).unwrap().unwrap();
         assert_eq!(winners[0], &persisted.snapshot_id);
+        COUNTS.with_borrow_mut(|c| {
+            c.candidates += results.len();
+            c.winners += winners.len();
+        });
         base = Some(persisted.snapshot_id);
     }
     let mut staged = lab.one(Action::Snapshot(base.clone()), Some((store::COGNITION_FILE, "synced")));
@@ -470,6 +507,10 @@ fn parallel_writes(lab: &mut Lab, rounds: usize) {
     let counter = read_json::<DailyBudget>(lab.profile().join("budget.json")).unwrap();
     let requests = (attempts * 6) as u64;
     assert_eq!((granted, counter.used, counter.rejected), (limit, limit, requests - limit));
+    COUNTS.with_borrow_mut(|c| {
+        c.granted += granted;
+        c.rejected += counter.rejected;
+    });
     println!("independent budget opens={requests} workers=6 granted={granted} rejected={}", counter.rejected);
     let prompt_file = lab.profile().join(".kvba/next-prompt.md");
     fs::create_dir_all(prompt_file.parent().unwrap()).unwrap();
@@ -490,6 +531,7 @@ fn parallel_writes(lab: &mut Lab, rounds: usize) {
     for id in &ids {
         assert_eq!(text.matches(&prompt(*id)).count(), 1);
     }
+    COUNTS.with_borrow_mut(|c| c.prompts += ids.len());
     println!("prompt blocks={} payload_bytes={total} prior=preserved", ids.len());
 }
 
@@ -520,6 +562,7 @@ fn interrupted_migration() {
             assert_eq!(fs::read(dir.join(&name)).unwrap(), bytes);
             assert_clean(&dir);
         }
+        COUNTS.with_borrow_mut(|c| c.migrations += 1);
     }
     println!("migration interrupted_backup=2 interrupted_publication=2 killed=4 original_bytes_preserved=2");
 }
@@ -621,9 +664,30 @@ fn interrupted_logs() {
     println!("decision log killed=2 torn_lines=0");
 }
 
+fn interrupted_vault() {
+    for phase in ["staged", "linked"] {
+        let mut lab = Lab::new();
+        let vault = lab.root.path().join("vault");
+        fs::create_dir(&vault).unwrap();
+        lab.interrupt(Action::Vault, "vault-note.md", phase);
+        let note = PathBuf::from(lab.one(Action::Vault, None).finish());
+        assert!(note.canonicalize().unwrap().starts_with(vault.canonicalize().unwrap()));
+        assert_eq!(note.extension().unwrap(), "md");
+        let published = fs::read(&note).unwrap();
+        assert!(!published.is_empty());
+        assert_eq!(PathBuf::from(lab.one(Action::Vault, None).finish()), note);
+        assert_eq!(fs::read(&note).unwrap(), published);
+        let entries = fs::read_dir(note.parent().unwrap()).unwrap().map(|e| e.unwrap().path()).collect_vec();
+        assert_eq!(entries, [note]);
+        assert_clean(&lab.profile());
+    }
+    println!("vault killed=2 restarts=4 duplicate_notes=0 pending_receipts=0");
+}
+
 fn recovery_round() {
     auxiliary::interrupt_writes();
     interrupted_migration();
+    interrupted_vault();
     #[cfg(windows)]
     interrupted_evidence();
     cards::interrupt_writes();

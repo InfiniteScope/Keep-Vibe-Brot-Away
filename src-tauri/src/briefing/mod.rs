@@ -62,6 +62,7 @@ records! { derive(PartialEq, Eq)
         #[serde(default, skip_serializing_if = "Option::is_none")] pages: Option<pages::Channel>,
         #[serde(default, skip_serializing_if = "Option::is_none")] qq: Option<qq::Channel>,
         vault: Option<Binding>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] vault_attempt: Option<vault::Intent>,
         // Highest committed revision by stable destination and brief_id.
         exported: BTreeMap<String, BTreeMap<String, u32>>,
     }
@@ -103,6 +104,7 @@ impl Book {
             && feeds()
             && self.qq.as_ref().is_none_or(qq::Channel::valid)
             && self.vault.as_ref().is_none_or(|v| v.target.validate() && hex(&v.generation, 32))
+            && self.vault_attempt.as_ref().is_none_or(vault::Intent::valid)
             && self.valid_items(key)
     }
 
@@ -163,7 +165,8 @@ impl Project {
     // The profile lock covers that physical profile, not a directory linked
     // into it after startup. Check both components before reading or writing.
     fn check_directory(&self) -> io::Result<()> {
-        if self.lease.is_some() {
+        if let Some(lease) = &self.lease {
+            lease.verify_root()?;
             let projects = self.directory.parent().ok_or(io::ErrorKind::InvalidInput)?;
             crate::state::lease::check_directory(projects)?;
             crate::state::lease::check_directory(&self.directory)?;
@@ -172,9 +175,8 @@ impl Project {
     }
 
     fn read_disk(&self) -> Result<Option<Vec<u8>>> {
-        let path = self.directory.join(STORE);
-        match self.check_directory().and_then(|_| fs::symlink_metadata(&path)) {
-            Ok(info) if info.is_file() => fs::read(path).map(Some).map_err(|_| INVALID),
+        match self.check_directory() {
+            Ok(()) => cognition_store::read_bytes(&self.directory.join(STORE)).map_err(|_| INVALID),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             _ => Err(INVALID),
         }
@@ -265,7 +267,7 @@ impl Project {
     fn export(&self) -> Result<()> {
         // Disk operations on the selected Vault cannot block feed readers.
         let _worker = self.export_worker.lock();
-        let book = self.checked_view()?;
+        let book = self.recover_vault(self.checked_view()?)?;
         let Some(binding) = &book.vault else { return Ok(()) };
         let (target, mut conflict) = (binding.target.id(), false);
         for (item, previous) in book.unwritten(&target) {
@@ -273,26 +275,40 @@ impl Project {
                 |b: &Book| b.vault.as_ref() == Some(binding) && b.preferences == book.preferences && b.visible().any(|current| current == item);
             reject_if!(!self.view().is_some_and(|b| authorized(&b)), CANCELLED);
             let text = vault::markdown(&book.preferences.alias, item, previous);
-            let staged =
-                vault::Staged::write(&binding.target, &book.key, item, &text).map_err(|_| "Vault 不可用、不可写或含目录链接。已暂停导出。")?;
+            let mut staged = vault::Staged::write(&binding.target, &book.key, item, &text).map_err(|_| vault::OFFLINE)?;
             // Serialize the last authorization check, no-clobber commit and
             // receipt with revocation. Staging intentionally runs outside it.
             let _lock = self.writer.lock();
             let current = self.view().ok_or(CANCELLED)?;
             reject_if!(!authorized(&current), CANCELLED);
             self.check_disk(current.file_hash)?;
+            let mut next = (*current).clone();
+            next.vault_attempt = Some(staged.intent(self, &current, item).map_err(|_| vault::OFFLINE)?);
+            self.persist(next.clone())?;
+            #[cfg(test)]
+            crate::state::process_tests::checkpoint(Path::new("vault-note.md"), "staged");
+            self.check_disk(self.view().ok_or(CANCELLED)?.file_hash)?;
+            reject_if!(!staged.in_destination(&binding.target, &book.key, item).map_err(|_| vault::OFFLINE)?, vault::OFFLINE);
+            next.vault_attempt = None;
             if let Err(error) = staged.commit() {
+                self.save(next)?;
                 if error.kind() == io::ErrorKind::AlreadyExists {
                     conflict = true;
                     continue;
                 }
                 return Err("无法安全创建笔记，请确认 Vault 支持硬链接。");
             }
-            let mut next = (*current).clone();
+            // Keep the second name until the receipt is durable, including
+            // on a local write failure that returns without killing the app.
+            staged.cleanup = false;
+            #[cfg(test)]
+            crate::state::process_tests::checkpoint(Path::new("vault-note.md"), "linked");
+            reject_if!(!staged.linked().map_err(|_| vault::OFFLINE)?, vault::CONFLICT);
             next.exported.entry(target.clone()).or_default().insert(item.brief_id.clone(), item.revision);
-            self.persist(next)?;
+            self.save(next)?;
+            staged.cleanup = true;
         }
-        reject_if!(conflict, "有同名笔记，已保留原文。请检查文件冲突。");
+        reject_if!(conflict, vault::CONFLICT);
         Ok(())
     }
 
@@ -396,3 +412,5 @@ impl Briefings {
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::mobile::verify_history;
+#[cfg(test)]
+pub(crate) use tests::test_vault_export;

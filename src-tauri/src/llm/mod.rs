@@ -61,7 +61,7 @@ pub(crate) type Config = (String, String, Option<String>, String);
 fn config_checked(state: &Arc<AppState>) -> Result<Config, String> {
     let s = state.core.lock().settings.clone();
     reject_if!(s.model.trim().is_empty(), "未配置模型名，请在设置面板填写。".into());
-    let key = crate::crypto::Keyring::new(&state.data_dir).get(&s.provider).ok_or_else(|| format!("未配置 {} 的 API Key", s.provider))?;
+    let key = crate::crypto::Keyring::new(state.profile()?).get(&s.provider).ok_or_else(|| format!("未配置 {} 的 API Key", s.provider))?;
     Ok((s.provider, s.model, s.base_url, key))
 }
 

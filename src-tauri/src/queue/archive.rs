@@ -9,6 +9,7 @@ pub(crate) use resolution::{recover_resolution, save_metrics};
 
 fn valid_card(card: &Card) -> bool {
     !card.id.trim().is_empty()
+        && matches!(card.status.as_str(), "pending" | "answered" | "dismissed" | "stale" | "read")
         && (0..=253402300799).contains(&card.created_at)
         && card.insight.as_ref().is_none_or(|i| i.confidence.is_finite())
 }
@@ -259,6 +260,21 @@ mod tests {
         assert_eq!(loaded.history[0].optimized_prompt, "saved");
         assert_eq!(loaded.history[0].text, "original");
         assert_eq!(loaded.stats.answers, 1);
+    }
+
+    #[test]
+    fn an_unknown_card_status_cannot_confirm_delivery_or_silently_lose_the_original() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("queue.json");
+        let id = "batch-unknown";
+        let damaged = Card { id: id.into(), status: "pennding".into(), created_at: now_ts(), ..Default::default() };
+        crate::state::write_json(&path, &[damaged]).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut core = Core::default();
+        let (committed, withheld) = restore_cards(&mut core, temp.path(), now_ts());
+        assert!(!committed.contains(id) && withheld.contains(id));
+        assert!(core.history.is_empty() && core.queue.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[test]

@@ -124,3 +124,158 @@ fn a_note_linked_before_the_local_receipt_survives_restart() {
     assert_eq!(fs::read_to_string(&path).unwrap(), edited);
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
 }
+
+#[test]
+fn a_hard_link_cannot_transfer_a_briefing_grant_between_profiles_with_the_same_key() {
+    let (one, two, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let snapshot = snap(vec![unit(1, "login.rs")]);
+    let a = project_for(&Briefings::default(), &one, &snapshot);
+    let b = project_for(&Briefings::default(), &two, &snapshot);
+    bind_vault(&a, vault.path());
+    let (source, alias) = (a.directory.join(STORE), b.directory.join(STORE));
+    let original = fs::read(&source).unwrap();
+    fs::remove_file(&alias).unwrap();
+    fs::hard_link(&source, &alias).unwrap();
+    assert!(b.refresh().is_err() && b.view().is_none());
+    assert!(a.export().is_err() && a.view().is_none());
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(fs::read(&alias).unwrap(), original);
+    assert!(!vault.path().join("KVBA").exists());
+    fs::remove_file(alias).unwrap();
+    a.refresh().unwrap();
+    a.export().unwrap();
+}
+
+// Leave only the on-disk state a killed process would have left. No live
+// handles are leaked, and all directory enumeration here is fixture-only.
+fn interrupted_export(project: &Project, linked: bool) -> (PathBuf, PathBuf) {
+    let book = project.checked_view().unwrap();
+    let (target, item) = (&book.vault.as_ref().unwrap().target, &book.items[0]);
+    let path = target.directory(KEY, item).join(vault::filename(item, item.revision));
+    let text = vault::markdown(&book.preferences.alias, item, None);
+    let mut staged = vault::Staged::write(target, KEY, item, &text).unwrap();
+    let mut next = (*book).clone();
+    next.vault_attempt = Some(staged.intent(project, &book, item).unwrap());
+    project.save(next).unwrap();
+    if linked {
+        staged.commit().unwrap();
+    }
+    staged.cleanup = false;
+    drop(staged);
+    let temporary =
+        fs::read_dir(path.parent().unwrap()).unwrap().map(|entry| entry.unwrap().path()).find(|p| p.extension().unwrap() == "tmp").unwrap();
+    (path, temporary)
+}
+
+#[test]
+fn proven_vault_link_recovers_once_and_keeps_in_place_annotations() {
+    let (data, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let snapshot = snap(vec![unit(1, "login.rs")]);
+    let p = project_for(&Briefings::default(), &data, &snapshot);
+    bind_vault(&p, vault.path());
+    let (note, stage) = interrupted_export(&p, true);
+    let edited = fs::read_to_string(&note).unwrap() + "\n手工批注";
+    fs::write(&note, &edited).unwrap();
+    let restarted = Project::new(KEY.into(), p.directory.clone());
+    for _ in 0..2 {
+        restarted.refresh().unwrap();
+        restarted.export().unwrap();
+        let book = restarted.view().unwrap();
+        assert!(book.vault_attempt.is_none());
+        assert_eq!(book.unwritten(&book.vault.as_ref().unwrap().target.id()).count(), 0);
+        assert!(!stage.exists());
+        assert_eq!(fs::read_to_string(&note).unwrap(), edited);
+    }
+}
+
+#[test]
+fn revision_created_before_restart_links_to_the_proven_previous_note() {
+    let (data, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut snapshot = snap(vec![unit(1, "login.rs")]);
+    let p = project_for(&Briefings::default(), &data, &snapshot);
+    bind_vault(&p, vault.path());
+    let (note, stage) = interrupted_export(&p, true);
+    let original = fs::read(&note).unwrap();
+    snapshot.work_units[0].change_set.files[0].additions += 1;
+    publish_revision(&p, &mut snapshot);
+    let restarted = Project::new(KEY.into(), p.directory.clone());
+    restarted.refresh().unwrap();
+    assert_eq!(restarted.view().unwrap().items[0].revision, 2);
+    restarted.export().unwrap();
+    let second = note.with_file_name(vault::filename(&restarted.view().unwrap().items[0], 2));
+    assert!(fs::read_to_string(second).unwrap().contains(note.file_name().unwrap().to_str().unwrap()));
+    assert_eq!(fs::read(&note).unwrap(), original);
+    assert!(!stage.exists());
+}
+
+#[test]
+fn unknown_same_name_and_replaced_vault_links_never_gain_receipts() {
+    for mode in ["before", "note", "stage", "pair"] {
+        let (data, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let p = project_for(&Briefings::default(), &data, &snap(vec![unit(1, "login.rs")]));
+        bind_vault(&p, vault.path());
+        let (note, stage) = interrupted_export(&p, mode != "before");
+        let foreign = note.with_extension("original");
+        fs::write(&foreign, b"foreign").unwrap();
+        if matches!(mode, "note" | "pair") {
+            fs::remove_file(&note).unwrap();
+        }
+        if matches!(mode, "stage" | "pair") {
+            fs::remove_file(&stage).unwrap();
+            fs::hard_link(&foreign, &stage).unwrap();
+        }
+        if mode != "stage" {
+            fs::hard_link(&foreign, &note).unwrap();
+        }
+        fs::remove_file(foreign).unwrap();
+        let expected = fs::read(&note).unwrap();
+        let restarted = Project::new(KEY.into(), p.directory.clone());
+        restarted.refresh().unwrap();
+        assert!(restarted.export().unwrap_err().contains("同名"), "{mode}");
+        let book = restarted.view().unwrap();
+        assert_eq!(book.unwritten(&book.vault.as_ref().unwrap().target.id()).count(), 1);
+        assert_eq!(fs::read(&note).unwrap(), expected);
+        if matches!(mode, "stage" | "pair") {
+            assert_eq!(fs::read(&stage).unwrap(), b"foreign");
+        }
+    }
+}
+
+#[test]
+fn a_copied_intent_or_a_new_grant_cannot_claim_the_original_vault_link() {
+    let (one, two, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let snapshot = snap(vec![unit(1, "login.rs")]);
+    let a = project_for(&Briefings::default(), &one, &snapshot);
+    let b = project_for(&Briefings::default(), &two, &snapshot);
+    bind_vault(&a, vault.path());
+    let (note, stage) = interrupted_export(&a, true);
+    let original = fs::read(&note).unwrap();
+    fs::copy(a.directory.join(STORE), b.directory.join(STORE)).unwrap();
+    b.refresh().unwrap();
+    assert!(b.export().unwrap_err().contains("同名"));
+    assert!(stage.exists());
+    a.apply(Action::DisableVault).unwrap();
+    assert!(a.view().unwrap().vault_attempt.is_none());
+    a.export().unwrap();
+    bind_vault(&a, vault.path());
+    assert!(a.export().unwrap_err().contains("同名"));
+    assert!(stage.exists());
+    assert_eq!(fs::read(&note).unwrap(), original);
+}
+
+#[test]
+fn restoring_previous_preferences_does_not_revive_a_cancelled_export() {
+    let (data, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let p = project_for(&Briefings::default(), &data, &snap(vec![unit(1, "login.rs")]));
+    bind_vault(&p, vault.path());
+    let (note, stage) = interrupted_export(&p, true);
+    let original = fs::read(&note).unwrap();
+    let preferences = p.view().unwrap().preferences.clone();
+    confirm(&p, Proposal::Preferences { preferences: Preferences { learning: true, ..preferences.clone() } });
+    confirm(&p, Proposal::Preferences { preferences });
+    p.refresh().unwrap();
+    assert!(p.view().unwrap().vault_attempt.is_none());
+    assert!(p.export().unwrap_err().contains("同名"));
+    assert!(stage.exists());
+    assert_eq!(fs::read(&note).unwrap(), original);
+}

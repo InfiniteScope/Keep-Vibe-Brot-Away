@@ -165,6 +165,7 @@ impl Facts {
 }
 
 pub fn consumed(state: &Arc<AppState>, core: &mut Core, card: &Card) {
+    return_if!(state.profile().is_err());
     let Some(live) = core.projects.get_mut(&project_key(&card.project_path)) else { return };
     let Some(facts) = &mut live.facts else { return };
     when!(facts.remember(card) => save_facts(&state.project_dir(&card.project_path), facts).unwrap_or_else(|e| log::warn!("{e}")));
@@ -174,6 +175,7 @@ pub fn consumed(state: &Arc<AppState>, core: &mut Core, card: &Card) {
 }
 
 fn request(state: &Arc<AppState>, core: &mut Core, path: &str, merge: bool) {
+    return_if!(state.profile().is_err());
     let key = project_key(path);
     let Some(live) = core.projects.get_mut(&key).filter(|p| !p.memory.busy) else { return };
     let (refresh, dir) = (&mut live.memory, state.project_dir(path));
@@ -219,6 +221,7 @@ fn request(state: &Arc<AppState>, core: &mut Core, path: &str, merge: bool) {
                 return log::warn!("更新项目记忆失败 {reason}");
             }
         };
+        return_if!(let Err(e) = state.profile(), log::warn!("项目记忆保存失败 {e}"));
         return_if!(let Err(e) = save_facts(&dir, &facts), log::warn!("项目记忆保存失败 {e}"));
         live.memory.failures = 0;
         live.facts = Some(facts);

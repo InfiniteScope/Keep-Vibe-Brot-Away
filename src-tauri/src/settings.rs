@@ -18,26 +18,37 @@ queries! { pub settings_path(dir: &Path) -> PathBuf = dir.join("settings.json");
 /// 文件缺失或损坏时回退默认值，损坏的原件在下一次实际修改前备份。
 /// `capsuleHidden` 是运行期状态,不落盘生效——每次启动强制显示胶囊。
 pub fn load_settings(dir: &Path) -> anyhow::Result<Settings> {
-    let mut settings: Settings =
-        store::read_bytes(&settings_path(dir))?.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    load_versioned(dir).map(|(settings, _)| settings)
+}
+
+pub(crate) struct Revision(Option<blake3::Hash>);
+
+pub(crate) fn load_versioned(dir: &Path) -> anyhow::Result<(Settings, Revision)> {
+    let bytes = store::read_bytes(&settings_path(dir))?;
+    let mut settings: Settings = bytes.as_deref().and_then(|bytes| serde_json::from_slice(bytes).ok()).unwrap_or_default();
     settings.capsule_hidden = false;
-    Ok(settings)
+    Ok((settings, Revision(bytes.as_deref().map(blake3::hash))))
 }
 
 /// Standalone callers must not overwrite a live profile's settings.
 pub fn save_settings(dir: &Path, s: &Settings) -> anyhow::Result<()> {
-    let _writer = crate::state::lease::exclusive(dir)?;
-    write_settings(dir, s)
+    let writer = crate::state::lease::exclusive(dir)?;
+    let (_, mut revision) = load_versioned(dir)?;
+    writer.verify_root()?;
+    write_settings(dir, s, &mut revision)
 }
 
 /// Desktop updates share the profile lease and the core lock.
 pub(crate) fn save_profile(state: &AppState, s: &Settings) -> anyhow::Result<()> {
-    write_settings(&state.data_dir, s)
+    let mut revision = state.settings_revision.lock();
+    state.lease.verify_root()?;
+    write_settings(&state.data_dir, s, &mut revision)
 }
 
-fn write_settings(dir: &Path, s: &Settings) -> anyhow::Result<()> {
+fn write_settings(dir: &Path, s: &Settings, revision: &mut Revision) -> anyhow::Result<()> {
     let path = settings_path(dir);
     let original = store::read_bytes(&path)?;
+    anyhow::ensure!(original.as_deref().map(blake3::hash) == revision.0, "设置已在外部更改，请检查设置文件后重启。");
     if let Some(bytes) = &original
         && serde_json::from_slice::<Settings>(bytes).is_err()
     {
@@ -47,7 +58,9 @@ fn write_settings(dir: &Path, s: &Settings) -> anyhow::Result<()> {
     }
     let next = serde_json::to_vec_pretty(s)?;
     anyhow::ensure!(store::read_bytes(&path)? == original, "本机设置已经变化，请重新加载。");
-    store::write_atomic(&path, &next).map_err(Into::into)
+    store::write_atomic(&path, &next)?;
+    revision.0 = Some(blake3::hash(&next));
+    Ok(())
 }
 
 // Tray and drag operations take effect immediately, even if the file is temporarily unavailable.
@@ -77,7 +90,7 @@ state_command!(settings_get -> Settings, |state| state.core.lock().settings.clon
 state_command!(settings_put -> Result<(), String>, |state, patch: Value| {
     let mut core = state.core.lock();
     let next = core.settings.patched(patch)?;
-    save_profile(&state, &next).map_err(|_| "无法写入设置，请检查数据目录权限。")?;
+    save_profile(&state, &next).map_err(|_| "设置未保存，请检查目录权限或外部改动后重启。")?;
     let enable = next.autostart;
     core.settings = next;
     drop(core);
@@ -103,13 +116,33 @@ mod tests {
         assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::WouldBlock);
         assert!(!backup.exists());
         assert_eq!(fs::read(settings_path(dir)).unwrap(), damaged);
-        write_settings(dir, &settings).unwrap();
+        write_settings(dir, &settings, &mut load_versioned(dir).unwrap().1).unwrap();
         assert_eq!(fs::read(backup).unwrap(), damaged);
         assert!(save_settings(dir, &Settings::default()).is_err());
         assert!(load_settings(dir).unwrap().paused);
         drop(lock);
         save_settings(dir, &Settings::default()).unwrap();
         assert!(!load_settings(dir).unwrap().paused);
+    }
+
+    #[test]
+    fn window_updates_do_not_replace_externally_changed_settings() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
+        let (mut settings, mut version) = load_versioned(dir).unwrap();
+        settings.dock_x = Some(123);
+        write_settings(dir, &settings, &mut version).unwrap();
+        settings.dock_x = Some(456);
+        write_settings(dir, &settings, &mut version).unwrap();
+        let file = settings_path(dir);
+        for external in [br#"{"paused":true}"#.as_slice(), b"{"] {
+            fs::write(&file, external).unwrap();
+            assert!(write_settings(dir, &settings, &mut version).is_err());
+            assert_eq!(fs::read(&file).unwrap(), external);
+        }
+        fs::remove_file(&file).unwrap();
+        assert!(write_settings(dir, &settings, &mut version).is_err());
+        assert!(!file.exists());
     }
 
     #[test]

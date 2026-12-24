@@ -55,6 +55,7 @@ async fn serve(state: Arc<AppState>) -> std::io::Result<()> {
     let info = EndpointInfo { port, hello_token: token(), event_token: token() };
     retry_publication(|| {
         let _guard = state.core.lock();
+        state.lease.verify_root()?;
         publish_endpoint(&state.data_dir, &info, &state.endpoint)
     })
     .await?;
@@ -138,12 +139,16 @@ pub(crate) async fn run(state: Arc<AppState>, force: bool, project: Option<Strin
             let source = if model { "LLM 出稿" } else { "模板兜底,LLM 未出稿" };
             entry.finish(&state, "G7", &format!("卡片生成并入队({source})"), None)
         }
-        Ok((QueueFull, _)) => entry.finish(&state, "G1", "入队被拒，队列已满", Some("请先回答或跳过一张卡片，再来一道。")),
+        Ok((QueueFull, _)) => {
+            let message = "队列已满，已暂存生成的卡片。腾出位置后会自动补发。";
+            entry.finish(&state, "G1", message, Some(message))
+        }
         Ok((Duplicate, _)) => entry.finish(&state, "G6", "入队被拒，近期已有相同正文", Some("队列中或近 20 分钟内已有相同内容。")),
         Ok((StorageFailed, _)) => entry.finish(&state, "G7", "卡片未能保存，未入队", Some("请检查本机数据目录和写入权限。")),
         Err(e) if e == llm::budget::BUDGET_EXCEEDED_PREFIX => {
             entry.finish(&state, "G7", "预算已用完，已暂存，额度恢复后补发", Some("已暂存，今日预算已用完"))
         }
+        Err(e) if llm::budget::storage_error(&e).is_some() => entry.finish(&state, "G7", &e, Some(&e)),
         Err(e) => {
             let detail = truncate_chars(&e, 180);
             let end = if detail.len() < e.len() { "…" } else { "" };
@@ -163,7 +168,11 @@ impl DecisionEntry {
             let log = &mut core.decision_log;
             push_recent(log, self.clone(), gate::DECISION_LOG_KEEP);
             // Append a single decision and compact only beyond the disk high-water mark.
-            crate::state::append_log(&state.data_dir.join("decision-log.jsonl"), log, gate::DECISION_LOG_TRIM_AT)
+            state
+                .lease
+                .verify_root()
+                .map_err(anyhow::Error::from)
+                .and_then(|_| crate::state::append_log(&state.data_dir.join("decision-log.jsonl"), log, gate::DECISION_LOG_TRIM_AT))
                 .unwrap_or_else(|e| log::warn!("无法保存决策日志，{e}"));
         }
         emit(&state.app, "decision:new", &self);

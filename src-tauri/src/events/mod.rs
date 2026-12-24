@@ -316,7 +316,8 @@ impl EventStore {
             return_if!(!local && selected.is_some() && agent_family(&ev.emitter) == "codex", Ok(None));
             return_if!(local && selected != Some(&ev.project_path), Ok(None));
             let link = local.then_some(core.connection);
-            let saved = accept(&mut core, &state.data_dir, &key, &ev, fp, |live, turn| {
+            let dir = state.profile().map_err(|_| StoreUnavailable)?;
+            let saved = accept(&mut core, dir, &key, &ev, fp, |live, turn| {
                 state.briefings.activity(&key, &ev.activity_key(), ev.active_since(), ev.ts);
                 if local {
                     review::Opening::update(state, live, &ev);

@@ -73,6 +73,81 @@ fn deferred_item() -> BatchItem {
     BatchItem { pass, project_path: PROJECT.into(), ref_event_id: "delayed".into(), created_at: now_ts() - 3 * 3600 }
 }
 
+#[cfg(windows)]
+fn interrupted_immediate() {
+    let mut lab = Lab::new();
+    let dir = lab.profile();
+    let queue = dir.join("queue.json");
+    let calls = dir.join("model-calls");
+    Keyring::new(&dir).set("openai", "mock-only").unwrap();
+    settings::save_settings(&dir, &Settings { daily_budget: 1, ..Default::default() }).unwrap();
+    write_json(&queue, &[incoming(ID), incoming("two")]).unwrap();
+    lab.interrupt(Action::Immediate, "batch.json", "replaced");
+    let (core, _) = load_persisted(&dir).unwrap();
+    assert_eq!(core.pending().map(|c| c.id.as_str()).collect_vec(), [ID, "two", "competing"]);
+    assert_eq!((core.budget.used, core.budget.rejected), (1, 0));
+    assert_eq!((core.stats.cards_evidence, core.stats.cards_llm), (1, 0));
+    assert_eq!(core.pending_batch.len(), 1);
+    let item = &core.pending_batch[0];
+    let id = item.delivery_id();
+    let draft = core.batch.prepared(item).unwrap();
+    assert!(draft.from_llm);
+    assert_eq!(draft.text, "prepared response");
+    assert_eq!(item.ref_event_id, "immediate");
+    assert_eq!(fs::read(&calls).unwrap(), b"x");
+
+    // Simulate a minute offline to isolate capacity from the rate limit.
+    let mut cards = read_json::<Vec<Card>>(&queue).unwrap();
+    for card in &mut cards {
+        card.created_at -= 60;
+    }
+    write_json(&queue, &cards).unwrap();
+    assert_eq!(lab.one(Action::Deferred, None).finish(), "waiting");
+    assert_eq!(lab.one(Action::Answer, None).finish(), "answered");
+    assert_eq!(lab.one(Action::Deferred, None).finish(), "delivered");
+    for _ in 0..2 {
+        assert_eq!(lab.one(Action::Deferred, None).finish(), "empty");
+        let (restored, _) = load_persisted(&dir).unwrap();
+        assert_eq!((restored.budget.used, restored.budget.rejected), (1, 0));
+        assert_eq!((restored.stats.cards_created, restored.stats.cards_llm, restored.stats.cards_evidence), (2, 1, 1));
+        assert_eq!(restored.history.len(), 1);
+        assert_eq!(restored.history[0].id, ID);
+        assert_eq!(restored.pending().map(|c| c.id.as_str()).collect_vec(), ["two", "competing", id.as_str()]);
+        let delivered = restored.queue.back().unwrap();
+        assert_eq!(delivered.ref_event_id, "immediate");
+        assert_eq!(delivered.text, draft.text);
+        assert_eq!(fs::read(&calls).unwrap(), b"x");
+        assert!(restored.pending_batch.is_empty());
+    }
+    assert_clean(&dir);
+    println!("immediate full_during_request=1 killed_after_draft=1 provider_calls=1 budget_used=1 delivered=1");
+}
+
+fn unreadable_batch(lab: &mut Lab) {
+    let dir = lab.profile();
+    let path = dir.join("batch.json");
+    let original = dir.join("saved-batch.json");
+    fs::rename(&path, &original).unwrap();
+    let files = ["saved-batch.json", "queue.json", "history.json", "budget.json", "stats.json", "cooldown.json"];
+    let snapshot = || files.map(|name| fs::read(dir.join(name)).unwrap());
+    let before = snapshot();
+    fs::create_dir(&path).unwrap();
+    for _ in 0..2 {
+        assert_eq!(lab.one(Action::BatchBlocked, None).finish(), "preserved");
+        assert_eq!(snapshot(), before);
+        assert!(path.is_dir());
+    }
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, b"[{").unwrap();
+    for _ in 0..2 {
+        assert_eq!(lab.one(Action::BatchBlocked, None).finish(), "preserved");
+        assert_eq!(snapshot(), before);
+        assert_eq!(fs::read(&path).unwrap(), b"[{");
+    }
+    fs::remove_file(&path).unwrap();
+    fs::rename(original, path).unwrap();
+}
+
 // The provider is a deterministic local fixture. Charge a real slot only
 // if the worker cannot reuse an already-persisted result.
 #[cfg(not(windows))]
@@ -134,15 +209,20 @@ fn interrupted_deferred() {
     let mut cards = read_json::<Vec<Card>>(&path).unwrap();
     cards[0].created_at = item.created_at;
     write_json(&path, &cards).unwrap();
+    unreadable_batch(&mut lab);
     lab.interrupt(Action::Restart, "batch.json", "synced");
     assert_eq!(lab.one(Action::Restart, None).finish(), "0:0:0");
     let (mut core, _) = load_persisted(&dir).unwrap();
     queue::persist_queue(&mut core, &dir).unwrap();
     assert_eq!(lab.one(Action::Deferred, None).finish(), "empty");
-    assert_eq!(load_persisted(&dir).unwrap().0.budget.used, 1);
+    let (core, _) = load_persisted(&dir).unwrap();
+    assert_eq!((core.budget.used, core.budget.rejected, core.stats.cards_created), (1, 0, 1));
+    assert!(core.queue.is_empty() && core.history.is_empty() && core.pending_batch.is_empty());
+    assert_eq!(fs::read(dir.join("batch.json")).unwrap(), b"[]");
     #[cfg(windows)]
     assert_eq!(fs::read(dir.join("model-calls")).unwrap(), b"x");
     assert_clean(&dir);
+    println!("expired_delivery unreadable_starts=2 damaged_starts=2 interrupted_retirement=1 redeliveries=0");
 }
 
 #[cfg(windows)]
@@ -183,6 +263,9 @@ pub(super) fn interrupt_writes() {
     }
     interrupted_deferred();
     #[cfg(windows)]
-    interruption_before_draft_publication();
+    {
+        interrupted_immediate();
+        interruption_before_draft_publication();
+    }
     println!("auxiliary config=preserved unrelated_provider=preserved budget=bounded prompt_lock=released deferred_charges=1");
 }

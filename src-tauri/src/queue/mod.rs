@@ -202,12 +202,15 @@ fn sweep(core: &mut Core, dir: &Path, now: i64, emit: impl Fn(&str, &Card)) -> b
 }
 
 pub fn spawn_maintenance(state: Arc<AppState>) {
+    let state = Arc::downgrade(&state);
     spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
+            let Some(state) = state.upgrade() else { return };
             {
                 let mut core = state.core.lock();
-                when!(sweep(&mut core, &state.data_dir, now_ts(), |event, card| emit(&state.app, event, card)) => save_core_locked(&state.data_dir, &mut core));
+                let Ok(dir) = state.profile() else { continue };
+                when!(sweep(&mut core, dir, now_ts(), |event, card| emit(&state.app, event, card)) => save_core_locked(dir, &mut core));
             }
             crate::llm::budget::try_drain_batch(&state);
         }
@@ -245,12 +248,13 @@ pub(crate) fn test_answer(core: &mut Core, dir: &Path, id: &str, answer: Option<
 
 fn finish(state: &Arc<AppState>, id: &str, action: Resolution) -> Result<Card, &'static str> {
     let mut core = state.core.lock();
-    let card = resolve(&mut core, &state.data_dir, id, action)?;
+    let dir = state.profile()?;
+    let card = resolve(&mut core, dir, id, action)?;
     if card.awaiting_prompt() {
         core.card_files.active_prompts.insert(card.id.clone());
     }
     when!(card.review.is_none() => crate::memory::consumed(state, &mut core, &card));
-    crate::state::save_auxiliary(&state.data_dir, &mut core);
+    crate::state::save_auxiliary(dir, &mut core);
     drop(core);
     emit(&state.app, "card:updated", &card);
     Ok(card)
@@ -304,7 +308,8 @@ state_command!(queue_answer -> Result<Card, &'static str>, |state, card_id: Stri
             let saved = {
                 let mut core = state.core.lock();
                 core.card_files.active_prompts.remove(&updated.id);
-                archive::prompt(&mut core, &state.data_dir, &updated)
+                state.lease.verify_root().map_err(anyhow::Error::from)
+                    .and_then(|_| archive::prompt(&mut core, &state.data_dir, &updated))
             };
             match saved {
                 Ok(true) => emit(&state.app, "prompt:generated", &updated.prompt_event()),
@@ -328,11 +333,12 @@ fn deliver(state: &AppState, card: Card, source: Origin) -> Option<InsertOutcome
         log::info!("Insight 投递被策略抑制 {reason}，主题 {}", card.theme);
         return None;
     }
-    let outcome = insert(&mut core, card.clone(), Some((&state.data_dir, source)), &|event, c| emit(app, event, c));
+    let Ok(dir) = state.profile() else { return Some(InsertOutcome::StorageFailed) };
+    let outcome = insert(&mut core, card.clone(), Some((dir, source)), &|event, c| emit(app, event, c));
     let inserted = outcome == InsertOutcome::Inserted;
     let hidden = core.settings.capsule_hidden;
     if outcome != InsertOutcome::StorageFailed {
-        crate::state::save_auxiliary(&state.data_dir, &mut core);
+        crate::state::save_auxiliary(dir, &mut core);
     }
     drop(core);
     if inserted && !matches!(source, Origin::Evidence(false)) {

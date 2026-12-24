@@ -191,6 +191,7 @@ pub struct AppState {
     pub(crate) briefings: Arc<crate::briefing::Briefings>,
     pub core: Mutex<Core>,
     pub(crate) key_writer: Mutex<()>,
+    pub(crate) settings_revision: Mutex<crate::settings::Revision>,
     pub data_dir: PathBuf,
     pub app: AppHandle,
     /// 本次进程的真实端点:HTTP 服务绑定成功后写一次,此前为空
@@ -214,15 +215,24 @@ impl AppState {
 
     pub(crate) fn init_in(app: &AppHandle, data_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
         let (data_dir, lease) = lease::acquire(&data_dir)?;
-        let (core, cognition_blocked) = load_persisted(&data_dir)?;
+        let (settings, revision) = crate::settings::load_versioned(&data_dir)?;
+        let (core, cognition_blocked) = load_with_settings(&data_dir, settings)?;
+        lease.verify_root()?;
         let briefings = Arc::new(crate::briefing::Briefings::with_lease(lease.clone()));
         let (app, core, endpoint) = (app.clone(), Mutex::new(core), Default::default());
-        Ok(Arc::new(Self { app, data_dir, core, cognition_blocked, endpoint, briefings, lease, key_writer: Mutex::new(()) }))
+        let settings_revision = Mutex::new(revision);
+        Ok(Arc::new(Self { app, data_dir, core, cognition_blocked, endpoint, briefings, lease, settings_revision, key_writer: Mutex::new(()) }))
     }
 
     queries! { pub project_dir(&self, path: &str) -> PathBuf = self.data_dir.join("projects").join(project_key(path)); }
 
+    pub(crate) fn profile(&self) -> Result<&Path, &'static str> {
+        self.lease.verify_root().map_err(|_| lease::UNAVAILABLE)?;
+        Ok(&self.data_dir)
+    }
+
     pub fn ensure_project_dir(&self, project_path: &str) -> io::Result<PathBuf> {
+        self.lease.verify_root()?;
         lease::project_directory(&self.data_dir, &project_key(project_path))
     }
 }
@@ -371,12 +381,17 @@ fn migrate_legacy(dir: &Path, key: &str, legacy: store::LegacyArtifacts) -> (sto
     (snapshot, recovery)
 }
 
+#[cfg(test)]
 pub(crate) fn load_persisted(dir: &Path) -> anyhow::Result<(Core, HashSet<String>)> {
+    load_with_settings(dir, crate::settings::load_settings(dir)?)
+}
+
+fn load_with_settings(dir: &Path, settings: Settings) -> anyhow::Result<(Core, HashSet<String>)> {
     use crate::events::recovery;
     use anyhow::Context;
 
     crate::queue::recover_resolution(dir)?;
-    let (mut blocked, mut core) = (HashSet::new(), Core::empty(crate::settings::load_settings(dir)?));
+    let (mut blocked, mut core) = (HashSet::new(), Core::empty(settings));
     let now = now_ts();
     let (delivered, withheld) = restore_cards(&mut core, dir, now);
     if let Err(error) = llm::budget::refresh(&mut core, dir) {
@@ -498,7 +513,9 @@ queries! {
 // 运行统计(设置面板诊断:适配器是否在打通 + §1.5 成功度量本地埋点)
 state_command!(stats_info -> StatsInfo, |state| {
     let mut core = state.core.lock();
-    when!(core.stats.roll_to_today() => crate::queue::save_metrics(&state.data_dir, &mut core));
+    if core.stats.roll_to_today() && let Ok(dir) = state.profile() {
+        crate::queue::save_metrics(dir, &mut core);
+    }
     core.stats_info()
 });
 

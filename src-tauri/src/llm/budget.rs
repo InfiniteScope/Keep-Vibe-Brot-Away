@@ -10,9 +10,11 @@ pub const BUDGET_EXCEEDED_PREFIX: &str = "[budget-exceeded]";
 const UNREADABLE: &str = "无法核实今日用量，已暂停模型分析。请检查本机日期和 budget.json。";
 const UNWRITABLE: &str = "上次用量未能保存，已取消该请求。请检查数据目录的写入权限后重试。";
 pub(crate) const BATCH_UNSAVED: &str = "暂存记录尚未写入磁盘，退出后可能丢失。请检查 batch.json 和数据目录的写入权限。";
+const BATCH_FULL: &str = "暂存队列已满，本次请求未能暂存。请先处理已有卡片。";
+const BATCH_CONFLICT: &str = "同一请求已有暂存结果或正在补发。已保留原记录，本次结果未另存。";
 
 pub(crate) fn storage_error(reason: &str) -> Option<&'static str> {
-    [UNREADABLE, UNWRITABLE, BATCH_UNSAVED].into_iter().find(|&s| s == reason)
+    [UNREADABLE, UNWRITABLE, BATCH_UNSAVED, BATCH_FULL, BATCH_CONFLICT, crate::state::lease::UNAVAILABLE].into_iter().find(|&s| s == reason)
 }
 
 pub(crate) fn deferred(reason: &str) -> bool {
@@ -71,7 +73,7 @@ pub(crate) fn test_charge(core: &mut Core, dir: &Path) -> bool {
 pub(crate) fn admit(state: &Arc<AppState>) -> Result<super::Config, String> {
     let cfg = super::config_checked(state)?;
     let mut core = state.core.lock();
-    let granted = charge(&mut core, &state.data_dir)?;
+    let granted = charge(&mut core, state.profile()?)?;
     return_if!(granted, Ok(cfg));
     if !std::mem::replace(&mut core.budget_toast_shown, true) {
         drop(core);
@@ -122,6 +124,10 @@ fn reserve(core: &mut Core) -> Option<BatchItem> {
     (core.budget.used < core.settings.daily_budget).then(|| core.pending_batch.pop_front()).flatten()
 }
 
+fn keep_draft(outcome: queue::InsertOutcome) -> bool {
+    matches!(outcome, queue::InsertOutcome::StorageFailed | queue::InsertOutcome::QueueFull)
+}
+
 impl BatchItem {
     queries! { pub(crate) fresh(now: i64) -> impl Fn(&Self) -> bool = move |b| now.saturating_sub(b.created_at) < BATCH_TTL_SECS; }
 
@@ -130,7 +136,7 @@ impl BatchItem {
     pub(crate) async fn deliver(self, state: &Arc<AppState>, retry: bool) -> Result<(crate::queue::InsertOutcome, bool), String> {
         if state.core.lock().card_files.retry_blocked() {
             if !retry {
-                self.defer(state)?;
+                self.defer(&mut state.core.lock(), state.profile()?, None)?;
             }
             return Ok((queue::InsertOutcome::StorageFailed, false));
         }
@@ -142,7 +148,7 @@ impl BatchItem {
                 Ok(cfg) => super::analyze(state, cfg, &self.pass, &self.project_path).await?,
                 Err(e) if retry => return Err(e),
                 Err(e) if deferred(&e) => {
-                    self.defer(state)?;
+                    self.defer(&mut state.core.lock(), state.profile()?, None)?;
                     return Err(e);
                 }
                 Err(_) => super::AnalysisOut::fallback(&self.pass, &self.project_path),
@@ -152,35 +158,41 @@ impl BatchItem {
                 // normalized response for the next slot, including on disk.
                 let mut core = state.core.lock();
                 core.batch.stage(&self, &analysis);
-                crate::state::save_batch(&state.data_dir, &mut core)?;
+                crate::state::save_batch(state.profile()?, &mut core)?;
             }
             analysis
         };
         let model = analysis.from_llm;
         let id = retry.then(|| self.delivery_id());
         let outcome = queue::push_analysis(state, analysis.clone(), self.ref_event_id.clone(), id);
-        if !retry && outcome == queue::InsertOutcome::StorageFailed {
-            let mut core = state.core.lock();
-            core.batch.stage(&self, &analysis);
-            push_batch(&mut core, self, false);
-            crate::state::save_batch(&state.data_dir, &mut core)?;
+        if !retry && keep_draft(outcome) {
+            self.defer(&mut state.core.lock(), state.profile()?, Some(&analysis))?;
         }
         Ok((outcome, model))
     }
 
-    fn defer(self, state: &AppState) -> Result<(), &'static str> {
-        let mut core = state.core.lock();
-        push_batch(&mut core, self, false);
+    fn defer(self, core: &mut Core, dir: &Path, draft: Option<&AnalysisOut>) -> Result<(), &'static str> {
+        // Never silently evict a saved draft or the slot of an in-flight request.
+        let fresh = BatchItem::fresh(now_ts());
+        let protected = core.pending_batch.iter().filter(|b| fresh(b) && core.batch.has_draft(b)).count();
+        reject_if!(protected + usize::from(core.batch.active.is_some()) >= BATCH_MAX, BATCH_FULL);
+        if let Some(analysis) = draft {
+            // Two immediate requests for the same event can finish in the same second.
+            let active = core.batch.active.as_ref().is_some_and(|b| b.delivery_id() == self.delivery_id());
+            reject_if!(active || core.batch.has_draft(&self), BATCH_CONFLICT);
+            core.batch.stage(&self, analysis);
+        }
+        push_batch(core, self, false);
         // A failed commit may still need recovery. Never start another
         // card write, reset its warning, or spend another slot here.
-        crate::state::save_batch(&state.data_dir, &mut core)
+        crate::state::save_batch(dir, core)
     }
 }
 
 fn finish_retry(core: &mut Core, dir: &Path, outcome: &Result<(queue::InsertOutcome, bool), String>) {
     let Some(item) = core.batch.active.take() else { return };
     let retry = match outcome {
-        Ok((status, _)) => matches!(status, queue::InsertOutcome::StorageFailed | queue::InsertOutcome::QueueFull),
+        Ok((status, _)) => keep_draft(*status),
         Err(reason) => deferred(reason),
     };
     if retry {
@@ -192,8 +204,9 @@ fn finish_retry(core: &mut Core, dir: &Path, outcome: &Result<(queue::InsertOutc
 pub fn try_drain_batch(state: &Arc<AppState>) {
     let item = {
         let mut core = state.core.lock();
-        return_if!(core.pending_batch.is_empty() || refresh(&mut core, &state.data_dir).is_err());
-        return_if!(crate::state::save_batch(&state.data_dir, &mut core).is_err());
+        return_if!(core.pending_batch.is_empty());
+        let Ok(dir) = state.profile() else { return };
+        return_if!(refresh(&mut core, dir).is_err() || crate::state::save_batch(dir, &mut core).is_err());
         let Some(item) = reserve(&mut core) else { return };
         core.batch.active = Some(item.clone());
         item
@@ -206,7 +219,8 @@ pub fn try_drain_batch(state: &Arc<AppState>) {
         if matches!(outcome, Ok((queue::InsertOutcome::Inserted, _))) {
             crate::state::process_tests::checkpoint(&state.data_dir.join("batch.json"), "delivered");
         }
-        finish_retry(&mut state.core.lock(), &state.data_dir, &outcome);
+        let Ok(dir) = state.profile() else { return log::warn!("暂存目录无法确认，停止自动补发。") };
+        finish_retry(&mut state.core.lock(), dir, &outcome);
         match outcome {
             Ok((queue::InsertOutcome::StorageFailed, _)) => log::warn!("卡片未能保存，已暂停自动补发。"),
             Ok((queue::InsertOutcome::QueueFull, _)) => log::info!("队列已满，保留已生成的卡片等待补发。"),
@@ -227,7 +241,7 @@ records! { output
 // 设置面板查询:今日已用 / 上限 / 被拒次数
 state_command!(budget_info -> BudgetInfo, |state| {
     let mut core = state.core.lock();
-    let warning = refresh(&mut core, &state.data_dir).err().or(core.budget_write_failed.then_some(UNWRITABLE));
+    let warning = state.profile().and_then(|dir| refresh(&mut core, dir)).err().or(core.budget_write_failed.then_some(UNWRITABLE));
     BudgetInfo { used: core.budget.used, limit: core.settings.daily_budget, rejected: core.budget.rejected, warning }
 });
 
@@ -371,6 +385,62 @@ mod tests {
         core.batch.active = Some(retry);
         finish_retry(&mut core, dir, &Ok((queue::InsertOutcome::Inserted, true)));
         assert!(crate::state::load_persisted(dir).unwrap().0.pending_batch.is_empty());
+    }
+
+    #[test]
+    fn immediate_draft_survives_a_full_queue_and_a_restart_at_the_budget_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        crate::settings::save_settings(dir, &Settings { daily_budget: 1, ..Default::default() }).unwrap();
+        let (mut core, _) = crate::state::load_persisted(dir).unwrap();
+        let pass = GatePass { branch: gate::Branch::Review, score: 80, p0: false, theme_hint: "review".into(), reason: String::new() };
+        let item = BatchItem { pass, project_path: "app".into(), ref_event_id: "event".into(), created_at: now_ts() };
+        assert!(charge(&mut core, dir).unwrap());
+        core.queue.extend((0..MAX_PENDING).map(|n| Card { id: n.to_string(), status: "pending".into(), ..Default::default() }));
+        let draft = AnalysisOut { text: "first response".into(), from_llm: true, ..Default::default() };
+        let card = Card { id: "late".into(), status: "pending".into(), text: draft.text.clone(), ..Default::default() };
+        let outcome = queue::insert_card(&mut core, card, &|_, _| panic!("queue full"));
+        assert_eq!(outcome, queue::InsertOutcome::QueueFull);
+        assert!(keep_draft(outcome));
+        item.clone().defer(&mut core, dir, Some(&draft)).unwrap();
+        assert!(reserve(&mut core).is_none());
+
+        let competing = AnalysisOut { text: "second response".into(), ..draft };
+        assert_eq!(item.clone().defer(&mut core, dir, Some(&competing)), Err(BATCH_CONFLICT));
+        let (mut core, _) = crate::state::load_persisted(dir).unwrap();
+        assert_eq!(core.pending_batch.len(), 1);
+        let retry = reserve(&mut core).unwrap();
+        assert_eq!(retry.delivery_id(), item.delivery_id());
+        let saved = core.batch.prepared(&retry).unwrap();
+        assert!(saved.from_llm);
+        assert_eq!(saved.text, "first response");
+        assert_eq!((core.budget.used, core.budget.rejected), (1, 0));
+    }
+
+    #[test]
+    fn a_full_batch_never_claims_to_save_an_item_by_discarding_an_existing_draft() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut core = Core::empty(Settings::default());
+        let item = |i: usize| BatchItem {
+            pass: GatePass { branch: gate::Branch::Review, score: 80, p0: false, theme_hint: "theme".into(), reason: String::new() },
+            project_path: "app".into(),
+            ref_event_id: i.to_string(),
+            created_at: now_ts(),
+        };
+        let draft = AnalysisOut { text: "prepared".into(), from_llm: true, ..Default::default() };
+        for i in 0..BATCH_MAX {
+            let request = item(i);
+            core.batch.stage(&request, &draft);
+            push_batch(&mut core, request, false);
+        }
+        crate::state::save_batch(dir, &mut core).unwrap();
+        let path = dir.join("batch.json");
+        let before = fs::read(&path).unwrap();
+        assert_eq!(item(BATCH_MAX).defer(&mut core, dir, Some(&draft)), Err(BATCH_FULL));
+        assert_eq!(item(BATCH_MAX).defer(&mut core, dir, None), Err(BATCH_FULL));
+        assert_eq!(core.pending_batch.len(), BATCH_MAX);
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     #[test]

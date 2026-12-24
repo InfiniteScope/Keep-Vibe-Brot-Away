@@ -69,12 +69,13 @@ pub(crate) async fn write(state: &Arc<AppState>, snapshot: CognitionSnapshot, al
         spawn_blocking(move || {
             // Cancellation of the caller must not release the profile while
             // this blocking write is still running.
-            let _lease = lease;
-            let Ok(target) = crate::state::lease::project_directory(&root, &snapshot.project_key) else {
+            let target = lease.verify_root().and_then(|_| crate::state::lease::project_directory(&root, &snapshot.project_key));
+            let Ok(target) = target else {
                 log::error!("无法安全打开项目目录，跳过快照写入。");
                 return (snapshot, false);
             };
             let result = persist(&target, &snapshot, expected.as_deref());
+            drop(lease);
             let saved = match result {
                 Ok(()) => true,
                 Err(e @ store::CognitionStoreError::Durability { .. }) => {

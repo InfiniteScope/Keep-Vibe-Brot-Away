@@ -13,6 +13,47 @@ fn is_temporary(name: &str) -> bool {
         .is_ok_and(|u| u.get_version() == Some(uuid::Version::Random) && u.get_variant() == uuid::Variant::RFC4122 && temporary_name(u) == name)
 }
 
+// Unix first publication links the synced temporary file before removing its
+// staging name. A standalone ledger has no startup sweep. Under its project
+// lock, finish only that specific publication and leave other writers' staging
+// files alone. A second ordinary name or a third link remains a hard failure.
+#[cfg(unix)]
+pub(super) fn finish_snapshot_link(dir: &Path, key: &str, writer: &super::Writer) -> io::Result<()> {
+    use super::COGNITION_FILE;
+    use cap_fs_ext::MetadataExt;
+    use std::io::Read;
+
+    let path = dir.join(COGNITION_FILE);
+    let linked = match fs::symlink_metadata(&path) {
+        Ok(info) if info.is_file() && info.nlink() == 2 => info,
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let same = |m: &cap_std::fs::Metadata| m.is_file() && m.nlink() == 2 && m.dev() == linked.dev() && m.ino() == linked.ino();
+    let directory = project::open(dir)?;
+    for entry in directory.entries()? {
+        let name = entry?.file_name();
+        if !name.to_str().is_some_and(is_temporary) || !same(&directory.symlink_metadata(&name)?) {
+            continue;
+        }
+        let mut file = project::file(&directory, COGNITION_FILE)?;
+        reject_if!(!same(&file.metadata()?), io::ErrorKind::InvalidData.into());
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        reject_if!(
+            !super::decode(&path, key, &bytes).is_ok_and(|(version, _)| version == super::COGNITION_SCHEMA_VERSION)
+                || !same(&directory.symlink_metadata(COGNITION_FILE)?)
+                || !same(&directory.symlink_metadata(&name)?),
+            io::ErrorKind::InvalidData.into()
+        );
+        writer.verify_root()?;
+        directory.remove_file(name)?;
+        return super::sync_parent_directory(&path);
+    }
+    Ok(())
+}
+
 fn regular_file(entry: &cap_std::fs::DirEntry) -> io::Result<bool> {
     // DirEntry::metadata does not follow a symbolic link. Also skip Windows
     // reparse points that look like regular files to std::fs::FileType.

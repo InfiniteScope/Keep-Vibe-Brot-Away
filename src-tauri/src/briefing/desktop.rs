@@ -179,6 +179,9 @@ impl Project {
                 return Ok(None);
             }
         }
+        if next.vault != current.vault || next.preferences != current.preferences {
+            next.to_mut().vault_attempt = None;
+        }
         self.save(next.into_owned())?;
         *self.simulation.lock() = None;
         Ok(issued)

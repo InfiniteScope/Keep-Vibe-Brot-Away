@@ -4,6 +4,7 @@
 //! v3 keeps v2 binaries from silently discarding decisions and acknowledgements.
 
 use crate::prelude::*;
+use crate::state::lease::Writer;
 use std::io::Write;
 
 mod interrupted;
@@ -100,62 +101,72 @@ pub(crate) fn read_bytes(path: &Path) -> StoreResult<Option<Vec<u8>>> {
 }
 
 pub fn load(dir: &Path, key: &str) -> StoreResult<Option<CognitionSnapshot>> {
-    read_snapshot(dir, key, false)
+    read_snapshot(dir, key, None)
 }
 
 /// Only startup may migrate. Read-only projections never race the project writer.
 pub(crate) fn restore(dir: &Path, key: &str) -> StoreResult<Option<CognitionSnapshot>> {
     return_if!(missing_directory(dir), Ok(None));
-    let _writer = project_writer(dir)?;
+    let writer = project_writer(dir)?;
     if let Err(error) = cleanup_interrupted_writes(dir) {
         log::warn!("认知临时文件未能清理，保留原件并继续校验快照。{:?}", error.kind());
     }
-    read_snapshot(dir, key, true)
+    read_snapshot(dir, key, Some(&writer))
 }
 
 fn missing_directory(dir: &Path) -> bool {
     fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
-fn project_writer(dir: &Path) -> StoreResult<crate::state::lease::Writer> {
+fn project_writer(dir: &Path) -> StoreResult<Writer> {
     fs::create_dir_all(dir).map_err(|e| CognitionStoreError::io("create directory for", dir, e))?;
     crate::state::lease::exclusive(dir).map_err(|e| CognitionStoreError::io("lock writer for", dir, e))
+}
+
+fn verify_writer(dir: &Path, writer: &Writer) -> StoreResult<()> {
+    writer.verify_root().map_err(|e| CognitionStoreError::io("verify writer for", dir, e))
+}
+
+// Resolve aliases before choosing a profile, then write to that same path.
+// Never create a missing component just to resolve a following "..": doing
+// that after selecting a lock could change an independent path into a profile.
+fn write_directory(dir: &Path) -> io::Result<PathBuf> {
+    use crate::state::lease;
+    let absolute = std::path::absolute(dir)?;
+    if let Some(parent) = absolute.parent()
+        && parent.file_name().is_some_and(|s| s.eq_ignore_ascii_case("projects"))
+        && !missing_directory(parent)
+    {
+        lease::check_directory(parent)?;
+    }
+    let mut existing = absolute.as_path();
+    while missing_directory(existing) {
+        reject_if!(existing.file_name().is_none(), io::ErrorKind::InvalidInput.into());
+        existing = existing.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    }
+    if existing == absolute {
+        lease::check_directory(existing)?;
+    }
+    let mut target = existing.canonicalize()?;
+    if existing != absolute {
+        target.push(absolute.strip_prefix(existing).expect("ancestor of the requested directory"));
+    }
+    Ok(target)
 }
 
 // The public store also supports independent ledgers. A ledger in the
 // application's projects/<key> layout belongs to its profile: take that
 // lock first, even on a first save where the project doesn't yet exist.
-fn profile_writer(dir: &Path, key: &str) -> StoreResult<Option<crate::state::lease::Writer>> {
-    use crate::state::lease;
+fn profile_writer(dir: &Path, key: &str) -> StoreResult<(PathBuf, Option<Writer>)> {
     let error = |e| CognitionStoreError::io("lock profile for", dir, e);
-    let absolute = std::path::absolute(dir).map_err(error)?;
-    if let Some(parent) = absolute.parent()
-        && parent.file_name().is_some_and(|s| s.eq_ignore_ascii_case("projects"))
-        && !missing_directory(parent)
-    {
-        lease::check_directory(parent).map_err(error)?;
-    }
-    let mut path = absolute.as_path();
-    let existing;
-    if !missing_directory(path) {
-        lease::check_directory(path).map_err(error)?;
-        existing = path.canonicalize().map_err(error)?;
-        path = &existing;
-    }
-    let Some(parent) = path.parent() else { return Ok(None) };
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else { return Ok(None) };
-    return_if!(name.len() != 16 || !name.bytes().all(|b| b.is_ascii_hexdigit()), Ok(None));
-    let projects = if missing_directory(parent) {
-        parent.to_owned()
-    } else {
-        lease::check_directory(parent).map_err(error)?;
-        parent.canonicalize().map_err(error)?
-    };
-    return_if!(!projects.file_name().is_some_and(|s| s.eq_ignore_ascii_case("projects")), Ok(None));
-    let Some(root) = projects.parent() else { return Ok(None) };
+    let path = write_directory(dir).map_err(error)?;
+    let root = path.parent().filter(|p| p.file_name().is_some_and(|s| s.eq_ignore_ascii_case("projects"))).and_then(Path::parent);
+    let name = path.file_name().and_then(|s| s.to_str()).filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    let (Some(root), Some(name)) = (root, name) else { return Ok((path, None)) };
     reject_if!(key != name, CognitionStoreError::ProjectKeyMismatch { path: dir.into(), expected: name.into(), found: key.into() });
     fs::create_dir_all(root).map_err(error)?;
-    lease::exclusive(root).map(Some).map_err(error)
+    let writer = crate::state::lease::exclusive(root).map_err(error)?;
+    Ok((path, Some(writer)))
 }
 
 // Check the schema before applying any serde defaults. Some fields may be
@@ -226,17 +237,20 @@ pub(crate) fn backup_checked(backup: &Path, original: &[u8]) -> StoreResult<()> 
     Ok(())
 }
 
-fn read_snapshot(dir: &Path, key: &str, migrate: bool) -> StoreResult<Option<CognitionSnapshot>> {
+fn read_snapshot(dir: &Path, key: &str, migrate: Option<&Writer>) -> StoreResult<Option<CognitionSnapshot>> {
     let path = dir.join(COGNITION_FILE);
     let Some(original) = read_bytes(&path)? else { return Ok(None) };
     let (version, snapshot) = decode(&path, key, &original)?;
-    if migrate && version != COGNITION_SCHEMA_VERSION {
+    if let Some(writer) = migrate
+        && version != COGNITION_SCHEMA_VERSION
+    {
+        verify_writer(dir, writer)?;
         let backup = dir.join(format!("cognition.v{version}-{}.json", short_id(&original, 16)));
         backup_checked(&backup, &original)?;
         // A different process could have written a newer snapshot while
         // the backup was being created. Never replace that revision.
         reject_if!(read_bytes(&path)?.as_deref() != Some(original.as_slice()), CognitionStoreError::InvalidState { path });
-        publish_snapshot(dir, key, &snapshot, replace_file)?;
+        publish_snapshot(dir, key, &snapshot, writer, replace_file)?;
     }
     Ok(Some(snapshot))
 }
@@ -256,8 +270,11 @@ pub fn load_legacy(project_dir: &Path) -> StoreResult<Option<LegacyArtifacts>> {
 }
 
 /// Normal writes never perform a schema migration or overwrite a broken file.
-fn current_snapshot(dir: &Path, key: &str) -> StoreResult<Option<CognitionSnapshot>> {
+fn current_snapshot(dir: &Path, key: &str, writer: &Writer) -> StoreResult<Option<CognitionSnapshot>> {
+    verify_writer(dir, writer)?;
     let path = dir.join(COGNITION_FILE);
+    #[cfg(unix)]
+    interrupted::finish_snapshot_link(dir, key, writer).map_err(|e| CognitionStoreError::io("finish publication of", &path, e))?;
     let Some(bytes) = read_bytes(&path)? else { return Ok(None) };
     let (version, snapshot) = decode(&path, key, &bytes)?;
     reject_if!(version != COGNITION_SCHEMA_VERSION, CognitionStoreError::InvalidState { path });
@@ -267,33 +284,36 @@ fn current_snapshot(dir: &Path, key: &str) -> StoreResult<Option<CognitionSnapsh
 /// Replace a complete snapshot unconditionally, after validating the previous
 /// file under the project lease. Read-modify-write callers use [`save_if_current`].
 pub fn save(project_dir: &Path, expected_project_key: &str, snapshot: &CognitionSnapshot) -> StoreResult<PathBuf> {
-    let _profile = profile_writer(project_dir, expected_project_key)?;
-    let _writer = project_writer(project_dir)?;
-    let current = current_snapshot(project_dir, expected_project_key)?;
-    commit(project_dir, expected_project_key, snapshot, current)
+    let (target, _profile) = profile_writer(project_dir, expected_project_key)?;
+    let writer = project_writer(&target)?;
+    let current = current_snapshot(&target, expected_project_key, &writer)?;
+    commit(&target, expected_project_key, snapshot, current, &writer)?;
+    Ok(project_dir.join(COGNITION_FILE))
 }
 
 /// Hold the project lease from the persisted ID check through publication.
 /// Pass `None` for a first write. Changed data must have a fresh snapshot ID.
 pub fn save_if_current(dir: &Path, key: &str, snapshot: &CognitionSnapshot, expected: Option<&str>) -> StoreResult<PathBuf> {
     reject_if!(expected.is_some() && missing_directory(dir), CognitionStoreError::InvalidState { path: dir.join(COGNITION_FILE) });
-    let _profile = profile_writer(dir, key)?;
-    save_under_lease(dir, key, snapshot, expected)
+    let (target, _profile) = profile_writer(dir, key)?;
+    save_under_lease(&target, key, snapshot, expected)?;
+    Ok(dir.join(COGNITION_FILE))
 }
 
 /// Startup recovery and runtime writers already hold the profile lock.
 pub(crate) fn save_under_lease(dir: &Path, key: &str, snapshot: &CognitionSnapshot, expected: Option<&str>) -> StoreResult<PathBuf> {
     let stale = || CognitionStoreError::InvalidState { path: dir.join(COGNITION_FILE) };
     reject_if!(expected.is_some() && missing_directory(dir), stale());
-    let _writer = project_writer(dir)?;
-    let current = current_snapshot(dir, key)?;
+    let writer = project_writer(dir)?;
+    let current = current_snapshot(dir, key, &writer)?;
     reject_if!(current.as_ref().map(|s| s.snapshot_id.as_str()) != expected, stale());
-    commit(dir, key, snapshot, current)
+    commit(dir, key, snapshot, current, &writer)
 }
 
-fn commit(dir: &Path, key: &str, snapshot: &CognitionSnapshot, current: Option<CognitionSnapshot>) -> StoreResult<PathBuf> {
+fn commit(dir: &Path, key: &str, snapshot: &CognitionSnapshot, current: Option<CognitionSnapshot>, writer: &Writer) -> StoreResult<PathBuf> {
     if current.as_ref().is_some_and(|s| s.snapshot_id == snapshot.snapshot_id) {
         reject_if!(current.as_ref() != Some(snapshot), CognitionStoreError::InvalidState { path: dir.join(COGNITION_FILE) });
+        verify_writer(dir, writer)?;
         return Ok(dir.join(COGNITION_FILE));
     }
     let first = current.is_none();
@@ -301,11 +321,11 @@ fn commit(dir: &Path, key: &str, snapshot: &CognitionSnapshot, current: Option<C
     // Even a creator outside the lease protocol must not lose its file
     // between our first-write check and publication (including legacy import).
     let publish = if first { publish_new_file } else { replace_file };
-    publish_snapshot(dir, key, snapshot, publish)
+    publish_snapshot(dir, key, snapshot, writer, publish)
 }
 
 fn publish_snapshot(
-    project_dir: &Path, expected_project_key: &str, snapshot: &CognitionSnapshot, publish: fn(&Path, &Path) -> io::Result<()>,
+    project_dir: &Path, expected_project_key: &str, snapshot: &CognitionSnapshot, writer: &Writer, publish: fn(&Path, &Path) -> io::Result<()>,
 ) -> StoreResult<PathBuf> {
     let target = project_dir.join(COGNITION_FILE);
     validate_snapshot(&target, expected_project_key, snapshot)?;
@@ -315,7 +335,11 @@ fn publish_snapshot(
     let mut payload = serde_json::to_vec_pretty(snapshot).map_err(|e| CognitionStoreError::json("encode", &target, e))?;
     payload.push(b'\n');
 
-    write_atomic_using(&target, &payload, publish)?;
+    verify_writer(project_dir, writer)?;
+    write_atomic_using(&target, &payload, |temp, dest| {
+        writer.verify_root()?;
+        publish(temp, dest)
+    })?;
     Ok(target)
 }
 

@@ -18,14 +18,40 @@ pub(super) fn try_open(dir: &Path) -> anyhow::Result<(tauri::App<tauri::Wry>, Ar
     Ok((app, state))
 }
 
-async fn reply(State(calls): State<PathBuf>, Json(request): Json<Value>) -> String {
+#[derive(Clone)]
+struct Provider {
+    calls: PathBuf,
+    fill_last_slot: Option<Arc<AppState>>,
+}
+
+async fn reply(State(provider): State<Provider>, Json(request): Json<Value>) -> String {
     assert_eq!(request["model"], "local-fixture");
-    let mut file = fs::OpenOptions::new().append(true).create(true).open(calls).unwrap();
+    let mut file = fs::OpenOptions::new().append(true).create(true).open(provider.calls).unwrap();
     file.write_all(b"x").unwrap();
     file.sync_all().unwrap();
+    // Reaching the provider proves admission already succeeded. Commit the
+    // competing card before returning even the first byte of the response.
+    if let Some(state) = provider.fill_last_slot {
+        let mut core = state.core.lock();
+        assert_eq!(core.pending().count(), MAX_PENDING - 1);
+        queue::test_insert(&mut core, &state.data_dir, incoming("competing")).unwrap();
+        assert_eq!(core.pending().count(), MAX_PENDING);
+    }
     let answer = json!({"type":"review","severity":"P1","theme":"account","text":"prepared response"});
     let chunk = json!({"choices":[{"delta":{"content":answer.to_string()}}]});
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+async fn model_server(state: &Arc<AppState>, fill_last_slot: bool) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = Provider { calls: state.data_dir.join("model-calls"), fill_last_slot: fill_last_slot.then(|| state.clone()) };
+    let router = Router::new().route("/chat/completions", post(reply)).with_state(provider);
+    let mut core = state.core.lock();
+    core.settings.model = "local-fixture".into();
+    core.settings.provider = "openai".into();
+    core.settings.base_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+    core.project_live(PROJECT);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() })
 }
 
 async fn wait_for(mut condition: impl FnMut() -> bool) {
@@ -41,18 +67,8 @@ async fn wait_for(mut condition: impl FnMut() -> bool) {
 pub(super) fn deliver(dir: &Path) -> String {
     let (_app, state) = open(dir);
     tauri::async_runtime::block_on(async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let router = Router::new().route("/chat/completions", post(reply)).with_state(dir.join("model-calls"));
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let count = {
-            let mut core = state.core.lock();
-            core.settings.model = "local-fixture".into();
-            core.settings.provider = "openai".into();
-            core.settings.base_url = Some(base);
-            core.project_live(PROJECT);
-            core.pending_batch.len()
-        };
+        let server = model_server(&state, false).await;
+        let count = state.core.lock().pending_batch.len();
         llm::budget::try_drain_batch(&state);
         wait_for(|| state.core.lock().batch.active.is_none()).await;
         server.abort();
@@ -65,6 +81,24 @@ pub(super) fn deliver(dir: &Path) -> String {
             "delivered"
         }
         .to_owned()
+    })
+}
+
+pub(super) fn immediate(dir: &Path) -> String {
+    let (_app, state) = open(dir);
+    tauri::async_runtime::block_on(async {
+        let server = model_server(&state, true).await;
+        state.core.lock().project_live(PROJECT).events.push_back(NormalizedEvent {
+            id: "immediate".into(),
+            project_path: PROJECT.into(),
+            event_type: "turn.ended".into(),
+            ts: now_ts(),
+            ..Default::default()
+        });
+        let outcome = crate::http::run(state, true, Some(project_key(PROJECT))).await;
+        server.abort();
+        assert!(matches!(outcome, crate::http::PipelineOutcome::Rejected(_, reason) if reason.contains("已暂存")));
+        "retained".to_owned()
     })
 }
 
@@ -148,7 +182,7 @@ pub(super) fn interrupted_handoff() {
     let mut lab = Lab::new();
     let root = lab.root.path().join("fixture");
     fs::create_dir(&root).unwrap();
-    let result = quiet("git").into_std().args(["init", "--quiet", "--template="]).arg(&root).output().unwrap();
+    let result = workunit::git::git_command(root.to_str().unwrap(), &["init", "--quiet", "--template="]).into_std().output().unwrap();
     assert!(result.status.success(), "{result:?}");
     fs::write(root.join("README.md"), "# Tide\n\n核对潮位观测。\n").unwrap();
     let view = |lab: &mut Lab| -> Value { serde_json::from_str(&lab.one(Action::Handoff(Read), None).finish()).unwrap() };

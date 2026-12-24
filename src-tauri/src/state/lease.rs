@@ -6,6 +6,7 @@ use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::fs::{OpenOptions, OpenOptionsExt};
 
 pub(crate) const LOCK_NAME: &str = ".kvba-writer.lock";
+pub(crate) const UNAVAILABLE: &str = "无法确认当前 KVBA 数据目录，请检查目录后重启。";
 #[derive(Debug, thiserror::Error)]
 #[error("另一个 KVBA 进程正在使用此数据目录，请先退出该实例再重试。")]
 pub(crate) struct Busy;
@@ -25,8 +26,23 @@ pub(crate) fn check_directory(path: &Path) -> io::Result<()> {
 #[derive(Debug)]
 pub(crate) struct Writer {
     _file: fs::File,
-    #[cfg(unix)]
     _directory: fs::File,
+    root: PathBuf,
+    identity: (u64, u64),
+}
+
+impl Writer {
+    /// A lease follows the directory handle through a rename. A stored
+    /// pathname does not. Refuse operations on a replacement directory,
+    /// even if another instance has populated it with identical files.
+    pub(crate) fn verify_root(&self) -> io::Result<()> {
+        check_directory(&self.root)?;
+        let info = project::open(&self.root)?.dir_metadata()?;
+        if self.identity != (info.dev(), info.ino()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "KVBA 数据目录已被替换，请重新启动。"));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn exclusive(dir: &Path) -> io::Result<Writer> {
@@ -37,8 +53,12 @@ pub(crate) fn exclusive(dir: &Path) -> io::Result<Writer> {
     let directory = {
         let handle = fs::File::open(dir)?;
         handle.try_lock()?;
-        handle
+        Dir::from_std_file(handle)
     };
+    #[cfg(windows)]
+    let directory = project::open(dir)?;
+    let info = directory.dir_metadata()?;
+    let identity = (info.dev(), info.ino());
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).follow(FollowSymlinks::No);
     #[cfg(windows)]
@@ -49,16 +69,14 @@ pub(crate) fn exclusive(dir: &Path) -> io::Result<Writer> {
     }
     #[cfg(unix)]
     options.mode(0o600);
-    let file = project::open(dir)?.open_with(LOCK_NAME, &options)?;
+    let file = directory.open_with(LOCK_NAME, &options)?;
     let info = file.metadata()?;
     reject_if!(!info.is_file() || info.len() != 0 || info.nlink() != 1, io::ErrorKind::InvalidData.into());
     let handle = file.into_std();
     handle.try_lock()?;
-    Ok(Writer {
-        _file: handle,
-        #[cfg(unix)]
-        _directory: directory,
-    })
+    let writer = Writer { _file: handle, _directory: directory.into_std_file(), root: std::path::absolute(dir)?, identity };
+    writer.verify_root()?;
+    Ok(writer)
 }
 
 /// Acquire before any cleanup, migration, receipt replay or endpoint publication.
@@ -87,6 +105,31 @@ pub(crate) fn project_directory(dir: &Path, key: &str) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_directory_replacement_does_not_inherit_the_first_writers_authority() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("data");
+        let moved = parent.path().join("archived");
+        let (_, first) = acquire(&dir).unwrap();
+        let result = fs::rename(&dir, &moved);
+        // Some Windows filesystems prohibit renaming a directory while
+        // the writer anchor is open. This also keeps the two profiles apart.
+        #[cfg(windows)]
+        if let Err(error) = &result {
+            assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error}");
+            first.verify_root().unwrap();
+            assert!(acquire(&dir).unwrap_err().is::<Busy>());
+            return;
+        }
+        result.unwrap();
+        let (_, next) = acquire(&dir).unwrap();
+        next.verify_root().unwrap();
+        assert_eq!(first.verify_root().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(acquire(&moved).unwrap_err().is::<Busy>());
+        drop(first);
+        acquire(&moved).unwrap();
+    }
 
     #[test]
     fn exclusions_precede_cleanup_and_follow_the_directory() {

@@ -87,6 +87,39 @@ fn bind_vault(project: &Project, path: &std::path::Path) {
     confirm(project, Proposal::Vault { root: path.into(), folder: "KVBA/日报".into() });
 }
 
+/// Called only by the isolated state worker. Never inherit a real Vault,
+/// user configuration, a listener or an application data directory.
+pub(crate) fn test_vault_export(profile: &Path, vault: &Path) -> Result<PathBuf> {
+    use crate::state::lease;
+    let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+    assert_eq!(root.parent().unwrap(), std::env::temp_dir().canonicalize().unwrap());
+    assert!(root.file_name().unwrap().to_str().unwrap().starts_with("kvba-writers-"));
+    assert_eq!(profile, Path::new("profile"));
+    assert_eq!(vault, Path::new("vault"));
+    let (profile, vault) = (root.join(profile), root.join(vault));
+    lease::check_directory(&vault).unwrap();
+    let service = Briefings::with_lease(Arc::new(lease::exclusive(&profile).unwrap()));
+    let dir = lease::project_directory(&profile, KEY).unwrap();
+    let first = cognition_store::load(&dir, KEY).unwrap().is_none();
+    if first {
+        cognition_store::save_under_lease(&dir, KEY, &snap(vec![unit(1, "login.rs")]), None).unwrap();
+    }
+    let p = service.project(KEY, dir)?;
+    p.refresh()?;
+    if first {
+        bind_vault(&p, &vault);
+    }
+    let book = p.view().unwrap();
+    let target = &book.vault.as_ref().unwrap().target;
+    assert_eq!(target.root, vault.canonicalize().unwrap());
+    assert_eq!(target.folder, "KVBA/日报");
+    let item = &book.items[0];
+    let path = target.directory(KEY, item).join(vault::filename(item, item.revision));
+    p.export()?;
+    assert_eq!(p.view().unwrap().unwritten(&target.id()).count(), 0);
+    Ok(path)
+}
+
 #[test]
 fn ingestion_to_all_three_renderers_uses_fact_allowlist() {
     let project_path = format!("C:/private/{SECRET}");

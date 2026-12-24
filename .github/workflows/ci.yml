@@ -81,9 +81,12 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
       - name: 独立进程写入与中断恢复
-        working-directory: src-tauri
-        run: cargo test --locked --lib state::process_tests::crash_recovery -- --ignored --exact --nocapture
+        run: node tools/gauntlet.mjs --process-only
 
       - name: Codex 本地接入、同秒回合与项目接手
         if: runner.os == 'Windows'

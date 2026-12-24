@@ -57,16 +57,27 @@ impl BatchItem {
 }
 
 pub(super) fn restore(dir: &Path, core: &mut Core, now: i64, committed: HashSet<String>, withheld: HashSet<String>) -> anyhow::Result<()> {
+    // Even an expired card may be the only proof of a paid delivery. Do not
+    // let a later queue cleanup erase it while we cannot reconcile the batch.
+    let unresolved = || {
+        committed
+            .iter()
+            .chain(&withheld)
+            .any(|id| id.strip_prefix("batch-").is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+    };
+    const UNVERIFIED: &str = "无法核对已补发的卡片。为避免重复投递，已保留原件。请检查 batch.json 后重启。";
     let bytes = match store::read_bytes(&dir.join("batch.json")) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Ok(()),
         Err(e) => {
+            anyhow::ensure!(!unresolved(), UNVERIFIED);
             log::warn!("无法读取暂存记录，保留原件。{e}");
             return Ok(());
         }
     };
     core.batch.hash = Some(blake3::hash(&bytes));
     let Ok(rows) = serde_json::from_slice::<Vec<Row>>(&bytes) else {
+        anyhow::ensure!(!unresolved(), UNVERIFIED);
         core.batch.damaged = true;
         log::warn!("暂存记录损坏，重写前会保留原件。");
         return Ok(());
@@ -196,6 +207,34 @@ mod tests {
             assert_eq!(core.pending_batch[0].ref_event_id, "other");
             queue::persist_queue(&mut core, dir).unwrap();
         }
+    }
+
+    #[test]
+    fn an_unreadable_batch_cannot_lose_the_last_delivery_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let batch = dir.join("batch.json");
+        let queue = dir.join("queue.json");
+        let mut sent = item("sent");
+        sent.created_at -= 3 * 3600;
+        let old = Card { id: sent.delivery_id(), status: "pending".into(), created_at: sent.created_at, ..Default::default() };
+        write_json(&queue, &[old]).unwrap();
+        let receipt = fs::read(&queue).unwrap();
+        fs::create_dir(&batch).unwrap();
+        assert!(load_persisted(dir).is_err());
+        assert_eq!(fs::read(&queue).unwrap(), receipt);
+        fs::remove_dir(&batch).unwrap();
+        fs::write(&batch, b"[{").unwrap();
+        assert!(load_persisted(dir).is_err());
+        assert_eq!(fs::read(&batch).unwrap(), b"[{");
+        assert_eq!(fs::read(&queue).unwrap(), receipt);
+
+        write_json(&batch, &[sent]).unwrap();
+        let (mut restored, _) = load_persisted(dir).unwrap();
+        assert!(restored.pending_batch.is_empty() && restored.queue.is_empty());
+        assert_eq!(fs::read(&batch).unwrap(), b"[]");
+        queue::persist_queue(&mut restored, dir).unwrap();
+        assert!(load_persisted(dir).unwrap().0.pending_batch.is_empty());
     }
 
     #[test]

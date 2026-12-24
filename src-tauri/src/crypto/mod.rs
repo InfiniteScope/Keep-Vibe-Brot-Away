@@ -182,11 +182,11 @@ impl Keyring {
 #[tauri::command]
 pub fn secrets_put(state: App<'_>, provider: String, key: String) -> Result<(), String> {
     reject_if!(!PROVIDERS.contains(&provider.as_str()), format!("不支持的 provider:{provider}"));
-    Keyring::new(&state.data_dir).set_in_profile(&state.key_writer, &provider, key.trim()).map_err(|e| format!("写入失败:{e}"))
+    Keyring::new(state.profile()?).set_in_profile(&state.key_writer, &provider, key.trim()).map_err(|e| format!("写入失败:{e}"))
 }
 
 // 测试是否已配置 provider(用于设置面板显示,不返回密钥)
-state_command!(secrets_test -> Vec<String>, |s| Keyring::new(&s.data_dir).present_providers());
+state_command!(secrets_test -> Vec<String>, |s| s.profile().map(|dir| Keyring::new(dir).present_providers()).unwrap_or_default());
 
 #[cfg(test)]
 mod tests {
