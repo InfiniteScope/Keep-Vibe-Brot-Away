@@ -1225,6 +1225,67 @@ async function draftPanel(t, errors) {
   return { page, click, custom:page.getByLabel("自定义反馈"), reply:page.getByLabel("你的回答") };
 }
 
+test("输入法选字时 Ctrl+Enter 不会只提交前半句，上屏后可完整提交一次", async t => {
+  const errors = [];
+  const { page, custom } = await draftPanel(t, errors);
+  const session = await page.context().newCDPSession(page);
+  await custom.fill("先核对");
+  await session.send("Input.imeSetComposition", { text: "登录页", selectionStart: 3, selectionEnd: 3 });
+  assert.equal(await custom.inputValue(), "先核对登录页");
+  await page.keyboard.press("Control+Enter");
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), []);
+  await session.send("Input.insertText", { text: "登录页" });
+  assert.equal(await custom.inputValue(), "先核对登录页");
+  await page.keyboard.press("Control+Enter");
+  await page.waitForFunction(() => window.mock.writes.length > 0);
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), [
+    ["queue_answer", { cardId: "a", answer: "自定义: 先核对登录页" }],
+  ]);
+  assert.deepEqual(errors, []);
+});
+
+test("输入法选字时 Esc 不关闭面板，退场输入框的迟到事件不能改写邻卡", async t => {
+  const errors = [];
+  const { page, custom, click, reply } = await draftPanel(t, errors);
+  await custom.fill("原卡已经确认");
+  await custom.evaluate(field => {
+    window.retired = field;
+    field.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape", isComposing: true }));
+  });
+  assert.equal(await custom.isVisible(), true);
+  await click("下一张");
+  await reply.fill("邻卡保留");
+  await page.evaluate(() => {
+    const field = window.retired;
+    field.value = "原卡迟到事件";
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    field.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  });
+  assert.equal(await reply.inputValue(), "邻卡保留");
+  await click("上一张");
+  assert.equal(await custom.inputValue(), "原卡已经确认");
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), []);
+  assert.deepEqual(errors, []);
+});
+
+test("输入法选字中原卡退场不会报错或把组词交给下一张", async t => {
+  const errors = [];
+  const { page, custom, reply } = await draftPanel(t, errors);
+  await custom.fill("先核对");
+  const session = await page.context().newCDPSession(page);
+  await session.send("Input.imeSetComposition", { text: "登录页", selectionStart: 3, selectionEnd: 3 });
+  await page.evaluate(async () => {
+    window.mock.queue.shift();
+    await window.mock.fire("card:dismissed");
+    await window.mock.fire("panel:show", { mode: "active", cardId: "b" });
+  });
+  await reply.waitFor();
+  assert.equal(await reply.inputValue(), "");
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), []);
+  assert.deepEqual(errors, []);
+});
+
 test("翻卡保留自定义展开态和各自草稿，通知和乱序刷新不串卡，取消只丢弃当前草稿", async t => {
   const errors = [];
   const { page, click, custom, reply } = await draftPanel(t, errors);

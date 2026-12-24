@@ -34,7 +34,7 @@ const asking = computed(() => currentCard.value?.type === "awareness" && !curren
 
 // Keep drafts only for live cards. Reordering, refreshing or hiding the panel
 // must not replace the object captured by an in-flight submission.
-type Draft = { projectPath: string; createdAt: number; open: boolean; text: string; saving: boolean };
+type Draft = { key: symbol; projectPath: string; createdAt: number; open: boolean; text: string; saving: boolean };
 const drafts = ref(new Map<string, Draft>());
 const draft = computed(() => currentCard.value && drafts.value.get(currentCard.value.id));
 watch(cards, queue => {
@@ -43,11 +43,24 @@ watch(cards, queue => {
     if (review || status !== "pending") continue;
     const old = drafts.value.get(id);
     live.set(id, old && old.projectPath === projectPath && old.createdAt === createdAt
-      ? old : { projectPath, createdAt, open: false, text: "", saving: false });
+      ? old : { key: Symbol(), projectPath, createdAt, open: false, text: "", saving: false });
   }
   drafts.value = live;
 }, { flush: "sync" });
 function clearAnswer(target: Draft) { target.text = ""; target.open = false; }
+// IME input can end while a stale card is being removed. A late event from
+// the detached textarea must never look up and edit its replacement.
+const editor = ref<HTMLTextAreaElement>();
+function editAnswer(event: Event) {
+  const field = editor.value, target = draft.value;
+  if (field && event.currentTarget === field && target && !target.saving) target.text = field.value;
+}
+const composing = (event: KeyboardEvent) => event.isComposing || event.keyCode === 229;
+function submitShortcut(event: KeyboardEvent) {
+  if (composing(event) || event.currentTarget !== editor.value) return;
+  event.preventDefault();
+  submitCustom();
+}
 watch(() => stats.value?.codexProject, (next, old) => {
   if (old !== undefined && next !== undefined && mode.value !== "idle") showQueue();
 });
@@ -117,7 +130,7 @@ function onHeaderPointerDown(e: PointerEvent) {
 }
 
 useWindow("keydown", e => {
-  if (e.key === "Escape") page.value === "queue" ? closePanel() : showQueue();
+  if (e.key === "Escape" && !composing(e)) page.value === "queue" ? closePanel() : showQueue();
 }, true);
 useWindow("pointerdown", () => scheduleHide(), true);
 useFocus(focused => {
@@ -226,9 +239,10 @@ useEvent<{ mode: string; cardId?: string | null }>("panel:show", async ({ mode: 
           <button class="outlined" :disabled="draft.saving" @click="draft.open = true">自定义…</button>
         </template>
         <template v-else>
-          <textarea v-model="draft.text" :readonly="draft.saving" class="custom-input" rows="2" maxlength="120"
+          <textarea ref="editor" :key="draft.key" :value="draft.text" :readonly="draft.saving" class="custom-input" rows="2" maxlength="120"
+            @input="editAnswer" @compositionend="editAnswer"
             :placeholder="asking ? (currentCard.theme === 'framework-unknown' ? '例如 Vue 3 或 Spring Boot' : '在这里输入你的回答') : '写下你的判断或补充…'"
-            :aria-label="asking ? '你的回答' : '自定义反馈'" @keydown.ctrl.enter="submitCustom" />
+            :aria-label="asking ? '你的回答' : '自定义反馈'" @keydown.ctrl.enter="submitShortcut" />
           <div class="flow push tight">
             <button v-if="!asking" class="text" :disabled="draft.saving" @click="clearAnswer(draft)">取消</button>
             <button class="primary" :disabled="working || !draft.text.trim()" @click="submitCustom">{{ asking ? "提交回答" : "提交" }}</button>
