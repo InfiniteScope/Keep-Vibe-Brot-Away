@@ -226,7 +226,7 @@ fn resolve(core: &mut Core, dir: &Path, id: &str, action: Resolution) -> Result<
     let (status, answer) = match &action {
         Resolution::Read => ("read", card.answer),
         Resolution::Skip => ("dismissed", "手动跳过".into()),
-        Resolution::Mute => ("dismissed", "不再问这类".into()),
+        Resolution::Mute => ("dismissed", "暂停此类 1 小时".into()),
         Resolution::Answer(answer) => {
             when!(card.kind == "review" && (answer.starts_with(UNSATISFIED_MARK) || answer.starts_with("自定义")) =>
                 card.optimized_prompt = PROMPT_PENDING_MARK.into());
@@ -486,7 +486,9 @@ mod tests {
         for (theme, action) in [("a", Resolution::Skip), ("b", Resolution::Mute)] {
             let card = mk_card(theme, "review", "info", "a.rs");
             core.queue.push_back(card.clone());
-            assert_eq!(resolve(&mut core, dir, &card.id, action).unwrap().status, "dismissed");
+            let resolved = resolve(&mut core, dir, &card.id, action).unwrap();
+            assert_eq!(resolved.status, "dismissed");
+            assert_eq!(resolved.answer, if theme == "a" { "手动跳过" } else { "暂停此类 1 小时" });
         }
         assert!(core.cooldowns.is_muted("b", now_ts()));
         assert_eq!(core.stats.answers, 0);

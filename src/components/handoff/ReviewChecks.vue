@@ -1,13 +1,23 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { when, type Handoff } from "../../lib/handoff";
+import { when, type Handoff, type PassGroup } from "../../lib/handoff";
 import Citations from "./Citations.vue";
 import MoreRows from "./MoreRows.vue";
 
-const props = defineProps<{ data: Handoff; disabled: boolean }>();
+const props = defineProps<{ data: Handoff; disabled: boolean; groups: PassGroup[] }>();
 const emit = defineEmits<{ accept: [id: string]; link: [id: string] }>();
 const issues = computed(() => [...props.data.pending].sort((a,b) => Number(a.accepted) - Number(b.accepted)));
 const subject = (id: string) => props.data.decisions.find(d => d.kind === "accept" && d.active && d.subject === id)?.reason;
+const records = ref<HTMLDetailsElement[]>([]);
+function reveal(kind: PassGroup["kind"]) {
+  const target = records.value.find(el => el.dataset.group === kind);
+  if (!target) return;
+  target.open = true;
+  const summary = target.querySelector("summary");
+  summary?.focus({ preventScroll: true });
+  summary?.scrollIntoView({ block: "start" });
+}
+defineExpose({ reveal });
 const query = ref("");
 const matches = computed(() => {
   const keyword = query.value.trim().toLowerCase();
@@ -21,7 +31,7 @@ const matches = computed(() => {
 <template>
   <section class="reading-section">
     <h3>仍待确认</h3>
-    <p v-if="!issues.length" class="reading-note">{{ data.passed.some(p => !p.stale)
+    <p v-if="!issues.length" class="reading-note">{{ groups.some(g => g.kind === "current" && g.items.length)
       ? "没有记录到未解决的问题。已通过的检查只适用于当时的执行范围。"
       : "尚未记录到未解决的问题，也没有适用于当前版本的检查结果。" }}</p>
     <MoreRows :items="issues" :limit="3" label="未决事项" v-slot="{ item }">
@@ -40,19 +50,21 @@ const matches = computed(() => {
         </div>
       </article>
     </MoreRows>
-    <details class="supplement">
-      <summary>通过记录（{{ data.passed.length }}）</summary>
-      <p class="reading-note">{{ data.passed.length ? "通过只适用于当时执行的检查。" : "尚无带明确通过结果的检查。测试定义只说明存在用例。" }}</p>
-      <MoreRows :items="data.passed" :limit="3" label="通过记录" v-slot="{ item }">
+    <!-- Keep the same run open when a disconnect moves it into history. -->
+    <details v-for="group in groups" :key="group.items[0]?.id ?? group.kind" ref="records" :data-group="group.kind" class="supplement">
+      <summary>{{ group.kind === "history" ? "历史通过记录" : "通过记录" }}（{{ group.items.length }}）</summary>
+      <p v-if="group.kind === 'history'" class="reading-note">历史结果不能证明当前版本通过，请重新核对执行范围和提交。</p>
+      <p v-else class="reading-note">{{ group.items.length ? "通过只适用于当时执行的检查。" : "尚无带明确通过结果的检查。测试定义只说明存在用例。" }}</p>
+      <MoreRows :items="group.items" :limit="3" label="通过记录" v-slot="{ item }">
         <article :key="item.id" class="reading-entry">
           <div class="reading-row">
             <h4>{{ item.label }}</h4>
-            <span v-if="!data.linked || item.stale" class="caution">需重新核对</span>
+            <span v-if="group.kind === 'history'" class="caution">需重新核对</span>
           </div>
           <p>{{ item.detail }}</p>
           <div class="reading-row">
             <time v-if="item.at" class="reading-meta">{{ when(item.at) }}</time>
-            <button v-if="data.linked && data.capabilities.length && !item.stale" class="reading-link" :disabled="disabled" @click="emit('link', item.id)">关联能力</button>
+            <button v-if="group.kind === 'current' && data.capabilities.length" class="reading-link" :disabled="disabled" @click="emit('link', item.id)">关联能力</button>
           </div>
         </article>
       </MoreRows>
@@ -94,7 +106,7 @@ const matches = computed(() => {
 <style scoped>
 b { margin-right: 6px; }
 .supplement { margin-top: 8px; }
-.supplement > summary { color: var(--ink); font-weight: 600; }
+.supplement > summary { color: var(--ink); font-weight: 600; scroll-margin-top: 8px; }
 input {
   display: block; width: 100%; font: inherit; color: var(--ink); background: var(--surface);
   border: 1px solid var(--outline); border-radius: var(--r-s); padding: 6px 9px; margin: 6px 0 12px;

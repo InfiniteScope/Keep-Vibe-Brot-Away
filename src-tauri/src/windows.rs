@@ -97,7 +97,17 @@ pub(crate) fn show_card(app: &AppHandle, id: &str) {
     show_panel(app, "active", Some(id));
 }
 
+// A stale request must not change the window or interrupt a draft.
+fn panel_payload(mode: &str, card_id: Option<&str>) -> Option<Value> {
+    match mode {
+        "active" => Some(json!({"mode":"active", "cardId":card_id})),
+        "popup" => Some(json!({"mode":"popup", "cardId":null})),
+        _ => None,
+    }
+}
+
 fn show_panel(app: &AppHandle, mode: &str, card_id: Option<&str>) {
+    let Some(payload) = panel_payload(mode, card_id) else { return };
     let (Some(dot), Some(panel)) = (app.get_webview_window(DOT), app.get_webview_window(PANEL)) else { return };
     let ((x, y), (w, h), (pw, ph)) = (anchor(&dot), size(&dot), size(&panel));
     let m = WorkArea::area(&dot, false);
@@ -105,7 +115,7 @@ fn show_panel(app: &AppHandle, mode: &str, card_id: Option<&str>) {
     position(&panel, m.fit((x + w - if left { pw } else { 0 }, y + h / 2 - ph / 2), (pw, ph), MARGIN, 0));
     let _ = panel.show();
     let _ = dot.hide();
-    let _ = app.emit("panel:show", json!({"mode":mode, "cardId":card_id}));
+    let _ = app.emit("panel:show", payload);
 }
 
 fn hide(app: &AppHandle, label: &str) {
@@ -129,7 +139,10 @@ pub fn setup(app: &AppHandle) {
                 match label {
                     PANEL => close(&app),
                     DOT => set_hidden(&app, true),
-                    _ => hide(&app, label),
+                    _ => {
+                        crate::codex::leave::cancel(&app);
+                        hide(&app, label);
+                    }
                 }
             }
             WindowEvent::Moved(p) if label == PANEL => {
@@ -170,6 +183,7 @@ window_commands! {
     capsule_show(app) => set_hidden(&app, false);
     settings_open(app, section: Option<String>) => {
         let Some(w) = app.get_webview_window("settings") else {return};
+        let _ = w.unminimize();
         let _ = w.center();
         let _ = w.show();
         let _ = w.set_focus();
@@ -182,6 +196,17 @@ window_commands! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_active_panels_can_target_a_card_and_retired_modes_are_ignored() {
+        assert_eq!(panel_payload("active", Some("review-7")), Some(json!({"mode":"active", "cardId":"review-7"})));
+        assert_eq!(panel_payload("active", None), Some(json!({"mode":"active", "cardId":null})));
+        for id in [None, Some("review-7")] {
+            assert_eq!(panel_payload("popup", id), Some(json!({"mode":"popup", "cardId":null})));
+            assert_eq!(panel_payload("practice", id), None);
+            assert_eq!(panel_payload("unknown", id), None);
+        }
+    }
 
     #[test]
     fn startup_waits_for_state_and_preserves_requested_windows() {

@@ -309,7 +309,7 @@ impl EventStore {
         let (key, fp) = (project_key(&ev.project_path), content_fingerprint(&ev));
         {
             let mut core = state.core.lock();
-            return_if!(expected.is_some_and(|link| link != core.connection), Ok(None));
+            return_if!(expected.is_some_and(|link| link != core.connection || core.codex_leave.exiting), Ok(None));
             // When local Codex observation is enabled, a legacy notify hook
             // cannot bypass the project filter or duplicate a completion.
             let (selected, local) = (core.settings.codex_project.as_deref(), ev.emitter == crate::codex::EMITTER);

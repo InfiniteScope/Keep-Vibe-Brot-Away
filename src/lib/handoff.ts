@@ -43,9 +43,32 @@ export interface Issue {
 export interface Passed {
   id: string;
   label: string;
+  scope?: string;
+  limit?: string;
   at: number;
   detail: string;
   stale: boolean;
+}
+
+export interface PassGroup {
+  kind: "current" | "history";
+  items: Passed[];
+}
+
+// Never infer the directory or the type of check from a translated detail.
+// Older projections without a scope remain readable as historical evidence.
+export function currentPass(data: Handoff, pass: Passed) {
+  return data.linked && data.reading?.current !== false && !!data.head && !data.dirty
+    && pass.stale === false && !!pass.scope?.trim();
+}
+
+export function groupPasses(data: Handoff): PassGroup[] {
+  const current: Passed[] = [], history: Passed[] = [];
+  for (const pass of data.passed) (currentPass(data, pass) ? current : history).push(pass);
+  const groups: PassGroup[] = [];
+  if (current.length || !history.length) groups.push({ kind: "current", items: current });
+  if (history.length) groups.push({ kind: "history", items: history });
+  return groups;
 }
 
 export interface Observation {

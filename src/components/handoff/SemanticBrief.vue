@@ -83,7 +83,7 @@ async function send() {
       <button class="reading-link push" @click="clear">清除解读</button>
     </div>
     <div v-if="state.step === 'done' && !local" class="interpretation" role="status">
-      <p class="reading-meta">{{ state.provider }} 的推测，仅供核对。确认位置和决策保持不变。</p>
+      <p class="reading-meta">{{ state.provider }} 的推测，仅供核对。阅读位置和决策保持不变。</p>
       <article v-for="part in state.result.sections" :key="part.kind">
         <h4>{{ headings[part.kind] }}</h4>
         <p>{{ part.text }}</p>

@@ -22,7 +22,7 @@ fn linked(core: &Core, key: &str) -> Option<String> {
 impl CognitionSnapshot {
     pub(super) fn acknowledge(&mut self, displayed: &VecDeque<Checkpoint>, version: u64, at: i64) -> Result<(), &'static str> {
         let t = &mut self.project.timeline;
-        let point = displayed.iter().rev().find(|p| p.version == version).ok_or("该版本的阅读记录已过期，请刷新后确认。")?;
+        let point = displayed.iter().rev().find(|p| p.version == version).ok_or("该版本的阅读记录已过期，请刷新后再标记已读。")?;
         reject_if!(
             version > self.project.revision || t.acknowledged.as_ref().is_some_and(|p| p.version > version) || point.segment != t.segment,
             STALE
@@ -90,7 +90,7 @@ pub(super) async fn access(state: &Arc<AppState>, label: &str, key: String, peri
         }
     }
     if !matches!(request, Request::Read) {
-        reject_if!(!saved, "当前快照未保存，暂不能确认版本或记录决策。");
+        reject_if!(!saved, "当前快照未保存，暂不能标记已读或记录决策。");
         snapshot.apply_request(request, &displayed, now)?;
         reject_if!(!still_selected(), STALE);
         // A second write after a refresh must carry a different storage id.

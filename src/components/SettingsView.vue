@@ -2,6 +2,7 @@
 // 常驻设置窗口
 import BriefingView from "./BriefingView.vue";
 import SessionList from "./SessionList.vue";
+import PendingLeave from "./PendingLeave.vue";
 import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
 import { useAction, useEvent, useFlash, useFocus, useSnapshot, writeClipboard } from "../lib/ui";
 import { projectName, timeAgo, useActivity, clock } from "../lib/activity";
@@ -44,12 +45,21 @@ const { data: history, refresh: loadHistory, error: historyError, loading: readi
 const { data: decisions, refresh: loadDecisions, error: logError, loading: readingLog } = useSnapshot(api.decisionLogList, [], true);
 const { stats, activity, failed, now, refreshActivity } = useActivity();
 const codexGroup = ref<HTMLElement>(), projectInput = ref(""), projectError = ref("");
+const leave = ref<InstanceType<typeof PendingLeave>>();
 const [projectBusy, changeProject] = useAction(message => { projectError.value = message; });
 const connect = changeProject(async (...args: Parameters<typeof api.codexSetProject>) => {
   projectError.value = "";
-  await api.codexSetProject(...args);
+  if (await api.codexSetProject(...args) === false) {
+    await leave.value?.refresh();
+    return;
+  }
   projectInput.value = "";
   await refreshActivity();
+});
+const retry = changeProject(async () => {
+  projectError.value = "";
+  await api.codexRetry();
+  noteSaved("已请求重试。保持连接会继续自动保存。");
 });
 
 async function changeScope(event: Event, names = false) {
@@ -130,6 +140,7 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
 
 <template>
   <div class="settings stack">
+    <PendingLeave ref="leave" @resolved="refreshActivity" />
     <nav class="tabs flow compact" role="tablist">
       <button v-for="(label, id) in tabs" :key="id" role="tab" :aria-selected="tab === id"
         class="tab" :class="{ on: tab === id }" @click="tab = id">{{ label }}</button>
@@ -158,7 +169,10 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
           <SessionList v-if="activity.list" v-bind="activity.list" />
           <p>仅在下方仓库检查 Git 变更和生成卡片</p>
           <code class="proj">{{ activity.project }}</code>
-          <p v-if="stats.codex.phase === 'unavailable'" class="warn">{{ activity.detail }}</p>
+          <p v-if="stats.codex.phase === 'unavailable'" class="warn">
+            {{ activity.detail }}
+            <button v-if="stats.codexPending" class="text" :disabled="projectBusy" @click="retry()">立即重试</button>
+          </p>
             <template v-for="(label, field) in scopes" :key="field">
               <label v-if="field === 'codexAllSessions' || stats.codexAllSessions" class="row scope">
                 <input type="checkbox" :checked="stats[field]" :disabled="projectBusy" @change="changeScope($event, field === 'codexShowNames')" />
@@ -268,7 +282,7 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
         </template>
         <template v-else>
           <p v-if="c.insight" class="h-answer">建议 · {{ c.insight.suggestedAction }}</p>
-          <p class="h-answer">你的答复 · {{ c.answer || "—" }}</p>
+          <p class="h-answer">你的答复 · {{ c.status === "dismissed" && c.answer === "不再问这类" ? "暂停此类 1 小时" : c.answer || "—" }}</p>
         </template>
         <div v-if="c.optimizedPrompt && c.optimizedPrompt !== PROMPT_PENDING_MARK" class="h-prompts flow gap">
           <code class="h-prompt">{{ c.optimizedPrompt }}</code>

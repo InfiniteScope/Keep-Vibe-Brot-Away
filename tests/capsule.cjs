@@ -27,11 +27,6 @@ function mockDesktop({ label, queue }) {
     codex: { phase: "active", lastActivityAt: now, sessions: [session(true), session(false)], recent: [] },
     total: { cardsCreated: 0, answers: 0, unsatisfied: 0 },
   };
-  const question = {
-    prompt: "这个项目用哪个前端框架来渲染界面？",
-    choices: ["Vite", "Vue 3", "Tauri"], correct: 1,
-    explanation: "Vue 3 把组件渲染成界面。", source: "package.json · dependencies.vue",
-  };
   window.mock = {
     stats, queue, writes: [],
     review: {fileCount: 5, comparedTo: null, items: [
@@ -71,7 +66,6 @@ function mockDesktop({ label, queue }) {
         case "secrets_test": return [];
         case "endpoint_info": return { port: 0 };
         case "queue_listen": return structuredClone(window.mock.queue);
-        case "practice_questions": return { project: "TestProject", questions: [question] };
         case "review_worktree":
           if (window.mock.gitError) throw "无法完整读取当前仓库的变更。";
           return structuredClone(window.mock.review);
@@ -88,7 +82,7 @@ function mockDesktop({ label, queue }) {
           return;
         case "queue_answer":
         case "queue_dismiss":
-        case "gate_tick":
+        case "queue_mute_theme":
           window.mock.writes.push([cmd, args]);
           return {};
         default: return null;
@@ -139,7 +133,7 @@ async function handoffDesktop(t, scheme, errors) {
   const other = "fedcba9876543210";
   await page.evaluate(({payload, other}) => {
     const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
-    const mock = window.mock, linked = payload.projectKey;
+    const mock = window.mock, linked = payload.projectKey, initialVersion = payload.version;
     mock.launch = () => mock.fire("settings:handoff");
     mock.calls = [];
     mock.linked = linked;
@@ -156,7 +150,7 @@ async function handoffDesktop(t, scheme, errors) {
       if (cmd === "acknowledge_handoff") {
         payload.acknowledgedVersion = args.version;
         payload.acknowledgedAt = 1797573700;
-        payload.version++;
+        if (args.version === initialVersion) payload.version++;
         return structuredClone(payload);
       }
       if (cmd === "briefing_view") {
@@ -321,6 +315,7 @@ test("接手入口从胶囊直达已接入项目，重复打开保留草稿，�
   });
   const launch = panel.getByRole("button", {name:"接手",exact:true});
   await launch.waitFor();
+  assert.match(await launch.getAttribute("title"), /已接入项目.*不中断/);
   await capture(panel,"light","handoff-entry");
   assert.ok(await panel.locator(".panel-head,.head-actions").evaluateAll(nodes =>
     nodes.length === 2 && nodes.every(n => n.scrollWidth <= n.clientWidth + 1)));
@@ -353,12 +348,18 @@ test("接手入口从胶囊直达已接入项目，重复打开保留草稿，�
   await click("近 30 天");
   await page.locator(".period button[aria-pressed='true']").filter({hasText:"近 30 天"}).waitFor();
   if (payload.acknowledgedVersion !== payload.version) {
-    await click("已了解第 " + payload.version + " 版");
+    await click("标记第 " + payload.version + " 版已读");
     await page.getByText(/阅读期间有新变化/).waitFor();
     assert.deepEqual((await calls()).at(-1),["acknowledge_handoff",{
       projectKey:payload.projectKey, period:"month", version:payload.version,
     }]);
-    await page.getByRole("button",{name:"已了解第 " + (payload.version+1) + " 版"}).waitFor();
+    await click("标记第 " + (payload.version+1) + " 版已读");
+    const read = page.getByRole("button",{name:"第 " + (payload.version+1) + " 版已读", exact:true});
+    await read.waitFor();
+    assert.ok(await read.isDisabled());
+    assert.deepEqual((await calls()).at(-1),["acknowledge_handoff",{
+      projectKey:payload.projectKey, period:"month", version:payload.version + 1,
+    }]);
   }
   assert.ok((await calls()).every(([cmd])=>["briefing_projects","project_handoff","acknowledge_handoff"].includes(cmd)));
   assert.deepEqual(errors,[]);
@@ -466,7 +467,7 @@ for (const scheme of ["light", "dark"]) {
     assert.deepEqual(errors, []);
   });
 
-  test("主会话名称、项目变更卡、阅读与独立练习 · " + scheme, async t => {
+  test("主会话名称、精简面板入口、新卡展开和返回队列选卡 · " + scheme, async t => {
     const errors = [];
     const panel = await openView(t, "capsule-panel", scheme, errors);
     const click = name => panel.getByRole("button", { name, exact: true }).click();
@@ -479,7 +480,8 @@ for (const scheme of ["light", "dark"]) {
       await window.mock.fire("activity:changed");
     });
     await panel.getByText("OtherApp", { exact: true }).waitFor();
-    await panel.getByText("仅状态 ·").waitFor();
+    const scopes = panel.locator(".sessions strong .session-scope");
+    assert.deepEqual(await scopes.allTextContents(), ["当前仓库", "仅状态"]);
     await capture(panel, scheme, "sessions");
     assert.equal(await panel.locator(".sessions").getByText("其他目录").count(), 0);
     assert.equal(await panel.locator(".sessions li.active").count(), 2);
@@ -493,7 +495,8 @@ for (const scheme of ["light", "dark"]) {
     }, folder);
     await panel.getByText("3 个会话进行中").waitFor();
     assert.equal(await panel.getByTitle(folder).count(), 2);
-    assert.deepEqual(await panel.locator(".session strong span:nth-child(2)").allTextContents(), [" · 1", " · 2"]);
+    assert.deepEqual(await panel.locator(".session strong span:nth-child(2):not(.session-scope)").allTextContents(), [" · 1", " · 2"]);
+    assert.deepEqual(await scopes.allTextContents(), ["当前仓库", "仅状态", "仅状态"]);
     assert.ok(await panel.locator(".sessions").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     await panel.evaluate(async () => {
       const status = window.mock.stats.codex;
@@ -512,33 +515,19 @@ for (const scheme of ["light", "dark"]) {
     await panel.locator(".recent summary").click();
     await panel.locator(".recent .ended").waitFor();
 
-    await click("来一道题");
-    await panel.locator(".choice").first().waitFor();
-    assert.equal(await panel.locator(".choice").count(), 3);
-    await panel.locator(".choice").nth(0).click();
-    await panel.getByText("你选了 A").waitFor();
-    await panel.getByText("正确答案是 Vue 3").waitFor();
-    await panel.getByText("package.json · dependencies.vue").waitFor();
-    await capture(panel, scheme, "practice");
+    assert.deepEqual(await panel.locator(".panel-head button").evaluateAll(buttons =>
+      buttons.map(b => b.getAttribute("aria-label") || b.textContent.trim())), ["接手", "看变化", "关闭"]);
+    assert.equal(await panel.getByTitle("做一道单选题，选完看解析").count(), 0);
     await panel.evaluate(async () => {
       window.mock.queue = [1, 2, 3].map(id => ({
         id: String(id), type: "tips", status: "pending", severity: "info", refFiles: [], text: "卡片 " + id,
       }));
       await window.mock.fire("card:new");
-      await window.mock.fire("panel:show", { mode: "active" });
+      await window.mock.fire("panel:show", { mode: "active", cardId: "3" });
     });
-    await click("再练一遍");
-    await click("不知道，看看答案");
-    await panel.getByText("正确答案是 Vue 3").waitFor();
-    await click("返回队列");
     await panel.getByText("队列 3/3").waitFor();
-    await click("来一道题");
-    await panel.locator(".choice").nth(1).press("Enter");
-    await panel.getByText("答对了！").waitFor();
-    assert.ok(await panel.locator(".practice").evaluate(el =>
-      el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1));
-    await panel.keyboard.press("Escape");
-    await panel.getByText("队列 3/3").waitFor();
+    assert.equal(await panel.locator(".card-text").textContent(), "卡片 3");
+    assert.equal(await panel.getByRole("button", { name: "来一道题" }).count(), 0);
     assert.deepEqual(await panel.evaluate(() => window.mock.writes), []);
 
     await click("看变化");
@@ -551,7 +540,22 @@ for (const scheme of ["light", "dark"]) {
     await panel.getByText("src/components/SettingsView.vue · 第 220 行").waitFor();
     await click("下一项变化");
     await panel.getByText("更新依赖 Vue").waitFor();
+    await panel.evaluate(async () => {
+      const { mock } = window;
+      mock.queue.push({ ...mock.queue.shift(), id: "4", text: "卡片 4" });
+      await mock.fire("card:new");
+      await mock.fire("panel:show", { mode: "active", cardId: "4" });
+    });
+    await panel.getByText("更新依赖 Vue").waitFor();
     await click("返回队列");
+    assert.deepEqual(await panel.locator(".queue-item .q-text").allTextContents(), ["卡片 2", "卡片 3", "卡片 4"]);
+    await panel.locator(".queue-item").filter({ hasText: "卡片 2" }).click();
+    assert.equal(await panel.locator(".card-text").textContent(), "卡片 2");
+    await click("看变化");
+    await panel.getByText("对你的影响").waitFor();
+    await panel.keyboard.press("Escape");
+    await panel.getByText("队列 3/3").waitFor();
+    assert.equal(await panel.locator(".queue-item").count(), 3);
     assert.deepEqual(await panel.evaluate(() => window.mock.writes), []);
     await panel.evaluate(async () => {
       window.mock.queue = [{ id: "r1", projectPath: window.mock.stats.codexProject, review: window.mock.review,
@@ -810,7 +814,7 @@ for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
           next:"2026-12-18T05:04:35Z", selected:[
             {id:"first", title:"1 项检查失败", urgent:true, at:"2026-12-18T04:49:35Z", description:"这轮工作涉及登录与身份验证。",
               reading:{title:"1 项检查失败", summary:"这轮工作涉及登录与身份验证。", impact:"", nextAction:"先复现第一处失败。",evidenceSummary:"执行记录明确标为失败。"}},
-            {id:"second", title:"练习可直接查看答案和解析", urgent:false, at:"2026-12-18T04:00:00Z", description:"打开练习，无需先猜一个选项。"}
+            {id:"second", title:"翻卡时保留反馈草稿", urgent:false, at:"2026-12-18T04:00:00Z", description:"切回原卡可以继续编辑。"}
           ]});
         if (cmd === "briefing_pair") return qr;
         if (cmd === "briefing_preview") {
@@ -860,7 +864,7 @@ for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
     assert.equal(await page.locator(".briefings article").count(), 1);
     await click("进展");
     assert.equal(await page.locator(".briefings article").count(), 1);
-    await page.getByText("练习可直接查看答案和解析").waitFor();
+    await page.getByText("翻卡时保留反馈草稿").waitFor();
     await page.getByText(/若没有后续操作/).waitFor();
     await verify("progress");
     await click("待核对 0");
@@ -1141,6 +1145,25 @@ test("每日预算无法核实时不显示零用量，恢复后按实际额度�
   assert.deepEqual(errors, []);
 });
 
+test("旧静默记录显示一小时，用户恰好输入相同文字时保持原文", async t => {
+  const errors = [];
+  const page = await openView(t, "settings", "light", errors);
+  await page.getByText("暂停提问").waitFor();
+  await page.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, invoke = bridge.invoke;
+    const card = { type: "awareness", answer: "不再问这类", createdAt: 100 };
+    bridge.invoke = async (cmd, args) => cmd === "history_list" ? [
+      { ...card, id: "mute", status: "dismissed", text: "旧静默记录" },
+      { ...card, id: "answer", status: "answered", text: "用户原答复" },
+    ] : invoke(cmd, args);
+  });
+  await page.getByRole("tab", { name: "历史" }).click();
+  const record = text => page.locator(".h-item").filter({ hasText: text }).locator(".h-answer").innerText();
+  assert.equal(await record("旧静默记录"), "你的答复 · 暂停此类 1 小时");
+  assert.equal(await record("用户原答复"), "你的答复 · 不再问这类");
+  assert.deepEqual(errors, []);
+});
+
 test("历史和决策日志读取失败时保留上次结果，可重试且不会误报为空", async t => {
   const errors = [];
   const page = await openView(t, "settings", "light", errors);
@@ -1183,13 +1206,251 @@ test("历史和决策日志读取失败时保留上次结果，可重试且不�
   assert.deepEqual(errors, []);
 });
 
+async function draftPanel(t, errors) {
+  const card = { status:"pending", severity:"info", projectPath:"C:\\dev\\TestProject", refFiles:[], createdAt:123 };
+  const page = await openView(t, "capsule-panel", "light", errors, [
+    { ...card, id:"a", type:"review", text:"核对改动" },
+    { ...card, id:"b", type:"awareness", text:"框架是什么？" },
+  ]);
+  await page.getByText("队列 2/3").waitFor();
+  await page.evaluate(() => window.mock.fire("panel:show", { mode:"active", cardId:"a" }));
+  const click = name => page.getByRole("button", { name, exact:true }).click();
+  await click("自定义…");
+  return { page, click, custom:page.getByLabel("自定义反馈"), reply:page.getByLabel("你的回答") };
+}
+
+test("旧版练习事件不能打断编辑、打开单选题或发起出题请求", async t => {
+  const errors = [];
+  const { page, custom, click } = await draftPanel(t, errors);
+  await custom.fill("原卡草稿");
+  await page.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    bridge.invoke = (cmd, args) => {
+      if (cmd === "practice_questions" || cmd === "gate_tick") window.mock.writes.push(cmd);
+      return prior(cmd, args);
+    };
+  });
+  const legacy = () => page.evaluate(() => window.mock.fire("panel:show", { mode:"practice" }));
+  await legacy();
+  assert.equal(await custom.isVisible(), true);
+  assert.equal(await custom.inputValue(), "原卡草稿");
+  assert.ok(await custom.evaluate(field => document.activeElement === field));
+  await click("取消");
+  await legacy();
+  assert.equal(await page.getByLabel("单选练习").count(), 0);
+  assert.equal(await page.locator(".practice, .quiz, .choice").count(), 0);
+  assert.equal(await page.locator(".card-text").textContent(), "核对改动");
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), []);
+  assert.deepEqual(errors, []);
+});
+
+test("输入法选字时 Ctrl+Enter 不会只提交前半句，上屏后可完整提交一次", async t => {
+  const errors = [];
+  const { page, custom } = await draftPanel(t, errors);
+  const session = await page.context().newCDPSession(page);
+  await custom.fill("先核对");
+  await session.send("Input.imeSetComposition", { text: "登录页", selectionStart: 3, selectionEnd: 3 });
+  assert.equal(await custom.inputValue(), "先核对登录页");
+  await page.keyboard.press("Control+Enter");
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), []);
+  await session.send("Input.insertText", { text: "登录页" });
+  assert.equal(await custom.inputValue(), "先核对登录页");
+  await page.keyboard.press("Control+Enter");
+  await page.waitForFunction(() => window.mock.writes.length > 0);
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), [
+    ["queue_answer", { cardId: "a", answer: "自定义: 先核对登录页" }],
+  ]);
+  assert.deepEqual(errors, []);
+});
+
+test("输入法选字时 Esc 不关闭面板，退场输入框的迟到事件不能改写邻卡", async t => {
+  const errors = [];
+  const { page, custom, click, reply } = await draftPanel(t, errors);
+  await custom.fill("原卡已经确认");
+  await custom.evaluate(field => {
+    window.retired = field;
+    field.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape", isComposing: true }));
+  });
+  assert.equal(await custom.isVisible(), true);
+  await click("下一张");
+  await reply.fill("邻卡保留");
+  await page.evaluate(() => {
+    const field = window.retired;
+    field.value = "原卡迟到事件";
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    field.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  });
+  assert.equal(await reply.inputValue(), "邻卡保留");
+  await click("上一张");
+  assert.equal(await custom.inputValue(), "原卡已经确认");
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), []);
+  assert.deepEqual(errors, []);
+});
+
+test("输入法选字中原卡退场不会报错或把组词交给下一张", async t => {
+  const errors = [];
+  const { page, custom, reply } = await draftPanel(t, errors);
+  await custom.fill("先核对");
+  const session = await page.context().newCDPSession(page);
+  await session.send("Input.imeSetComposition", { text: "登录页", selectionStart: 3, selectionEnd: 3 });
+  await page.evaluate(async () => {
+    window.mock.queue.shift();
+    await window.mock.fire("card:dismissed");
+    await window.mock.fire("panel:show", { mode: "active", cardId: "b" });
+  });
+  await reply.waitFor();
+  assert.equal(await reply.inputValue(), "");
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), []);
+  assert.deepEqual(errors, []);
+});
+
+test("翻卡保留自定义展开态和各自草稿，通知和乱序刷新不串卡，取消只丢弃当前草稿", async t => {
+  const errors = [];
+  const { page, click, custom, reply } = await draftPanel(t, errors);
+  await custom.fill("  请核对登录页  ");
+  await click("下一张");
+  assert.equal(await reply.inputValue(), "");
+  await reply.fill("Vue 3");
+  await page.evaluate(async () => {
+    const { mock, __TAURI_INTERNALS__: bridge } = window, prior = bridge.invoke;
+    let release;
+    bridge.invoke = (cmd, args) => cmd === "queue_listen" ? new Promise(r => { release = r; }) : prior(cmd, args);
+    const slow = mock.fire("card:updated");
+    bridge.invoke = prior;
+    mock.queue.reverse();
+    await mock.fire("panel:show", { mode:"active", cardId:"a" });
+    release([]);
+    await slow;
+  });
+  assert.equal(await reply.inputValue(), "Vue 3");
+  assert.ok(await page.locator(".card-view footer").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await capture(page, "light", "draft");
+  await click("上一张");
+  assert.equal(await custom.isVisible(), true);
+  assert.equal(await custom.inputValue(), "  请核对登录页  ");
+  await click("取消");
+  await click("自定义…");
+  assert.equal(await custom.inputValue(), "");
+  await click("下一张");
+  assert.equal(await reply.inputValue(), "Vue 3");
+  await click("上一张");
+  assert.equal(await custom.isVisible(), true);
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), []);
+  assert.deepEqual(errors, []);
+});
+
+test("翻卡途中保存失败仍能重试，迟到的成功回包只清理已提交卡", async t => {
+  const errors = [];
+  const { page, click, custom, reply } = await draftPanel(t, errors);
+  await custom.fill("检查登录页");
+  await page.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    bridge.invoke = (cmd, args) => {
+      if (cmd !== "queue_answer") return prior(cmd, args);
+      bridge.invoke = prior;
+      window.mock.writes.push([cmd, args]);
+      throw "未能保存";
+    };
+  });
+  for (const fail of [true, false]) {
+    const release = await holdReply(page, "queue_answer");
+    await click("提交");
+    await click("下一张");
+    if (fail) await reply.fill("只答第二张");
+    await release();
+    if (fail) await page.getByText("未能保存").waitFor();
+    await page.waitForFunction(() => !document.querySelector(".actions .primary").disabled);
+    assert.equal(await reply.inputValue(), "只答第二张");
+    await click("上一张");
+    if (fail) {
+      assert.equal(await custom.isVisible(), true);
+      assert.equal(await custom.inputValue(), "检查登录页");
+    }
+  }
+  assert.equal(await custom.count(), 0);
+  await click("自定义…");
+  assert.equal(await custom.inputValue(), "");
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), Array(2).fill(
+    ["queue_answer", { cardId:"a", answer:"自定义: 检查登录页" }]));
+  assert.deepEqual(errors, []);
+});
+
+test("翻卡后退场和跨项目替换清理旧草稿，历史去向与暂停时长可见", async t => {
+  const errors = [];
+  const { page, click, custom, reply } = await draftPanel(t, errors);
+  await custom.fill("已过时");
+  await click("下一张");
+  await reply.fill("仅限原项目");
+  await page.evaluate(async () => {
+    const { mock } = window;
+    const retired = mock.queue.shift();
+    await mock.fire("card:dismissed");
+    mock.queue.push(retired);
+    await mock.fire("card:new");
+  });
+  assert.equal(await reply.inputValue(), "仅限原项目");
+  await click("下一张");
+  assert.equal(await custom.count(), 0);
+  await click("下一张");
+  const release = await holdReply(page, "queue_answer");
+  await click("提交回答");
+  assert.equal(await reply.isEditable(), false);
+  await page.evaluate(async () => {
+    const { mock } = window;
+    mock.stats.codexProject = "C:\\dev\\Other";
+    mock.queue = [{ ...mock.queue[0], projectPath:mock.stats.codexProject, text:"新项目" }];
+    await mock.fire("card:updated");
+    await mock.fire("activity:changed");
+  });
+  await page.locator(".queue-item").click();
+  assert.equal(await reply.inputValue(), "");
+  assert.equal(await page.getByText(/设置.*历史/).isVisible(), true);
+  await reply.fill("新项目草稿");
+  await release();
+  await page.waitForFunction(() => !document.querySelector(".actions .primary").disabled);
+  assert.equal(await reply.inputValue(), "新项目草稿");
+  await click("暂停此类 1 小时");
+  assert.equal(await reply.inputValue(), "");
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), [
+    ["queue_answer", { cardId:"b", answer:"仅限原项目" }], ["queue_mute_theme", { cardId:"b" }],
+  ]);
+  assert.deepEqual(errors, []);
+});
+
+test("隐藏面板和读取失败不会清空草稿，过时卡不能再提交或带回旧输入", async t => {
+  const errors = [];
+  const { page, click, custom } = await draftPanel(t, errors);
+  await custom.fill("等队列恢复");
+  await click("关闭");
+  await page.evaluate(async () => {
+    const { mock, __TAURI_INTERNALS__: bridge } = window, prior = bridge.invoke;
+    bridge.invoke = (cmd, args) => cmd === "queue_listen" ? Promise.reject("读取失败") : prior(cmd, args);
+    await mock.fire("panel:show", { mode:"active", cardId:"a" });
+    bridge.invoke = prior;
+  });
+  await page.getByText("队列未更新").waitFor();
+  assert.equal(await custom.inputValue(), "等队列恢复");
+  const update = status => page.evaluate(status => {
+    window.mock.queue[0].status = status;
+    return window.mock.fire("card:updated");
+  }, status);
+  await update("stale");
+  assert.equal(await page.locator(".actions").count(), 0);
+  await update("pending");
+  await click("自定义…");
+  assert.equal(await custom.inputValue(), "");
+  assert.deepEqual(await page.evaluate(() => window.mock.writes), []);
+  assert.deepEqual(errors, []);
+});
+
 test("回答未能保存时保留输入和待答卡，重试同一份内容", async t => {
   const errors = [];
   const page = await openView(t, "capsule-panel", "dark", errors);
   await page.getByText("队列 0/3").waitFor();
   await page.evaluate(async () => {
     const { mock, __TAURI_INTERNALS__: bridge } = window, prior = bridge.invoke;
-    mock.queue = [{ id:"retry", type:"awareness", text:"核对最新字段", refFiles:[], severity:"info", options:[] }];
+    mock.queue = [{ id:"retry", type:"awareness", status:"pending", text:"核对最新字段", refFiles:[], severity:"info", options:[] }];
     bridge.invoke = async (cmd, args) => {
       if (cmd !== "queue_answer") return prior(cmd, args);
       mock.writes.push(args);
@@ -1318,7 +1579,7 @@ test("常驻窗口处理乱序回包、保存失败、切换筛选后恢复更�
   await panel.getByText("队列 0/3").waitFor();
   await panel.evaluate(async () => {
     const { mock, __TAURI_INTERNALS__: bridge } = window, prior = bridge.invoke;
-    const card = { id:"sample", type:"awareness", text:"要保留旧入口吗？", refFiles:[], severity:"info", options:[] };
+    const card = { id:"sample", type:"awareness", status:"pending", text:"要保留旧入口吗？", refFiles:[], severity:"info", options:[] };
     let resolve;
     bridge.invoke = (cmd, args) => cmd === "queue_listen" ? new Promise(r => { resolve = r; }) : prior(cmd, args);
     const slow = mock.fire("card:updated");
@@ -1342,7 +1603,7 @@ test("常驻窗口处理乱序回包、保存失败、切换筛选后恢复更�
     const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
     bridge.invoke = async (cmd, args) => {
       if (cmd === "plugin:menu|new") {
-        window.mock.writes.push(args.options.items.map(i => i.id || i.item));
+        window.mock.writes.push(args.options.items.map(i => i.id ? [i.id, i.text] : i.item));
         for (const item of args.options.items) if (item.handler) item.handler.onmessage(item.id);
         return [123, "menu"];
       }
@@ -1353,8 +1614,11 @@ test("常驻窗口处理乱序回包、保存失败、切换筛选后恢复更�
   });
   await dot.locator(".kvba-dot").click({button:"right"});
   await dot.waitForFunction(() => window.mock.writes.includes("plugin:menu|popup"));
+  await dot.locator(".kvba-dot").click();
+  await dot.waitForFunction(() => window.mock.writes.includes("popup"));
   assert.deepEqual(await dot.evaluate(() => window.mock.writes), [
-    ["tip","settings","hide","Separator","quit"],"practice","settings_open","capsule_hide","quit_app","plugin:menu|popup",
+    [["settings","打开设置…"],["hide","隐藏胶囊(仅托盘)"],"Separator",["quit","退出"]],
+    "settings_open","capsule_hide","quit_app","plugin:menu|popup","popup",
   ]);
 
   const page = await openView(t, "settings", "light", errors);
@@ -1506,3 +1770,5 @@ for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
     assert.deepEqual(errors, []);
   });
 }
+
+require("./pending-exit.cjs")({ test, openView, capture });

@@ -92,44 +92,36 @@ async fn events_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, 
     };
     crate::memory::on_event(&state, &event);
     when!(matches!(workflow::automatic_route(&event), workflow::AutomaticRoute::LegacyWatcher) =>
-        spawn(run(state, false, Some(project_key(&event.project_path)))));
+        spawn(run(state, project_key(&event.project_path))));
     Ok(Json(json!({"ok":true})))
 }
 
-records! { local pub enum PipelineOutcome { CardCreated, Full(usize), Rejected(String, String), Paused, NoProject } }
-
 // Score the bounded event window synchronously. A decision and its reference id
 // are the only data that survive past this lock, not the user's entire history.
-fn prepare(core: &mut Core, force: bool, project: Option<String>) -> Result<(GateVerdict, DecisionEntry, String), PipelineOutcome> {
+fn prepare(core: &mut Core, key: &str) -> Option<(GateVerdict, DecisionEntry, String)> {
     let started = std::time::Instant::now();
-    reject_if!(core.settings.paused, PipelineOutcome::Paused);
+    return_if!(core.settings.paused, None);
     let queue_len = core.pending().count();
-    // Explicit requests and background gates consult the same queue snapshot.
-    reject_if!(project.is_none() && queue_len >= queue::MAX_PENDING, PipelineOutcome::Full(queue_len));
-    let key = project.as_ref().or(core.active_project.as_ref()).ok_or(PipelineOutcome::NoProject)?;
-    let live = core.projects.get_mut(key).ok_or(PipelineOutcome::NoProject)?;
-    let last = live.events.back().ok_or(PipelineOutcome::NoProject)?;
+    let live = core.projects.get_mut(key)?;
+    let last = live.events.back()?;
     let session = &last.session_id;
-    let opener = !force && !session.is_empty() && live.opener_session.as_ref() != Some(session);
+    let opener = !session.is_empty() && live.opener_session.as_ref() != Some(session);
     when!(opener => live.opener_session = Some(session.clone()));
     let now = now_ts();
     let (events, facts) = (live.events.iter().filter(|e| now - e.ts < gate::ACTIVITY_WINDOW_SECS).collect(), live.facts.as_ref());
     let (last_card_at, cooldowns, pending_cards, history) = (core.last_card_at, &core.cooldowns, core.queue.make_contiguous(), &core.history);
-    let ctx = gate::GateContext { events, now, queue_len, force, opener, last_card_at, cooldowns, facts, pending_cards, history };
+    let ctx = gate::GateContext { events, now, queue_len, opener, last_card_at, cooldowns, facts, pending_cards, history };
     let (verdict, scoring) = gate::evaluate(&ctx);
     let (ts, score, project) = (now, Some(scoring.score), last.project_path.clone());
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    Ok((verdict, DecisionEntry { ts, score, project, elapsed_ms, ..Default::default() }, last.id.clone()))
+    Some((verdict, DecisionEntry { ts, score, project, elapsed_ms, ..Default::default() }, last.id.clone()))
 }
 
-pub(crate) async fn run(state: Arc<AppState>, force: bool, project: Option<String>) -> PipelineOutcome {
-    let (verdict, mut entry, ref_event_id) = match prepare(&mut state.core.lock(), force, project) {
-        Ok(v) => v,
-        Err(o) => return o,
-    };
+pub(crate) async fn run(state: Arc<AppState>, key: String) {
+    let Some((verdict, mut entry, ref_event_id)) = prepare(&mut state.core.lock(), &key) else { return };
     let pass = match verdict {
         GateVerdict::Pass(pass) => pass,
-        GateVerdict::Reject(level, why) => return entry.finish(&state, level.as_str(), &why, Some(&why)),
+        GateVerdict::Reject(level, why) => return entry.finish(&state, level.as_str(), why),
     };
     entry.branch = Some(format!("{:?}", pass.branch));
     let item = BatchItem { pass, project_path: entry.project.clone(), ref_event_id, created_at: now_ts() };
@@ -137,30 +129,25 @@ pub(crate) async fn run(state: Arc<AppState>, force: bool, project: Option<Strin
     match item.deliver(&state, false).await {
         Ok((Inserted, model)) => {
             let source = if model { "LLM 出稿" } else { "模板兜底,LLM 未出稿" };
-            entry.finish(&state, "G7", &format!("卡片生成并入队({source})"), None)
+            entry.pass = true;
+            entry.finish(&state, "G7", format!("卡片生成并入队({source})"))
         }
-        Ok((QueueFull, _)) => {
-            let message = "队列已满，已暂存生成的卡片。腾出位置后会自动补发。";
-            entry.finish(&state, "G1", message, Some(message))
-        }
-        Ok((Duplicate, _)) => entry.finish(&state, "G6", "入队被拒，近期已有相同正文", Some("队列中或近 20 分钟内已有相同内容。")),
-        Ok((StorageFailed, _)) => entry.finish(&state, "G7", "卡片未能保存，未入队", Some("请检查本机数据目录和写入权限。")),
-        Err(e) if e == llm::budget::BUDGET_EXCEEDED_PREFIX => {
-            entry.finish(&state, "G7", "预算已用完，已暂存，额度恢复后补发", Some("已暂存，今日预算已用完"))
-        }
-        Err(e) if llm::budget::storage_error(&e).is_some() => entry.finish(&state, "G7", &e, Some(&e)),
+        Ok((QueueFull, _)) => entry.finish(&state, "G1", "队列已满，已暂存生成的卡片。腾出位置后会自动补发。"),
+        Ok((Duplicate, _)) => entry.finish(&state, "G6", "入队被拒，近期已有相同正文"),
+        Ok((StorageFailed, _)) => entry.finish(&state, "G7", "卡片未能保存，未入队"),
+        Err(e) if e == llm::budget::BUDGET_EXCEEDED_PREFIX => entry.finish(&state, "G7", "预算已用完，已暂存，额度恢复后补发"),
+        Err(e) if llm::budget::storage_error(&e).is_some() => entry.finish(&state, "G7", e),
         Err(e) => {
             let detail = truncate_chars(&e, 180);
             let end = if detail.len() < e.len() { "…" } else { "" };
-            entry.finish(&state, "G7", &format!("LLM 分析失败，{detail}{end}"), Some(&e))
+            entry.finish(&state, "G7", format!("LLM 分析失败，{detail}{end}"))
         }
     }
 }
 
 impl DecisionEntry {
-    fn finish(mut self, state: &AppState, level: &str, reason: &str, error: Option<&str>) -> PipelineOutcome {
+    fn finish(mut self, state: &AppState, level: &str, reason: impl Into<String>) {
         self.level = level.into();
-        self.pass = error.is_none();
         self.reason = reason.into();
         self.ts = now_ts();
         {
@@ -176,7 +163,6 @@ impl DecisionEntry {
                 .unwrap_or_else(|e| log::warn!("无法保存决策日志，{e}"));
         }
         emit(&state.app, "decision:new", &self);
-        error.map_or(PipelineOutcome::CardCreated, |why| PipelineOutcome::Rejected(self.level, why.into()))
     }
 }
 
@@ -262,7 +248,9 @@ mod tests {
                 project_path: name.into(),
                 ts: now_ts(),
                 session_id: format!("session-{name}"),
-                event_type: "turn.ended".into(),
+                emitter: "claude-code-watcher".into(),
+                event_type: "tool.completed".into(),
+                tool_name: "read".into(),
                 ..Default::default()
             };
             core.project_live(name).events.push_back(e);
@@ -270,20 +258,25 @@ mod tests {
         let one = project_key("one");
         let two = project_key("two");
         core.active_project = Some(two.clone());
-        let (_, entry, id) = prepare(&mut core, false, Some(one.clone())).unwrap();
+        let (verdict, entry, id) = prepare(&mut core, &one).unwrap();
+        assert!(matches!(verdict, GateVerdict::Pass(p) if p.branch == gate::Branch::Knowledge));
         assert_eq!((entry.project.as_str(), id.as_str()), ("one", "id-one"));
         assert_eq!(core.projects[&one].opener_session.as_deref(), Some("session-one"));
         assert_eq!(core.projects[&two].opener_session, None);
-        let (_, entry, id) = prepare(&mut core, true, None).unwrap();
-        assert_eq!((entry.project.as_str(), id.as_str()), ("two", "id-two"));
-        assert_eq!(core.projects[&two].opener_session, None);
-        assert!(matches!(prepare(&mut core, false, Some("absent".into())), Err(PipelineOutcome::NoProject)));
-        core.queue.extend((0..queue::MAX_PENDING).map(|i| queue::Card { id: i.to_string(), status: "pending".into(), ..Default::default() }));
-        assert!(matches!(prepare(&mut core, true, None), Err(PipelineOutcome::Full(queue::MAX_PENDING))));
-        let (verdict, _, _) = prepare(&mut core, false, Some(one.clone())).unwrap();
-        assert!(matches!(verdict, GateVerdict::Reject(gate::GateLevel::G1, _)));
+        let (verdict, _, _) = prepare(&mut core, &one).unwrap();
+        assert!(matches!(verdict, GateVerdict::Reject(gate::GateLevel::G4, _)));
+        assert!(prepare(&mut core, "absent").is_none());
         core.settings.paused = true;
-        assert!(matches!(prepare(&mut core, true, None), Err(PipelineOutcome::Paused)));
+        assert!(prepare(&mut core, &two).is_none());
+        assert_eq!(core.projects[&two].opener_session, None);
+        core.settings.paused = false;
+        let (_, entry, id) = prepare(&mut core, &two).unwrap();
+        assert_eq!((entry.project.as_str(), id.as_str()), ("two", "id-two"));
+        assert_eq!(core.projects[&two].opener_session.as_deref(), Some("session-two"));
+        core.queue.extend((0..queue::MAX_PENDING).map(|i| queue::Card { id: i.to_string(), status: "pending".into(), ..Default::default() }));
+        let (verdict, entry, _) = prepare(&mut core, &one).unwrap();
+        assert!(matches!(verdict, GateVerdict::Reject(gate::GateLevel::G1, _)));
+        assert_eq!(entry.project, "one");
     }
     #[test]
     fn tokens_cannot_substitute_for_each_other() {

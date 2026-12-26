@@ -2501,6 +2501,8 @@ dependencies = [
  "itertools",
  "kvba-codex-local",
  "log",
+ "objc2",
+ "objc2-app-kit",
  "parking_lot",
  "proc-macro2",
  "qrcodegen",

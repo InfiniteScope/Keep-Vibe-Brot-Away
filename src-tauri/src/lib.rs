@@ -182,7 +182,6 @@ pub mod http;
 pub mod insight;
 pub mod llm;
 pub mod memory;
-mod practice;
 mod process;
 mod project;
 mod project_state;
@@ -249,6 +248,11 @@ pub fn run() {
             }
             windows::setup(handle);
 
+            #[cfg(target_os = "macos")]
+            if let Err(error) = codex::leave::macos::install(&state_arc) {
+                log::warn!("无法启用 macOS 原生退出确认，仍可从应用菜单或托盘安全退出。{error}");
+            }
+
             // 启动本地 HTTP 摄入服务(127.0.0.1 随机端口 + 随机 token)
             crate::http::start_server(handle);
 
@@ -274,19 +278,19 @@ pub fn run() {
         .invoke_handler(commands! {
             windows { capsule_set_state, dock_snap, panel_open, panel_close, capsule_hide, capsule_show, settings_open }
             settings { settings_get, settings_put }
-            codex { codex_set_project }
-            practice { practice_questions }
+            codex { leave::codex_set_project, leave::codex_leave_prompt, leave::codex_resolve_leave, leave::codex_retry }
             project_state { desktop::project_handoff, desktop::acknowledge_handoff, desktop::record_project_decision, orientation::preview_handoff_analysis, orientation::analyze_handoff }
             workunit { review::review_worktree }
             briefing { briefing_projects, briefing_view, briefing_preview, briefing_apply, briefing_pair, briefing_query, briefing_qq }
             queue { queue_listen, queue_mark_read, queue_answer, queue_dismiss, queue_mute_theme }
-            gate { gate_tick, decision_log_list }
+            gate { decision_log_list }
             state { history_list, endpoint_info, facts_get, stats_info }
             workflow { work_units_list, insights_list }
             crypto { secrets_put, secrets_test }
             llm { budget::budget_info, llm_test_connection }
             tray { quit_app }
         })
-        .run(context)
-        .expect("KVBA 启动失败");
+        .build(context)
+        .expect("KVBA 启动失败")
+        .run(codex::leave::on_event);
 }
