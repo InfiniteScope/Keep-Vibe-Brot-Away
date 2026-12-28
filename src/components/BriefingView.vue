@@ -9,6 +9,7 @@ const props = defineProps<{ openQqOnLaunch?: boolean; openHandoffOnLaunch?: bool
 const names = ref<Record<string, string>>({}), key = ref(""), view = ref<Briefing>();
 type Mode = "handoff" | "read" | "manage" | "phone" | "qq";
 const groups = { mobile: ["selected", "alerts", "progress"], local: ["today", "pending", "recent", "learning"] } as const;
+const groupNames = { mobile: "手机精选", local: "本地记录" };
 type Filter = (typeof groups)[keyof typeof groups][number];
 const mode = ref<Mode>("read"), filter = ref<Filter>("selected");
 const policy = "明确的失败、风险和待决事项单独发。每轮安静 15 分钟后合并成果，没有实质变化就不发。";
@@ -49,7 +50,7 @@ const filters = computed(() => {
   const tab = (name: string, rows: typeof local | typeof selected, empty: string, count = false) =>
     ({ label: count ? name + " " + rows.length : name, rows, empty });
   return {
-    selected: tab("精选", selected, data?.next ? "等这轮工作告一段落" : "暂时没有需要你处理的事"),
+    selected: tab("精选", selected, data?.next ? "等这轮工作告一段落" : "手机暂无精选简报"),
     alerts: tab("待确认", selected.filter(i => i.pending), "没有待确认的手机提醒", true),
     progress: tab("进展", selected.filter(i => i.label === "进展汇总"), data?.next ? "这轮工作还在继续" : "还没有可汇总的成果"),
     today: tab("今天", today, "今天还没有简报", true),
@@ -274,11 +275,14 @@ onUnmounted(hide);
           <h2>{{ view.preferences.alias }}</h2><time>{{ view.today }} · {{ view.preferences.timezone || "系统时区" }}</time>
         </div>
         <nav aria-label="筛选简报" class="filters">
-          <div v-for="(ids, group) in groups" :key="group" role="group" :aria-label="group === 'mobile' ? '手机精选' : '本地记录'">
-            <template v-for="id in ids" :key="id">
-              <button v-if="id !== 'learning' || view.preferences.learning" :aria-pressed="filter === id" @click="filter = id"
-                :title="id === 'pending' ? '今天仍待核对的本地记录，含结果未知的检查' : undefined">{{ filters[id].label }}</button>
-            </template>
+          <div v-for="(ids, group) in groups" :key="group" role="group" :aria-labelledby="'filters-' + group">
+            <span :id="'filters-' + group">{{ groupNames[group] }}</span>
+            <div class="choices">
+              <template v-for="id in ids" :key="id">
+                <button v-if="id !== 'learning' || view.preferences.learning" :aria-pressed="filter === id" @click="filter = id"
+                  :title="id === 'pending' ? '今天仍待核对的本地记录，含结果未知的检查' : undefined">{{ filters[id].label }}</button>
+              </template>
+            </div>
           </div>
         </nav>
         <p v-if="(filter === 'selected' || filter === 'progress') && view.next" role="status" class="notice">这轮有新成果。若没有后续操作，预计 {{ when(view.next) }} 汇总。</p>
@@ -286,6 +290,7 @@ onUnmounted(hide);
           <h2>{{ filters[filter].empty }}</h2>
           <p v-if="filter === 'selected'">{{ policy }}</p>
           <p v-else-if="filter === 'today' || filter === 'recent'">回合结束后，有依据的变化、检查结果或风险会出现在这里。</p>
+          <button v-if="(filter === 'selected' || filter === 'alerts') && filters.pending.rows.length" class="link local-pending" @click="filter = 'pending'">今天还有 {{ filters.pending.rows.length }} 条本地记录待核对</button>
           <button class="link" v-if="filter !== 'recent' && filters.recent.rows.length" @click="filter = 'recent'">查看最近 {{ filters.recent.rows.length }} 条{{ filter === 'selected' || filter === 'progress' ? '本地记录' : '' }}</button>
         </div>
         <p v-if="filter === 'pending' && entries.length" class="notice">这里也包含今天缺少检查结果的本地记录。手机只接收「精选」中的内容。</p>
@@ -451,10 +456,14 @@ h3 { font-size: 16px; }
 .date-line, .meta, .credential { justify-content: space-between; flex-wrap: wrap; }
 time, code { font: 12px/1.5 "Cascadia Mono", Consolas, monospace; color: var(--muted); }
 time { font-variant-numeric: tabular-nums; }
-.filters, .filters div { display: flex; gap: 4px; flex-wrap: wrap; }
-.filters { margin: 12px 0 4px; column-gap: 16px; }
-.filters button { padding: 6px 10px; color: var(--muted); border-radius: var(--r-full); }
+.filters { display: grid; gap: 4px; margin: 12px 0 4px; padding-bottom: 10px; border-bottom: 1px solid var(--divider); }
+.filters > div { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; }
+.filters span { color: var(--muted); font-size: 12px; line-height: 32px; }
+.choices { display: flex; flex-wrap: wrap; gap: 4px; }
+.filters button { min-height: 32px; padding: 5px 10px; font-variant-numeric: tabular-nums; color: var(--ink); border-radius: var(--r-full); }
+.filters button:hover { background: var(--tint); }
 .filters button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
+.local-pending { display: block; margin-inline: auto; text-decoration: underline; text-underline-offset: 3px; }
 article { border-bottom: 1px solid var(--divider); padding: 16px 0 14px 22px; position: relative; }
 article:last-child { border-bottom: none; }
 article::before { content: ""; position: absolute; top: 20px; left: 0; width: 10px; height: 10px; background: var(--secondary); }

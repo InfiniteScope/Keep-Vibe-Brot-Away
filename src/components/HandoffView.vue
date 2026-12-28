@@ -164,7 +164,18 @@ function jump(target?: HTMLElement) {
           </header>
           <p v-if="!data.saved" class="warning" role="alert">当前结果仅本次可见。请刷新并确认保存成功后再记录决策或阅读位置。</p>
           <p v-if="!current" class="caution reading-note">以下是上次保存的内容。尚未核对当前仓库。</p>
-          <CheckOverview :data="data" :groups="groups" @reveal="review?.reveal($event)" />
+          <CheckOverview :data="data" :groups="groups" @reveal="review?.reveal($event)" @issue="review?.revealIssue($event)" />
+          <section v-if="outstanding" class="next-step urgent">
+            <div class="reading-row">
+              <h3>先处理</h3>
+              <div class="reading-options">
+                <button class="reading-link" @click="jump(checks)">{{ outstanding }} 项待确认</button>
+                <button v-if="data.changes.length" class="reading-link" @click="jump(changes)">查看 {{ data.changes.length }} 项变化</button>
+              </div>
+            </div>
+            <p>{{ data.next }}</p>
+            <span v-if="data.reading && current && !data.passed.length" class="reading-meta">暂无检查通过记录</span>
+          </section>
           <SemanticBrief :data="data" :disabled="disabled">
             <p v-if="data.purpose" class="purpose">{{ intro }}<button v-if="longPurpose" :aria-expanded="expanded"
               class="reading-link inline-evidence" @click="expanded = !expanded">{{ expanded ? "收起说明" : "完整说明" }}</button></p>
@@ -176,13 +187,12 @@ function jump(target?: HTMLElement) {
             </p>
             <RelationshipReader ref="relationships" :data="data" :current="!!current" :disabled="disabled" @record="edit('decision')" />
             <template #priority="{ interpreted }">
-              <section v-if="!interpreted || outstanding || data.reading?.disputed || data.reading?.target === 'decisions'" class="next-step">
+              <section v-if="!outstanding && (!interpreted || data.reading?.disputed || data.reading?.target === 'decisions')" class="next-step">
                 <div class="reading-row">
-                  <h3>{{ outstanding ? "先处理" : "下一步" }}</h3>
+                  <h3>下一步</h3>
                   <span v-if="data.reading && current && !data.passed.length" class="reading-meta">暂无检查通过记录</span>
                   <div class="reading-options">
-                    <button v-if="outstanding" class="reading-link" @click="jump(checks)">{{ outstanding }} 项待确认</button>
-                    <button v-else-if="data.reading && data.reading.target !== 'changes'" class="reading-link" @click="openTarget(data.reading.target)">
+                    <button v-if="data.reading && data.reading.target !== 'changes'" class="reading-link" @click="openTarget(data.reading.target)">
                       {{ actions[data.reading.target] }}
                     </button>
                     <button v-if="data.changes.length" class="reading-link" @click="jump(changes)">查看 {{ data.changes.length }} 项变化</button>
