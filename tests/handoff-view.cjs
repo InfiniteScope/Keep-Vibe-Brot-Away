@@ -158,7 +158,7 @@ function scopedChecks() {
 }
 
 for (const [width, scheme] of [[460, "light"], [320, "dark"]]) {
-  test("首屏区分跨目录的同名检查，键盘直达通过记录 · " + width + "px", async t => {
+  test("首屏区分跨目录的同名检查，键盘直达失败和通过记录 · " + width + "px", async t => {
     const page = await open(t, width, scheme, scopedChecks);
     const summary = page.getByRole("group", {name: "检查范围"});
     assert.equal(await summary.count(), 1, "首屏缺少检查范围");
@@ -172,7 +172,17 @@ for (const [width, scheme] of [[460, "light"], [320, "dark"]]) {
     assert.ok(box.y >= 106 && box.y + box.height <= footer.y, "首屏应完整看到失败与通过的范围");
     await fits(page);
     await capture(page, "scope-" + scheme);
+    const fail = summary.getByRole("button", {name: /1 条未通过.*npm 测试.*目录 …\/web/});
+    const next = await page.locator(".next-step").boundingBox();
+    assert.ok(next.y >= box.y + box.height && next.y < (await page.locator(".purpose").boundingBox()).y);
     await button(page, "刷新").focus();
+    await page.keyboard.press("Tab");
+    assert.ok(await fail.evaluate(el => el === document.activeElement));
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("h4:focus").innerText(), "npm 测试失败");
+    const method = await page.getByText(/核对方法.*在相同目录复查/).boundingBox();
+    assert.ok(method.y >= 106 && method.y + method.height <= footer.y);
+    await fail.focus();
     await page.keyboard.press("Tab");
     assert.ok(await pass.evaluate(el => el === document.activeElement));
     await page.keyboard.press("Enter");
@@ -219,6 +229,24 @@ for (const [width, scheme] of [[460, "light"], [320, "dark"]]) {
     await page.getByText("npm 测试失败", {exact:true}).waitFor();
   });
 }
+
+test("失败行展开被折叠的原记录，保留已接受风险与待确认的不同口径", async t => {
+  const page = await open(t, 390, "light", scopedChecks);
+  await page.evaluate(() => {
+    const {report} = window.mock;
+    report.pending[0].accepted = true;
+    report.pending.unshift(...Array.from({length:4}, (_,i) => ({
+      ...report.pending[0], id:"warning-" + i, title:"静态提醒 " + i, evidence:[], accepted:false,
+    })));
+  });
+  await click(page, "刷新");
+  await button(page, "4 项待确认").waitFor();
+  assert.equal(await page.getByText("npm 测试失败", {exact:true}).count(), 0);
+  await page.getByRole("button", {name:/1 条未通过.*已接受风险/}).click();
+  assert.equal(await page.locator("h4:focus").innerText(), "npm 测试失败");
+  assert.equal(await button(page,"接受当前风险").count(), 4);
+  assert.ok(await page.evaluate(() => window.mock.calls.every(c => c.name === "project_handoff")));
+});
 
 test("目录末段和检查名相同也不合并记录，换项目后清除展开的证据", async t => {
   const page = await open(t, 320, "dark", scopedChecks);

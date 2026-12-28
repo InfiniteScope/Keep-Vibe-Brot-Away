@@ -792,6 +792,40 @@ test("QQ 配对期间窗口失焦，迟来的配对码保持遮挡", async t => 
   assert.deepEqual(errors, []);
 });
 
+test("手机精选为空时仍可从简报直达今天结果未知的本地记录", async t => {
+  const errors = [];
+  const page = await openView(t, "settings", "dark", errors);
+  await page.getByText("暂停提问").waitFor();
+  await page.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    bridge.invoke = async (cmd, args) => {
+      const data = await prior(cmd, args);
+      if (cmd !== "briefing_view") return data;
+      const item = { id:"today", date:data.today, revision:1, pending:true, learning:false, verification:"unknown",
+        sources:[], reading:{title:"核对缺少日期的记录", summary:"日期校验", impact:"", nextAction:"", evidenceSummary:""} };
+      return { ...data, items:[item,{...item,id:"old",date:"2026-12-13"}] };
+    };
+  });
+  await page.getByRole("tab",{name:"项目简报"}).click();
+  await page.getByRole("heading",{name:"手机暂无精选简报"}).waitFor();
+  for (const [name, count] of [["手机精选","待确认 0"],["本地记录","待核对 1"]]) {
+    const group = page.getByRole("group",{name});
+    assert.ok(await group.getByText(name,{exact:true}).isVisible());
+    assert.ok(await group.getByRole("button",{name:count}).isVisible());
+  }
+  for (const width of [460,390,320]) {
+    await page.setViewportSize({width, height:600});
+    assert.ok(await page.locator(".scroll,.filters,.choices").evaluateAll(nodes =>
+      nodes.every(n => n.scrollWidth <= n.clientWidth + 1)));
+  }
+  await page.getByRole("button",{name:"今天还有 1 条本地记录待核对"}).press("Enter");
+  await page.getByText("待核对 · 检查结果未知").waitFor();
+  assert.equal(await page.locator(".briefings article").count(), 1);
+  assert.equal(await page.getByRole("button",{name:"待核对 1"}).getAttribute("aria-pressed"),"true");
+  assert.equal(await page.evaluate(() => window.mock.writes.length), 0);
+  assert.deepEqual(errors, []);
+});
+
 for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
   test("手机订阅预览、授权、失焦遮罩、撤销与状态 · " + scheme, async t => {
     const errors = [];

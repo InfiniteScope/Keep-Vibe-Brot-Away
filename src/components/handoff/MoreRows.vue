@@ -1,9 +1,7 @@
 <script setup lang="ts" generic="T">
-import { ref } from "vue";
-
 defineProps<{ items: T[]; limit: number; label: string }>();
 defineSlots<{ default(props: { item: T }): unknown }>();
-const expanded = ref(false);
+const expanded = defineModel<boolean>("expanded", { default: false });
 </script>
 
 <template>

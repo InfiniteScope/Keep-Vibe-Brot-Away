@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, nextTick, ref } from "vue";
 import { when, type Handoff, type PassGroup } from "../../lib/handoff";
 import Citations from "./Citations.vue";
 import MoreRows from "./MoreRows.vue";
@@ -7,6 +7,19 @@ import MoreRows from "./MoreRows.vue";
 const props = defineProps<{ data: Handoff; disabled: boolean; groups: PassGroup[] }>();
 const emit = defineEmits<{ accept: [id: string]; link: [id: string] }>();
 const issues = computed(() => [...props.data.pending].sort((a,b) => Number(a.accepted) - Number(b.accepted)));
+const issueList = ref<HTMLElement>();
+const expanded = ref(false);
+const issueLimit = 3;
+async function revealIssue(id: string) {
+  if (issues.value.findIndex(item => item.id === id) >= issueLimit) {
+    expanded.value = true;
+    await nextTick();
+  }
+  const headings = issueList.value?.querySelectorAll<HTMLElement>("[data-issue]");
+  const heading = Array.from(headings ?? []).find(el => el.dataset.issue === id);
+  heading?.focus({ preventScroll: true });
+  heading?.scrollIntoView({ block: "start" });
+}
 const subject = (id: string) => props.data.decisions.find(d => d.kind === "accept" && d.active && d.subject === id)?.reason;
 const records = ref<HTMLDetailsElement[]>([]);
 function reveal(kind: PassGroup["kind"]) {
@@ -17,7 +30,7 @@ function reveal(kind: PassGroup["kind"]) {
   summary?.focus({ preventScroll: true });
   summary?.scrollIntoView({ block: "start" });
 }
-defineExpose({ reveal });
+defineExpose({ reveal, revealIssue });
 const query = ref("");
 const matches = computed(() => {
   const keyword = query.value.trim().toLowerCase();
@@ -29,15 +42,15 @@ const matches = computed(() => {
 </script>
 
 <template>
-  <section class="reading-section">
+  <section ref="issueList" class="reading-section">
     <h3>仍待确认</h3>
     <p v-if="!issues.length" class="reading-note">{{ groups.some(g => g.kind === "current" && g.items.length)
       ? "没有记录到未解决的问题。已通过的检查只适用于当时的执行范围。"
       : "尚未记录到未解决的问题，也没有适用于当前版本的检查结果。" }}</p>
-    <MoreRows :items="issues" :limit="3" label="未决事项" v-slot="{ item }">
+    <MoreRows :items="issues" :limit="issueLimit" v-model:expanded="expanded" label="未决事项" v-slot="{ item }">
       <article :key="item.id" class="reading-entry">
         <div class="reading-row">
-          <h4>{{ item.title }}</h4>
+          <h4 :data-issue="item.id" tabindex="-1">{{ item.title }}</h4>
           <span v-if="item.accepted" class="reading-meta">已接受当前风险</span>
         </div>
         <p>{{ item.detail }}</p>
