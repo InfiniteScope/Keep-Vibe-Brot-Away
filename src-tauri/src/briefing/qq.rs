@@ -7,6 +7,7 @@ mod pairing;
 mod push;
 #[cfg(test)]
 mod tests;
+pub(super) mod watch;
 
 use super::*;
 pub(super) use attention::{Question, questions};
@@ -55,7 +56,7 @@ fn render_detail(item: &BriefItem, preferences: &Preferences, number: usize) -> 
 records! {value
     pub(super) struct Identity { pub application: String, pub sender: String, pub conversation: String, pub private: bool }
     struct Catalogue { created: Time, list: Vec<Mark>, offset: usize, pending_only: bool, recent: bool }
-    pub(super) struct Session { identity: Identity, key: String, directory: Option<Catalogue>, dialogue: dialogue::Dialogue }
+    pub(super) struct Session { identity: Identity, key: String, directory: Option<Catalogue>, dialogue: dialogue::Dialogue, edit: Option<watch::Edit> }
 }
 
 queries! { in Identity;
@@ -67,16 +68,23 @@ impl Session {
     pub fn confirm(key: &str, identity: Identity) -> Option<Self> {
         let ids = [&identity.application, &identity.sender, &identity.conversation];
         return_if!(!identity.private || ids.iter().any(|s| s.trim().is_empty()), None);
-        Some(Self { identity, key: key.into(), directory: None, dialogue: Default::default() })
+        Some(Self { identity, key: key.into(), directory: None, dialogue: Default::default(), edit: None })
     }
 
     pub fn reply(&mut self, identity: &Identity, book: &Book, command: &str, now: Time) -> Option<String> {
         return_if!(identity != &self.identity || book.key != self.key, None);
         let command = command.trim();
         self.prepare(book, now);
+        if book.qq_options.dialogue
+            && book.qq.is_some()
+            && let Some(answer) = self.watch_command(book, command, now)
+        {
+            return Some(answer);
+        }
         if command == "帮助" {
             let mut help = HELP.to_owned();
             if book.qq_options.dialogue {
+                help.push_str("\n可发「关注离线运行」或「帮我记住这个问题」。发「关注列表」查看，按编号暂停、恢复或取消关注。");
                 help.push_str("\n打开详情或发「问 A731」选中对应推送，再问「有什么风险」「怎么验证」「现在呢」。\n也可直接发「追问 会不会重复扣款？」或「问 A731 会不会重复扣款？」。10 分钟无互动后话题过期，发「结束追问」可提前清除。");
             }
             return Some(help);

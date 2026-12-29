@@ -125,6 +125,7 @@ impl Row<'_> {
                 let r = i.feed_reading();
                 dialogue::Evidence {
                     unit: i.source_refs.first()?.clone(),
+                    failed: i.verification == Verification::Failed && !i.rechecked,
                     title: r.title,
                     fact: r.summary.replace(" / −", "，减少 "),
                     impact: r.impact.into(),
@@ -135,6 +136,7 @@ impl Row<'_> {
             }
             Self::Probe(q) => dialogue::Evidence {
                 unit: q.unit.clone(),
+                failed: false,
                 title: q.focus.question.clone(),
                 fact: q.focus.fact.clone(),
                 impact: q.focus.risk.clone(),

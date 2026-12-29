@@ -82,7 +82,7 @@ defineExpose({ editing: dirty });
         <p>自由提问可发「追问 你的问题」。<template v-if="draft.mode !== 'off'">换话题时带上推送短号，例如「问 A731 以前怎么做的」。</template></p>
         <p>发「结束追问」清除话题。10 分钟不追问会自动过期。</p>
         <label><input type="checkbox" v-model="draft.source" />核对本机源码、提交历史和设计记录</label>
-        <p>在「Codex 本地接入」连接同一仓库后，可问「以前怎么做的」「设计取舍」。QQ 只收摘要，不发源码或路径。</p>
+        <p>连接同一 Codex 本地仓库后，可问「以前怎么做的」「设计取舍」。有关注项时，还会在本机核对后续代码变化。QQ 只收摘要。</p>
         <label><input type="checkbox" v-model="draft.model" />允许使用已配置的模型解读</label>
         <p>深入追问时，当前模型服务商可收到问题、最近 3 轮问答和脱敏简报。{{ draft.source ? "默认只附本机分析摘要。" : "" }}可能产生费用，请勿发送密钥。</p>
         <template v-if="canAttach">

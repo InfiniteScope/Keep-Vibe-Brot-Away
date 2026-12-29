@@ -24,7 +24,7 @@ records! {value
     struct Sent {
         code: String, at: Time, id: String, unit: String, category: &'static str, reading: Reading, changed: bool,
     }
-    enum Anchor { Detail(Mark, String), Push(String) }
+    enum Anchor { Detail(Mark, String), Push(String), Watch(String,String) }
     struct Thread { anchor: Anchor, at: Time, history: Vec<(String, String)> }
     struct Request { unit: String, title: String, question: String, history: Vec<(String, String)> }
 }
@@ -33,6 +33,7 @@ records! {value
 // mobile edition. Never use a message or an alias to identify a work unit.
 pub(super) struct Evidence {
     pub unit: String,
+    pub failed: bool,
     pub title: String,
     pub fact: String,
     pub impact: String,
@@ -61,6 +62,7 @@ impl Sent {
         let r = &self.reading;
         Evidence {
             unit: self.unit.clone(),
+            failed: self.category == "待确认" && r.title.contains("失败"),
             title: r.title.clone(),
             fact: r.summary.clone(),
             impact: if r.impact.is_empty() { r.summary.clone() } else { r.impact.into() },
@@ -73,6 +75,7 @@ impl Sent {
 
 impl Session {
     pub(super) fn prepare(&mut self, book: &Book, now: Time) {
+        self.edit = None;
         let scope = Scope { revision: book.qq_revision(), preferences: book.preferences.clone() };
         if self.dialogue.scope.as_ref().is_some_and(|old| old.revision != scope.revision) {
             self.directory = None;
@@ -116,7 +119,9 @@ impl Session {
         if self.dialogue.active.is_none()
             && let [code] = codes.as_slice()
         {
-            self.dialogue.choose(Anchor::Push(code.clone()), now);
+            let target =
+                book.qq_watches.notice_target(&items[0].id).map_or_else(|| Anchor::Push(code.clone()), |(id, ver)| Anchor::Watch(id, ver));
+            self.dialogue.choose(target, now);
         }
         while self.dialogue.pushes.len() > MAX_PUSHES {
             let first_is_active = self.dialogue.pushes.front().is_some_and(|p| self.dialogue.selected(&p.code));
@@ -170,7 +175,7 @@ impl Dialogue {
             let n = self.serial.unwrap_or_else(|| rand::random::<u16>() % 26_000);
             self.serial = Some((n + 1) % 26_000);
             let code = format!("{}{:03}", char::from(b'A' + (n / 1000) as u8), n % 1000);
-            if !self.pushes.iter().any(|p| p.code == code) && !self.selected(&code) {
+            if !code.starts_with('G') && !self.pushes.iter().any(|p| p.code == code) && !self.selected(&code) {
                 return code;
             }
         }
@@ -192,8 +197,28 @@ impl Dialogue {
         }
     }
 
+    pub(super) fn open_watch(&mut self, code: String, version: String, now: Time) {
+        self.choose(Anchor::Watch(code, version), now);
+    }
+
+    pub(super) fn watch_context(&mut self, book: &Book, now: Time, code: Option<&str>) -> Option<(Evidence, String)> {
+        if let Some(code) = code {
+            let sent = self.pushes.iter().find(|s| s.code.eq_ignore_ascii_case(code) && !s.changed)?;
+            return Some((sent.evidence(), String::new()));
+        }
+        let (e, _) = self.resolve(book, now, Ask::Evidence)?;
+        let prior = self.active.as_ref()?.history.iter().map(|(q, _)| q.as_str()).join(" ");
+        Some((e, prior))
+    }
+
     fn resolve(&mut self, book: &Book, now: Time, ask: Ask) -> Option<(Evidence, bool)> {
         match &mut self.active.as_mut()?.anchor {
+            Anchor::Watch(code, version) => {
+                let (item, new) = book.qq_watches.current(code)?;
+                let changed = *version != new;
+                *version = new;
+                Some((item, changed))
+            }
             Anchor::Detail(mark, unit) => {
                 let rows = attention::rows(book);
                 let row = rows.into_iter().find(|row| row.matches(mark) ||
@@ -223,36 +248,38 @@ impl Dialogue {
             self.active = None;
             return Some("已结束追问，当前话题的对话已清除。".into());
         }
-        let (question, ask) =
-            if let Some(rest) = command.strip_prefix('问').filter(|s| s.trim_start().starts_with(|c: char| c.is_ascii_alphabetic())) {
-                let code = rest.split_whitespace().next()?.to_ascii_uppercase();
-                if code.len() != 4 || !code.as_bytes()[0].is_ascii_uppercase() || !code.as_bytes()[1..].iter().all(u8::is_ascii_digit) {
-                    return None;
-                }
-                let Some(sent) = self.pushes.iter_mut().find(|p| p.code == code) else { return Some(STALE.into()) };
-                let question = rest.trim_start()[code.len()..].trim_start();
-                if question.is_empty() {
-                    if sent.changed {
-                        return Some(STALE.into());
-                    }
-                    sent.at = now;
-                    let opened =
-                        format!("{} · {}\n{}\n可以接着问「为什么」「怎么验证」。", sent.code, sent.reading.title, sent.reading.description());
-                    self.choose(Anchor::Push(code), now);
-                    return Some(opened);
-                }
-                let ask = Ask::parse(question, true)?;
-                if sent.changed && ask != Ask::Result {
+        let (question, ask) = if let Some(rest) =
+            command.strip_prefix('问').filter(|s| s.trim_start().starts_with(|c: char| c.is_ascii_alphabetic()))
+        {
+            let code = rest.split_whitespace().next()?.to_ascii_uppercase();
+            if code.len() != 4 || !code.as_bytes()[0].is_ascii_uppercase() || !code.as_bytes()[1..].iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let Some(sent) = self.pushes.iter_mut().find(|p| p.code == code) else { return Some(STALE.into()) };
+            let target = book.qq_watches.notice_target(&sent.id).map_or_else(|| Anchor::Push(code.clone()), |(id, ver)| Anchor::Watch(id, ver));
+            let question = rest.trim_start()[code.len()..].trim_start();
+            if question.is_empty() {
+                if sent.changed {
                     return Some(STALE.into());
                 }
-                self.choose(Anchor::Push(code), now);
-                (question, ask)
-            } else if let Some(rest) = command.strip_prefix("追问").filter(|s| s.starts_with([' ', '　', '：', ':'])) {
-                let question = rest.trim_start_matches([' ', '　', '：', ':']);
-                (question, Ask::parse(question, true)?)
-            } else {
-                (command, Ask::parse(command, false)?)
-            };
+                sent.at = now;
+                let opened =
+                    format!("{} · {}\n{}\n可以接着问「为什么」「怎么验证」。", sent.code, sent.reading.title, sent.reading.description());
+                self.choose(target, now);
+                return Some(opened);
+            }
+            let ask = Ask::parse(question, true)?;
+            if sent.changed && ask != Ask::Result {
+                return Some(STALE.into());
+            }
+            self.choose(target, now);
+            (question, ask)
+        } else if let Some(rest) = command.strip_prefix("追问").filter(|s| s.starts_with([' ', '　', '：', ':'])) {
+            let question = rest.trim_start_matches([' ', '　', '：', ':']);
+            (question, Ask::parse(question, true)?)
+        } else {
+            (command, Ask::parse(command, false)?)
+        };
         if self.active.is_none() {
             return Some(SELECT.into());
         }
@@ -266,7 +293,7 @@ impl Dialogue {
         if changed {
             thread.history.clear();
             answer = format!("同一条记录的状态已更新。\n{answer}\n{}\n下一步　{}", evidence.fact, evidence.action);
-        } else if deep && elaborate {
+        } else if deep && elaborate && !evidence.unit.is_empty() {
             self.request =
                 Some(Request { unit: evidence.unit, title: evidence.title, question: question.into(), history: thread.history.clone() });
         }

@@ -3,9 +3,10 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { briefing, type Action, type Briefing, type Preview } from "../lib/briefing";
 import { useTimer, useWindow } from "../lib/ui";
 import QqOptions from "./QqOptions.vue";
+import QqWatches from "./QqWatches.vue";
 
 const props = defineProps<{ project: Briefing; autoConnect: boolean; disabled: boolean }>();
-const emit = defineEmits<{ apply: [value: Action]; manage: [] }>();
+const emit = defineEmits<{ apply: [value: Action, finish?: (error?: string) => void]; manage: [] }>();
 // Parent keys this component by project. A late reply belongs to the old instance.
 const key = props.project.key;
 const qq = computed(() => props.project.qq);
@@ -15,6 +16,8 @@ const port = ref(3001), token = ref("");
 const hidden = ref(!document.hasFocus()), unlink = ref(false), sample = ref(""), detail = ref(""), reading = ref(false);
 const question = ref(""), options = ref<InstanceType<typeof QqOptions>>();
 const editing = computed(() => !!options.value?.editing);
+const watches = ref<InstanceType<typeof QqWatches>>();
+const editingWatch = computed(() => !!watches.value?.editing);
 const pollTimer = useTimer(), expiry = useTimer();
 const expired = ref(false), remaining = ref(0);
 const countdown = computed(() => Math.floor(remaining.value / 60) + ":" + String(remaining.value % 60).padStart(2, "0"));
@@ -56,7 +59,7 @@ function reopen() {
   updateCountdown();
   if (expired.value && !props.disabled && !qq.value && !usedToken && !token.value) void start();
 }
-defineExpose({ reopen, editing });
+defineExpose({ reopen, editing, editingWatch });
 
 async function start() {
   cancel();
@@ -155,6 +158,9 @@ onUnmounted(() => {
       <p class="guide">私信「最近简报」查看「<strong>{{ project.preferences.alias }}</strong>」，再发「详情 1」。</p>
       <QqOptions v-if="qq.options && qq.revision && !unlink" ref="options" :options="qq.options" :revision="qq.revision"
         :excerpts-stale="qq.excerptsStale" :timezone="project.preferences.timezone" :disabled="disabled" @apply="emit('apply', $event)" />
+      <QqWatches v-if="qq.watchRevision && !unlink" ref="watches" :key="qq.destination" :revision="qq.watchRevision"
+        :watches="qq.watches" :stamp="stamp" :disabled="disabled" :dialogue="qq.options.dialogue" :push="qq.options.mode !== 'off'"
+        @apply="(action, finish) => emit('apply', action, finish)" />
       <dl>
         <div><dt>上次收到指令</dt><dd>{{ stamp(state.receivedAt) }}</dd></div>
         <div><dt>NapCat 确认发送</dt><dd>{{ stamp(state.repliedAt) }}</dd></div>
@@ -163,10 +169,10 @@ onUnmounted(() => {
       <p>请保持 NapCat 和 KVBA 运行。回执只代表 NapCat 接受了请求。</p>
       <div class="actions" v-if="!unlink">
         <button v-if="state.error" class="tonal" :disabled="disabled" @click="emit('apply', {kind:'retryQq'})">重新连接</button>
-        <button class="warning" :disabled="disabled || editing" @click="unlink=true">解绑机器人</button>
+        <button class="warning" :disabled="disabled || editing || editingWatch" @click="unlink=true">解绑机器人</button>
       </div>
       <template v-else>
-        <p>解绑会清除本机授权，停止推送和回复。QQ 中的历史消息仍会保留。</p>
+        <p>解绑会清除本机授权和关注列表，停止推送和回复。QQ 中的历史消息仍会保留。</p>
         <div class="actions">
           <button class="primary" :disabled="disabled" @click="unlink=false; emit('apply', {kind:'disableQq'})">确认解绑</button>
           <button @click="unlink=false">取消</button>
@@ -212,6 +218,7 @@ onUnmounted(() => {
       <p>点击指令查看回复，不会发往 QQ。</p>
       <div class="actions">
         <button v-for="text in ['今日简报','最近简报','待确认','下一页','重发本页','帮助']" :key="text" :disabled="reading" @click="query(text)">{{ text }}</button>
+        <button v-if="qq?.watchRevision && qq.options.dialogue" :disabled="reading" @click="query('关注列表')">关注列表</button>
       </div>
       <pre v-if="sample" role="status">{{ sample }}</pre>
       <form v-if="sample" @submit.prevent="query('详情 ' + detail)" class="actions">
@@ -219,7 +226,7 @@ onUnmounted(() => {
         <button class="tonal" :disabled="reading">查看详情</button>
       </form>
       <template v-if="sample && qq?.options?.dialogue">
-        <p>先查看一条详情，再试着追问。试读只用本机简报，不查源码或调用模型。</p>
+        <p>先查看一条详情，再试着追问。试读只用本机简报，不查源码或调用模型。<template v-if="qq.watchRevision">可查「关注 {{ qq.watches[0]?.code || 'G181' }}」，不能增删关注。</template></p>
         <form @submit.prevent="query(question)" class="actions">
           <input v-model.trim="question" required maxlength="120" aria-label="本机追问" placeholder="这次改动有什么影响？" :disabled="reading" />
           <button class="tonal" :disabled="reading || !question">试问</button>

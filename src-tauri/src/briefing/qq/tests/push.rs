@@ -381,3 +381,64 @@ async fn recheck_bot_and_binding_immediately_before_an_unsolicited_send() {
         }
     }
 }
+
+#[tokio::test]
+async fn watches_follow_the_bound_friends_original_check_through_the_same_socket() {
+    let (service, dir) = (Briefings::default(), tempfile::tempdir().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (p, mut worker) = attach(&service, &dir, &listener);
+    let wake = worker.wake.clone();
+    let serve = async {
+        let mut ws = server(&listener, BOT).await;
+        let mut outside = friend(1, "关注用户数据上传");
+        outside["user_id"] = json!(OWNER + 1);
+        outside["sender"]["user_id"] = json!(OWNER + 1);
+        transmit(&mut ws, outside).await;
+        for (id, text, expected) in
+            [(2, "最近简报", "最近 1 条"), (3, "详情 1", "简报详情"), (4, "帮我记住这个问题", "已关注"), (5, "关注列表", "G001")]
+        {
+            transmit(&mut ws, friend(id, text)).await;
+            if id == 4 {
+                transmit(&mut ws, friend(id, "关注支付重试")).await;
+            }
+            let reply = receive(&mut ws).await;
+            assert!(message(&reply).contains(expected), "{text}: {}", message(&reply));
+            accept(&mut ws, &reply, 300 + id).await;
+        }
+        let rows = p.status(false).unwrap();
+        assert_eq!(rows["qq"]["watches"].as_array().unwrap().len(), 1);
+        assert_eq!(rows["qq"]["watches"][0]["title"], "原失败检查");
+        let current = failed(1, hour(9));
+        let mut other = unit(2, "");
+        other.session_id = "unrelated".into();
+        add_check(&mut other, TestStatus::Passed);
+        let mut same = unit(3, "");
+        add_check(&mut same, TestStatus::Passed);
+        cognition_store::save(&p.directory, KEY, &snap(vec![current.clone(), other.clone()])).unwrap();
+        p.refresh().unwrap();
+        assert_eq!(p.status(false).unwrap()["qq"]["watches"][0]["status"], "等待新证据");
+        cognition_store::save(&p.directory, KEY, &snap(vec![current, other, same])).unwrap();
+        p.refresh().unwrap();
+        assert_eq!(p.status(false).unwrap()["qq"]["watches"][0]["status"], "原检查已通过");
+        wake.notify_one();
+        let login = receive(&mut ws).await;
+        verify_login(&mut ws, &login, BOT).await;
+        let follow = receive(&mut ws).await;
+        let body = message(&follow);
+        assert!(body.contains("关注 G001") && body.contains("原检查已通过") && body.contains("相同会话"), "{body}");
+        accept(&mut ws, &follow, 330).await;
+        for (id, text, expected) in
+            [(6, "关注 G001", "原检查已通过"), (7, "现在呢", "原检查已通过"), (8, "取消关注 G001", "已取消"), (9, "关注列表", "还没有关注事项")]
+        {
+            transmit(&mut ws, friend(id, text)).await;
+            let reply = receive(&mut ws).await;
+            assert!(message(&reply).contains(expected), "{text}: {}", message(&reply));
+            accept(&mut ws, &reply, 400 + id).await;
+        }
+        let stored = fs::read_to_string(p.directory.join(STORE)).unwrap();
+        assert!(!contains_any(&stored, &["帮我记住", "private/login", "sk-FAKE", "unrelated", "支付重试"]));
+        ws.close(None).await.unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(12), async { tokio::join!(worker.connect(), serve) }).await.unwrap();
+    assert!(result.unwrap_err().contains("中断"));
+}

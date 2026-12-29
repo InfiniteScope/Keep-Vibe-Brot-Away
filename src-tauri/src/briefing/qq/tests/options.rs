@@ -151,6 +151,31 @@ fn windows_project_question_round_trip() {
         assert_eq!(p.status(false).unwrap()["qq"]["excerptsStale"], true);
         assert!(ask().await.contains("重新授权"));
         assert!(rx.try_recv().is_err());
+        // A watch only needs the structured local diff. No extra model
+        // calls, even when the user previously opted into model answers.
+        p.apply(Action::QqWatch { revision: p.view().unwrap().watch_revision(), operation: "add".into(), value: "Redis 故障".into() }).unwrap();
+        fs::write(&code, "async function read() { try {return await redis.get(key);} catch(e) { return db.find(key); } }").unwrap();
+        let mut v = unit(2, "");
+        v.project_id = format!("proj_{key}");
+        v.change_set = git::collect(path).await;
+        v.change_set.review = review::inspect(path, &v.change_set, Some(&snapshot.work_units[0]), false).await;
+        state.core.lock().project_live(path).work_units.push_back(v.clone());
+        let data = CognitionSnapshot::new(key.clone(), vec![snapshot.work_units[0].clone(), v], vec![]);
+        cognition_store::save(&p.directory, &key, &data).unwrap();
+        let scan = super::super::watch::scan(&p).await;
+        assert!(scan.is_some());
+        p.refresh_with(scan).unwrap();
+        let status = p.status(false).unwrap();
+        let row = &status["qq"]["watches"][0];
+        assert_eq!(row["status"], "已改动，待验证", "{row}");
+        assert!(row["summary"].as_str().unwrap().contains("回退"), "{row}");
+        let wire = fs::read_to_string(p.directory.join(STORE)).unwrap();
+        assert!(!contains_any(&wire, &["redis.get", "handler.ts", "db.find", "local-fake-key"]));
+        assert!(rx.try_recv().is_err());
+        let options = QqOptions { dialogue: true, ..Default::default() };
+        p.apply(Action::QqOptions { revision: status["qq"]["revision"].as_str().unwrap().to_owned(), options }).unwrap();
+        assert!(super::super::watch::scan(&p).await.is_none());
+        assert!(p.view().unwrap().qq_alerts.iter().all(|e| e.category != "关注进展"));
         server.abort();
     });
 }

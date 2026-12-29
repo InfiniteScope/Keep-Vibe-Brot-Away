@@ -30,6 +30,10 @@ pub(super) fn entry(u: &WorkUnit, key: &str, when: i64, reading: Reading) -> Edi
     Edition { id, unit, session, due, category, resolved: vec![], reading }
 }
 
+pub(super) fn followup(id: &str, unit: String, due: Time, reading: Reading) -> Edition {
+    Edition { id: format!("brief-{id}"), unit, due, category: "关注进展", resolved: vec![], reading, session: String::new() }
+}
+
 impl Edition {
     queries! {
         pub urgent(&self) -> bool = self.category == "待确认";

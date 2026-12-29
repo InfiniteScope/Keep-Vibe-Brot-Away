@@ -16,8 +16,10 @@ const policy = "明确的失败、风险和待决事项单独发。每轮安静 
 const when = (at: string) => new Date(at).toLocaleString("zh-CN", {
   timeZone: view.value?.preferences.timezone || undefined, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
 });
-const error = ref(""), feedback = ref("");
-function clearNotice() { error.value = feedback.value = ""; }
+const error = ref(""), feedback = ref(""), refreshError = ref("");
+function clearNotice() { error.value = feedback.value = refreshError.value = ""; }
+// Successful polls clear read failures, never a rejected write.
+watch(view, () => { refreshError.value = ""; });
 const [busy, perform] = useAction(message => { error.value = message; top(); }, () => { clearNotice(); hide(); });
 const form = (data?: Briefing) => ({
   prefs: { alias: "", timezone: "", learning: false, ...data?.preferences }, repo: data?.pages?.repo ?? "",
@@ -33,6 +35,8 @@ const autoConnect = ref(false);
 const qqPanel = ref<InstanceType<typeof QqBot>>();
 const handoffPanel = ref<InstanceType<typeof HandoffView>>();
 const editing = computed(() => !!(handoffPanel.value?.editing || qqPanel.value?.editing));
+// Explicit navigation discards a watch phrase. A native shortcut must not.
+const hasDraft = computed(() => editing.value || !!qqPanel.value?.editingWatch);
 const scroll = ref<HTMLElement>(), expire = useTimer(), refocus = useTimer();
 const verification = { unknown: "未知", passed: "通过", failed: "失败" };
 const filters = computed(() => {
@@ -104,7 +108,7 @@ watch([view, mode, filter, busy], ([data, section, selected, working], _, cleanu
     try {
       const fresh = await briefing.view(data.key);
       if (!stale && fresh.key === key.value) view.value = fresh;
-    } catch (e) { if (!stale) error.value = String(e); }
+    } catch (e) { if (!stale) refreshError.value = String(e); }
     finally { pending = false; }
   }, delay);
   cleanup(() => { stale = true; clearInterval(timer); });
@@ -137,7 +141,7 @@ const refresh = perform(async (chosen?: string, handoff = false) => {
     const { active, projects, linked } = await briefing.projects();
     // The handoff can still begin editing while the native shortcut is
     // resolving its destination. Do not replace the selection or its draft.
-    if (editing.value) return;
+    if (hasDraft.value) return;
     names.value = projects;
     handoff = handoff || (!key.value && pending !== "qq" && !!linked);
     chosen = (handoff ? linked ?? active : key.value in projects ? key.value : active) ?? Object.keys(projects)[0] ?? "";
@@ -172,7 +176,7 @@ const loading = computed(() => busy.value || !!handoffPanel.value?.reading);
 async function launch(next: "handoff" | "qq") {
   refocus();
   if (loading.value) { pending = next; return; }
-  if (editing.value) return;
+  if (hasDraft.value) return;
   // A project may have arrived since the last empty project list.
   if (next === "qq" && !key.value) {
     pending = next;
@@ -190,7 +194,7 @@ watch(loading, working => {
   if (next === "qq" && !key.value) return; // Retry only on another explicit launch.
   void launch(next);
 });
-defineExpose({ editing, openQq: () => launch("qq"), openHandoff: () => launch("handoff") });
+defineExpose({ editing: hasDraft, openQq: () => launch("qq"), openHandoff: () => launch("handoff") });
 
 const propose = perform(async (value: Proposal) => {
   proposal.value = value.kind;
@@ -198,7 +202,17 @@ const propose = perform(async (value: Proposal) => {
   top();
 });
 
-const apply = perform(async (action: Action) => {
+const apply = perform(async (action: Action, finish?: (error?: string) => void) => {
+  if (action.kind === "qqWatch") {
+    // Keep feedback beside the list. A failed refresh after a successful
+    // write must not invite a duplicate submission.
+    try { await briefing.apply(key.value, action); }
+    catch (e) { finish?.(String(e)); return; }
+    finish?.();
+    try { await read(false); }
+    catch (e) { refreshError.value = "关注操作已保存，正在重新读取列表。" + String(e); top(); }
+    return;
+  }
   const approved = action.kind === "confirm" && proposal.value === "preferences" ? preview.value : undefined;
   preview.value = undefined;
   const { link, password } = await briefing.apply(key.value, action);
@@ -251,7 +265,7 @@ onUnmounted(hide);
     <p v-if="mode === 'handoff' && error" role="alert" class="warning channel-error">{{ error }}</p>
     <HandoffView v-if="key && mode === 'handoff'" ref="handoffPanel" :project-key="key" />
     <div v-else class="scroll" ref="scroll">
-      <p v-if="error" role="alert" class="warning">{{ error }}</p>
+      <p v-if="error || refreshError" role="alert" class="warning">{{ error || refreshError }}</p>
       <p v-if="feedback" role="status" class="feedback">{{ feedback }}</p>
       <section v-if="secret && view" class="secret">
         <h3>{{ secret.title }}</h3>

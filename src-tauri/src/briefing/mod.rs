@@ -105,6 +105,7 @@ records! { derive(PartialEq, Eq)
         #[serde(default, skip_serializing_if = "Option::is_none")] qq_receipt: Option<qq::Receipt>,
         #[serde(default, skip_serializing_if = "Option::is_none")] qq_revision: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] qq_excerpts_target: Option<String>,
+        #[serde(default, skip_serializing_if = "qq::watch::List::empty")] qq_watches: qq::watch::List,
         vault: Option<Binding>,
         #[serde(default, skip_serializing_if = "Option::is_none")] vault_attempt: Option<vault::Intent>,
         // Highest committed revision by stable destination and brief_id.
@@ -153,6 +154,7 @@ impl Book {
             && feeds()
             && self.qq.as_ref().is_none_or(qq::Channel::valid)
             && self.qq_options.valid()
+            && self.qq_watches.valid(self)
             && self.qq_revision.as_ref().is_none_or(|id| hex(id, 32))
             && self.qq_excerpts_target.as_ref().is_none_or(|id| hex(id, 32))
             && self.qq_options.excerpts == self.qq_excerpts_target.is_some()
@@ -197,6 +199,7 @@ records! { runtime struct Project {
     key: String, directory: PathBuf,
     app: std::sync::Weak<AppState>,
     current: RwLock<Option<Arc<Book>>>, writer: Mutex<()>, export_worker: Mutex<()>,
+    refresh_gate: tokio::sync::Mutex<()>,
     recovered: RwLock<BTreeMap<String, review::Page>>,
     export_error: Mutex<Option<&'static str>>, preview: Mutex<Option<desktop::Preview>>,
     // In-memory receipt per active credential. No URL, address or client identity.
@@ -289,11 +292,15 @@ impl Project {
     }
 
     fn refresh(&self) -> Result<()> {
-        let _lock = self.writer.lock();
-        self.rebuild().inspect_err(|_| self.pause())
+        self.refresh_with(None)
     }
 
-    fn rebuild(&self) -> Result<()> {
+    fn refresh_with(&self, scan: Option<qq::watch::Scan>) -> Result<()> {
+        let _lock = self.writer.lock();
+        self.rebuild(scan).inspect_err(|_| self.pause())
+    }
+
+    fn rebuild(&self, scan: Option<qq::watch::Scan>) -> Result<()> {
         let bytes = self.read_disk()?;
         let expected = bytes.as_deref().map(blake3::hash);
         let old = bytes.as_deref().map(serde_json::from_slice::<Book>).transpose().map_err(|_| INVALID)?;
@@ -305,15 +312,18 @@ impl Project {
         let snapshot = cognition_store::load(&self.directory, &self.key).map_err(|_| INVALID)?;
         reject_if!(snapshot.is_none() && !book.items.is_empty(), INVALID);
         let prior = std::mem::take(&mut book.items);
+        let mut watch_changed = false;
         if let Some(s) = snapshot {
             book.items = model::rebuild(&s, &prior, book.preferences.zone());
             book.mobile = mobile::build_for(self, &s, &book.items);
             when!(let Some(channel) = &mut book.pages => channel.observe_recoveries(&s, &book.mobile));
             book.questions = qq::questions(&s, &self.recovered.read());
             book.qq_alerts = qq::dependencies(&s);
+            watch_changed = book.advance_watches(self, &s, scan);
+            book.watch_editions();
         }
         let marks_changed = book.publish();
-        if new || marks_changed || book.items != prior {
+        if new || marks_changed || watch_changed || book.items != prior {
             self.check_disk(expected)?;
             return self.persist(book);
         }
@@ -476,9 +486,16 @@ impl Briefings {
         let Ok(project) = self.project(key, directory) else { return };
         history.for_each(|event| self.activity(key, &event.activity_key(), event.active_since(), event.ts));
         let service = self.clone();
-        spawn_blocking(move || {
-            let _ = project.refresh().inspect_err(|_| log::warn!("briefing target=local error=refresh"));
-            service.sync_channels(&project);
+        spawn(async move {
+            // Never hold the settings or book writer lock across a Git read.
+            let _guard = project.refresh_gate.lock().await;
+            let scan = qq::watch::scan(&project).await;
+            let p = project.clone();
+            let _ = spawn_blocking(move || {
+                let _ = p.refresh_with(scan).inspect_err(|_| log::warn!("briefing target=local error=refresh"));
+                service.sync_channels(&p);
+            })
+            .await;
         });
     }
 }

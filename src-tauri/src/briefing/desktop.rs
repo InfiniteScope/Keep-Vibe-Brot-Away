@@ -83,6 +83,8 @@ impl Project {
                 status["options"] = json!(book.qq_options);
                 let target = research::target(self);
                 status["revision"] = json!(Self::options_revision(&book, &target));
+                status["watchRevision"] = json!(book.watch_revision());
+                status["watches"] = book.qq_watches.rows();
                 let stale = book.qq_options.excerpts && book.qq_excerpts_target != target;
                 status["excerptsStale"] = json!(stale);
                 if stale {
@@ -104,6 +106,7 @@ records! { actions
     }
     pub(crate) enum Action {
         QqOptions { revision: String, options: QqOptions },
+        QqWatch { revision: String, operation: String, value: String },
         Confirm { token: String }, Revoke { id: String }, DisableRss, DisablePages, DisableVault, DisableQq, RetryQq, Retry,
     }
 }
@@ -200,6 +203,11 @@ impl Project {
                 book.qq_receipt = None;
                 book.qq_revision = None;
                 book.qq_excerpts_target = None;
+                book.qq_watches = Default::default();
+                book.watch_editions();
+            }
+            Action::QqWatch { revision, operation, value } => {
+                next.to_mut().edit_watch(self, &revision, &operation, &value)?;
             }
             Action::QqOptions { revision, options } => {
                 let target = research::target(self);
@@ -213,6 +221,7 @@ impl Project {
                 book.qq_revision = Some(nonce());
                 book.qq_excerpts_target = target.filter(|_| options.excerpts);
                 book.qq_options = options;
+                book.watch_editions();
                 if book.qq_options.mode == "off" {
                     book.qq_receipt = None;
                 } else if book.qq_receipt.is_none() {

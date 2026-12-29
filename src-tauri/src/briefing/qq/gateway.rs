@@ -240,7 +240,17 @@ impl Worker {
             let project = self.project.upgrade().ok_or(CANCELLED)?;
             next.recheck(&project, &book, now);
             let Some(text) = self.respond(&mut next, &book, &request, now) else { continue };
-            let text = next.enrich(&project, &book, text).await;
+            let (book, text) = if let Some(edit) = next.edit.take() {
+                if !request.fresh() {
+                    continue;
+                }
+                let expected = book.clone();
+                let writer = project.clone();
+                spawn_blocking(move || writer.commit_watch(&expected, edit)).await.map_err(|_| WRITE_ERROR)??
+            } else {
+                let text = next.enrich(&project, &book, text).await;
+                (book, text)
+            };
             drop(project);
             self.seen.push_back(request.id);
             if self.seen.len() > 256 {

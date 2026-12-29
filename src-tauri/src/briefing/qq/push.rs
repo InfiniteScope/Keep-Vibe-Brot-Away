@@ -7,7 +7,7 @@ use mobile::Edition;
 // The local manifest review groups direct and development dependencies by
 // action. Only recognize that closed format. Neither the package label nor
 // the manifest path is eligible for QQ, even when stored evidence is edited.
-fn dependency(item: &review::Item) -> Option<(&'static str, &'static str, &'static str)> {
+pub(super) fn dependency(item: &review::Item) -> Option<(&'static str, &'static str, &'static str)> {
     let [source] = item.sources.as_slice() else { return None };
     if item.kind != review::Kind::Dependency || !review::visible(&source.path) {
         return None;
@@ -178,14 +178,16 @@ pub(super) fn batch<'a>(project: &Project, book: &'a Book, now: Time) -> Batch<'
         .ready
         .into_iter()
         .chain(book.qq_alerts.iter().filter(|e| e.due <= now))
-        .filter(|e| (all || e.urgent()) && !receipt.seen.contains(&e.id) && !matches!(e.category, "已复查" | "已恢复"))
+        .filter(|e| {
+            (all || e.urgent() || e.category == "关注进展") && !receipt.seen.contains(&e.id) && !matches!(e.category, "已复查" | "已恢复")
+        })
         .collect();
     if !daily && batch.items.is_empty() && prior.pending == receipt.pending {
         return batch;
     }
     // Keep the newest items within each group. Send one bounded catch-up
     // message after reconnecting instead of replaying each event.
-    batch.items.sort_by_key(|e| (!e.urgent(), Reverse(e.due)));
+    batch.items.sort_by_key(|e| (!e.urgent(), e.category != "关注进展", Reverse(e.due)));
     let current = book.mobile.iter().chain(&book.qq_alerts).map(|e| &e.id).collect::<BTreeSet<_>>();
     receipt.seen.retain(|id| current.contains(id));
     receipt.seen.extend(batch.items.iter().map(|e| e.id.clone()));
@@ -213,6 +215,9 @@ pub(super) fn render(book: &Book, items: &[&Edition], session: &mut Session, now
         let reading = &item.reading;
         let tag = codes.get(i).map(|s| format!("[{s}] ")).unwrap_or_default();
         text.push_str(&format!("\n\n{tag}{}", reading.title));
+        if item.category == "关注进展" {
+            text.push_str(&format!("\n{}", reading.summary));
+        }
         if shown.len() == 1 || item.urgent() {
             let action = reading.next_action.lines().next().unwrap_or_default();
             text.push_str(&format!("\n{action}"));
@@ -220,6 +225,9 @@ pub(super) fn render(book: &Book, items: &[&Edition], session: &mut Session, now
     }
     if items.len() > shown.len() {
         text.push_str(&format!("\n另有 {} 条，可在电脑上核对。", items.len() - shown.len()));
+        if book.qq_options.dialogue && items[shown.len()..].iter().any(|e| e.category == "关注进展") {
+            text.push_str("发「关注列表」查看其余进展。");
+        }
     }
     if let Some(first) = codes.first() {
         if codes.len() == 1 {
