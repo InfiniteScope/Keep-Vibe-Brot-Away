@@ -179,19 +179,19 @@ async function handoffDesktop(t, scheme, errors) {
 
 // Delay exactly one IPC reply so a user action can land between the request
 // and its continuation without relying on timers or a slow machine.
-async function holdReply(page, command) {
-  await page.evaluate(command => {
+async function holdReply(page, command, slot = "releaseReply") {
+  await page.evaluate(({command, slot}) => {
     const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
-    window.mock.releaseReply = undefined;
+    window.mock[slot] = undefined;
     bridge.invoke = async (cmd, args) => {
       if (cmd === command) {
         bridge.invoke = prior;
-        await new Promise(resolve => { window.mock.releaseReply = resolve; });
+        await new Promise(resolve => { window.mock[slot] = resolve; });
       }
       return prior(cmd, args);
     };
-  }, command);
-  return () => page.evaluate(() => window.mock.releaseReply());
+  }, {command, slot});
+  return () => page.evaluate(slot => window.mock[slot](), slot);
 }
 
 test("接手快捷键等待项目列表时开始编辑，迟到的列表不能切走项目或丢弃草稿", async t => {
@@ -1156,6 +1156,158 @@ test("保存只提交点击时的设置和密钥，等待期间输入的下一�
   assert.equal(await model.inputValue(), "next-draft");
   assert.deepEqual(errors, []);
 });
+
+// Keep the simulated disk separate from the form. A final read alone can
+// miss an omitted intermediate write when the last edit repeats an old value.
+async function settingsForm(t, failure = "") {
+  const errors = [];
+  const page = await openView(t, "settings", "light", errors);
+  const model = page.getByLabel("模型名"), key = page.locator("input[type=password]");
+  const save = page.getByRole("button", {name:"保存", exact:true});
+  await model.waitFor();
+  await page.evaluate(async failure => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke, m = window.mock;
+    m.disk = {...await prior("settings_get"), model:"A", paused:true, autostart:false};
+    m.keyAttempts = 0;
+    m.used = 1;
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === "settings_get") return structuredClone(m.disk);
+      if (cmd === "budget_info") return {used:m.used, limit:80};
+      if (cmd === "settings_put") {
+        m.writes.push(args.patch);
+        if (failure === "disk" && m.writes.length === 1) throw "设置未保存，请检查目录权限或外部改动后重启。";
+        Object.assign(m.disk, args.patch);
+        if (failure === "startup" && m.writes.length === 1) throw "设置已保存，系统自启选项未能更新。";
+        return;
+      }
+      if (cmd === "secrets_put") {
+        m.keyAttempts++;
+        if (failure === "key" && m.keyAttempts === 1) throw "密钥库只读";
+        return;
+      }
+      return prior(cmd, args);
+    };
+    await m.fire("tauri://focus");
+  }, failure);
+  await page.getByText("已用 1/80 次", {exact:true}).waitFor();
+  const settled = () => page.waitForFunction(() => !document.querySelector(".save-row .primary").disabled);
+  const persist = async () => { await save.click(); await settled(); };
+  const disk = () => page.evaluate(() => window.mock.disk);
+  const writes = () => page.evaluate(() => window.mock.writes);
+  t.after(() => assert.deepEqual(errors, []));
+  return {page, model, key, save, settled, persist, disk, writes};
+}
+
+test("设置保存后自启同步失败，改回原值不会漏写或重放旧的暂停开关", async t => {
+  const {page, model, key, persist, disk, writes} = await settingsForm(t, "startup");
+  const paused = page.getByLabel("暂停提问");
+  await model.fill("B");
+  await key.fill("dummy-only");
+  await page.getByLabel("开机自启").check();
+  await paused.uncheck();
+  await persist();
+  const warning = await page.locator(".save-row").innerText();
+  assert.equal((await disk()).model, "B");
+  assert.equal(await page.evaluate(() => window.mock.keyAttempts), 0);
+  assert.equal(await key.inputValue(), "dummy-only");
+  await model.fill("A");
+  await page.evaluate(async () => {
+    window.mock.disk.paused = true;
+    window.mock.used = 2;
+    await window.mock.fire("tauri://focus");
+  });
+  await page.getByText("已用 2/80 次", {exact:true}).waitFor();
+  assert.equal(await paused.isChecked(), true);
+  assert.equal(await model.inputValue(), "A");
+  await persist();
+  assert.deepEqual(await writes(), [{model:"B", autostart:true, paused:false}, {model:"A"}]);
+  assert.equal((await disk()).paused, true);
+  assert.equal((await disk()).model, "A");
+  assert.equal(await key.inputValue(), "");
+  assert.match(warning, /系统自启选项未能更新.*密钥尚未提交/);
+  await page.getByText("已保存", {exact:true}).waitFor();
+});
+
+test("设置保存写入前失败，原补丁和密钥仍可重试", async t => {
+  const {page, model, key, persist, disk, writes} = await settingsForm(t, "disk");
+  await model.fill("B");
+  await key.fill("dummy-only");
+  await persist();
+  assert.match(await page.locator(".save-row").innerText(), /设置未保存/);
+  assert.equal((await disk()).model, "A");
+  assert.equal(await page.evaluate(() => window.mock.keyAttempts), 0);
+  assert.equal(await key.inputValue(), "dummy-only");
+  await persist();
+  assert.deepEqual(await writes(), [{model:"B"}, {model:"B"}]);
+  assert.equal((await disk()).model, "B");
+  assert.equal(await page.evaluate(() => window.mock.keyAttempts), 1);
+});
+
+test("设置保存回执到达前，读到新值也要保留已改回原值的草稿", async t => {
+  const {page, model, save, settled, persist, disk, writes} = await settingsForm(t);
+  await model.fill("B");
+  await page.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__, prior = bridge.invoke;
+    bridge.invoke = async (cmd, args) => {
+      const result = await prior(cmd, args);
+      if (cmd === "settings_put") {
+        bridge.invoke = prior;
+        await new Promise(resolve => { window.mock.ack = resolve; });
+      }
+      return result;
+    };
+  });
+  await save.click();
+  await page.waitForFunction(() => !!window.mock.ack);
+  assert.equal((await disk()).model, "B");
+  await model.fill("A");
+  await page.evaluate(() => {
+    window.mock.disk.paused = false;
+    window.mock.used = 2;
+    return window.mock.fire("tauri://focus");
+  });
+  await page.getByText("已用 2/80 次", {exact:true}).waitFor();
+  assert.equal(await model.inputValue(), "A");
+  assert.equal(await page.getByLabel("暂停提问").isChecked(), false);
+  await page.evaluate(() => window.mock.ack());
+  await settled();
+  await persist();
+  assert.deepEqual(await writes(), [{model:"B"}, {model:"A"}]);
+  assert.equal((await disk()).model, "A");
+});
+
+for (const failKey of [false, true]) {
+  test("设置保存后，旧焦点刷新不能把下一份草稿当作已提交 · 密钥" + (failKey ? "失败" : "成功"), async t => {
+    const {page, model, key, save, settled, persist, disk, writes} = await settingsForm(t, failKey ? "key" : "");
+    await model.fill("B");
+    await persist();
+    assert.equal((await disk()).model, "B");
+    // The refresh samples B, but its budget reply will arrive during the key write.
+    const releaseBudget = await holdReply(page, "budget_info", "budgetReady");
+    await page.evaluate(() => { window.mock.used = 3; return window.mock.fire("tauri://focus"); });
+    await page.waitForFunction(() => !!window.mock.budgetReady);
+    await model.fill("A");
+    await key.fill("dummy-only");
+    const releaseKey = await holdReply(page, "secrets_put");
+    await save.click();
+    await page.waitForFunction(() => !!window.mock.releaseReply);
+    assert.equal((await disk()).model, "A");
+    await model.fill("B");
+    await releaseBudget();
+    await page.getByText("已用 3/80 次", {exact:true}).waitFor();
+    await releaseKey();
+    await settled();
+    assert.equal(await model.inputValue(), "B");
+    assert.equal(await key.inputValue(), failKey ? "dummy-only" : "");
+    const message = await page.locator(".save-row").innerText();
+    await persist();
+    assert.deepEqual(await writes(), [{model:"B"}, {model:"A"}, {model:"B"}]);
+    assert.equal((await disk()).model, "B");
+    assert.match(message, failKey ? /设置已保存.*密钥库只读/ : /有未保存的更改/);
+    assert.equal(await page.evaluate(() => window.mock.keyAttempts), failKey ? 2 : 1);
+    assert.equal(await page.getByText("有未保存的更改").count(), 0);
+  });
+}
 
 test("每日预算无法核实时不显示零用量，恢复后按实际额度显示", async t => {
   const errors = [];

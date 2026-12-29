@@ -21,21 +21,34 @@ const briefingPanel = ref<InstanceType<typeof BriefingView>>();
 const providers = { openai: "OpenAI(兼容)", google: "Google Gemini", anthropic: "Anthropic Claude" };
 const keys = reactive<Record<string, string>>(Object.create(null));
 const [savedMsg, noteSaved] = useFlash(2400);
+const saveProblem = ref("");
+const editable = ["provider", "model", "baseUrl", "dailyBudget", "autostart", "p0ReplaceQueue", "paused"] as const;
+type Field = typeof editable[number];
+let writing: Field[] = [];
+let revision = 0;
+const committedAt = new Map<Field, number>();
 const { data, error: loadError, refresh: loadAll } = useSnapshot(async () => {
+  const startedAt = revision;
   const [settings, providers, budget, facts, ep] = await Promise.all([
     api.settingsGet(), api.secretsTest(), api.budgetInfo(), api.factsGet(), api.endpointInfo().catch(() => null),
   ]);
   const endpoint = ep?.port ? `127.0.0.1:${ep.port}` : "未启动";
-  return { settings: reactive(settings), original: { ...settings }, providers, budget, facts, endpoint };
+  return { startedAt, settings: reactive(settings), original: reactive({ ...settings }), providers, budget, facts, endpoint };
 }, null, true);
 const s = computed(() => data.value?.settings);
-// Focus refreshes should pick up tray changes without replacing form edits.
-// Compare with the last read (or submitted) values when the reply arrives.
-const editable = ["provider", "model", "baseUrl", "dailyBudget", "autostart", "p0ReplaceQueue", "paused"] as const;
+const hasDraft = computed(() => {
+  const form = data.value;
+  return Object.values(keys).some(Boolean) || (form && editable.some(k => form.settings[k] !== form.original[k]));
+});
+// A focus read can straddle a write, even if only its budget reply was slow.
+// Keep both sides of the comparison for those fields. Unrelated fields
+// (especially a later tray pause) still receive the fresh snapshot.
 watch(data, (fresh, previous) => {
   if (!fresh || !previous) return;
   for (const field of editable) {
-    if (previous.settings[field] !== previous.original[field]) {
+    const stale = writing.includes(field) || (committedAt.get(field) ?? 0) > fresh.startedAt;
+    if (stale) Object.assign(fresh.original, { [field]: previous.original[field] });
+    if (stale || previous.settings[field] !== previous.original[field]) {
       Object.assign(fresh.settings, { [field]: previous.settings[field] });
     }
   }
@@ -75,22 +88,51 @@ watch(tab, next => {
   return refreshTab();
 });
 
-const [saving, submit] = useAction(message => noteSaved("保存失败：" + message));
+// settings_put in settings.rs rejects *after* committing only for this IPC
+// warning. Do not infer a successful write from other errors or a later read.
+const startupWarning = "设置已保存，系统自启选项未能更新。";
+const [saving, submit] = useAction(message => { saveProblem.value = "保存失败：" + message; });
 const save = submit(async (test: boolean = false) => {
   if (!data.value) return;
+  saveProblem.value = "";
+  noteSaved("");
   // The tray can change pause before the focus refresh comes back. Send
   // only fields the user edited, even when saving keys or testing a model.
   const { settings, original } = data.value;
-  const submitted = Object.fromEntries(editable.filter(k => settings[k] !== original[k]).map(k => [k, settings[k]] as const));
+  const fields = editable.filter(k => settings[k] !== original[k]);
+  const submitted = Object.fromEntries(fields.map(k => [k, settings[k]] as const));
   const submittedKeys = Object.entries(keys);
   const patch = { ...submitted };
   if ("baseUrl" in patch) patch.baseUrl ||= null;
   if ("dailyBudget" in patch) patch.dailyBudget = Number(patch.dailyBudget) || DEFAULT_DAILY_BUDGET;
-  await api.settingsPut(patch);
-  Object.assign(data.value.original, submitted);
+  writing = fields;
+  try {
+    await api.settingsPut(patch);
+  } catch (error) {
+    if (error !== startupWarning) throw error;
+    saveProblem.value = startupWarning + (submittedKeys.some(([, key]) => key) ? "密钥尚未提交，请再次保存。" : "");
+  } finally {
+    writing = [];
+  }
+  // A failed key write cannot roll back the settings file. Advance its
+  // baseline now, normalizing only inputs the user hasn't edited again.
+  revision++;
+  const form = data.value;
+  if (!form) return;
+  for (const field of fields) {
+    committedAt.set(field, revision);
+    if (form.settings[field] === submitted[field]) Object.assign(form.settings, { [field]: patch[field] });
+  }
+  Object.assign(form.original, patch);
+  if (saveProblem.value) return;
   for (const [name, key] of submittedKeys) {
     if (!key) continue;
-    await api.secretsPut(name, key);
+    try {
+      await api.secretsPut(name, key);
+    } catch (error) {
+      saveProblem.value = `设置已保存，${name} 密钥保存失败：${String(error)}`;
+      return;
+    }
     if (keys[name] === key) keys[name] = "";
   }
   noteSaved(test ? "测试中…" : "已保存");
@@ -248,7 +290,11 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
       <div v-if="s && data" class="save-row line">
         <button class="primary" :disabled="saving" @click="save()">保存</button>
         <button class="outlined" :disabled="saving" @click="save(true)">测试连接</button>
-        <Transition name="fade"><span v-if="savedMsg" class="saved">{{ savedMsg }}</span></Transition>
+        <div class="saved" role="status">
+          <span v-if="saveProblem" class="warn">{{ saveProblem }}</span>
+          <Transition v-else name="fade"><span v-if="savedMsg">{{ savedMsg }}</span></Transition>
+          <span v-if="hasDraft && !saving && !saveProblem" class="hint">有未保存的更改</span>
+        </div>
       </div>
     </section>
 
@@ -388,7 +434,8 @@ useFocus(focused => focused && Promise.all([loadAll(), refreshActivity(), refres
 .proj { word-break: break-all; }
 code { font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; }
 .save-row { flex: 0 0 auto; gap: 12px; padding: 12px 14px; background: var(--surface); border-top: 1px solid var(--divider); }
-.saved { font-weight: 500; }
+.save-row button { flex-shrink: 0; }
+.saved { display: grid; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
 .fade-enter-active, .fade-leave-active { transition: opacity var(--dur-2) ease; }
 .fade-enter-from, .fade-leave-to { opacity: 0; }
 
