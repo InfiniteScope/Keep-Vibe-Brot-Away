@@ -32,7 +32,7 @@ const preview = ref<Preview>(), proposal = ref<Proposal["kind"]>(), revealed = r
 const autoConnect = ref(false);
 const qqPanel = ref<InstanceType<typeof QqBot>>();
 const handoffPanel = ref<InstanceType<typeof HandoffView>>();
-const editing = computed(() => handoffPanel.value?.editing ?? false);
+const editing = computed(() => !!(handoffPanel.value?.editing || qqPanel.value?.editing));
 const scroll = ref<HTMLElement>(), expire = useTimer(), refocus = useTimer();
 const verification = { unknown: "未知", passed: "通过", failed: "失败" };
 const filters = computed(() => {
@@ -207,6 +207,7 @@ const apply = perform(async (action: Action) => {
   if (code) show(code);
   await read(true, approved);
   feedback.value = action.kind === "disableQq" ? "已解绑，QQ 中的历史消息仍会保留。" :
+    action.kind === "qqOptions" ? "已保存此项目的 QQ 推送与追问设置。" :
     action.kind === "retry" || action.kind === "retryQq" ? "已请求重试，请查看对应渠道的状态。" :
     action.kind === "confirm" ? "已保存到当前项目。" : "已停止后续投递。已缓存的副本和笔记仍会保留。";
   top();
@@ -219,6 +220,7 @@ async function copy(value: string) {
 }
 
 watch(filter, top);
+watch(editing, active => { if (active && mode.value === "qq") clearNotice(); });
 onMounted(() => refresh(undefined, !!props.openHandoffOnLaunch));
 useWindow("focus", () => {
   // settings_open focuses the resident window immediately before it names
@@ -239,10 +241,10 @@ onUnmounted(hide);
       <button v-if="key && mode === 'read'" class="link handoff-link" :disabled="busy" @click="changeMode('handoff')">接手</button>
       <button v-if="mode === 'read'" :disabled="busy" class="link" @click="refresh()">刷新</button>
       <button v-if="view && mode === 'read'" class="link shortcut" :disabled="busy" @click="changeMode('qq')">QQ 私聊</button>
-      <button v-if="view && mode !== 'phone' && mode !== 'handoff'" class="link" :disabled="busy" @click="changeMode('phone')">获取 RSS</button>
+      <button v-if="view && mode !== 'phone' && mode !== 'handoff'" class="link" :disabled="busy || editing" @click="changeMode('phone')">获取 RSS</button>
       <button v-if="mode === 'handoff'" class="link" :disabled="busy || editing" @click="openChannels('read')">看简报</button>
       <button v-if="mode === 'handoff'" class="outlined" :disabled="busy || editing" @click="openChannels('manage')">管理渠道</button>
-      <button v-else-if="view" class="outlined" :disabled="busy" @click="changeMode(mode === 'read' ? 'manage' : 'read')">
+      <button v-else-if="view" class="outlined" :disabled="busy || editing" @click="changeMode(mode === 'read' ? 'manage' : 'read')">
         {{ mode === "read" ? "管理渠道" : "返回阅读" }}
       </button>
     </div>
@@ -385,7 +387,7 @@ onUnmounted(hide);
 
         <section class="block">
           <h3>QQ Bot <small>{{ !view.qq ? "未绑定" : view.qq.state.online ? "在线" : "未连接" }}</small></h3>
-          <p>通过本机 NapCat 的 OneBot 服务私聊查询简报。电脑需保持在线。</p>
+          <p>通过本机 NapCat 私聊查简报，按需开启推送与连续追问。电脑需保持在线。</p>
           <button class="tonal" :disabled="busy || dirty" @click="changeMode('qq')">{{ view.qq ? "管理 QQ 私聊" : "连接 QQ 私聊" }}</button>
         </section>
         <section class="block">

@@ -1,8 +1,10 @@
 //! Local preview and the loopback OneBot client use separate, project-bound catalogues.
 mod attention;
+mod dialogue;
 mod gateway;
 mod onebot;
 mod pairing;
+mod push;
 #[cfg(test)]
 mod tests;
 
@@ -11,6 +13,7 @@ pub(super) use attention::{Question, questions};
 pub(super) use gateway::Bot;
 pub(crate) use pairing::PairAction;
 pub(super) use pairing::{Channel, Pending};
+pub(super) use push::{Receipt, dependencies};
 
 const REFRESH: &str = "目录已过期，请重新发送「今日简报」「最近简报」或「待确认」。";
 const HELP: &str = "今日简报 · 查看今天的变化\n最近简报 · 查看最近 10 条\n待确认 · 筛出今天待核对的条目\n下一页 · 继续浏览\n重发本页 · 保留原编号再看一次\n详情 1 · 查看第 1 条的依据和判断方法";
@@ -52,7 +55,7 @@ fn render_detail(item: &BriefItem, preferences: &Preferences, number: usize) -> 
 records! {value
     pub(super) struct Identity { pub application: String, pub sender: String, pub conversation: String, pub private: bool }
     struct Catalogue { created: Time, list: Vec<Mark>, offset: usize, pending_only: bool, recent: bool }
-    pub(super) struct Session { identity: Identity, key: String, directory: Option<Catalogue> }
+    pub(super) struct Session { identity: Identity, key: String, directory: Option<Catalogue>, dialogue: dialogue::Dialogue }
 }
 
 queries! { in Identity;
@@ -64,18 +67,27 @@ impl Session {
     pub fn confirm(key: &str, identity: Identity) -> Option<Self> {
         let ids = [&identity.application, &identity.sender, &identity.conversation];
         return_if!(!identity.private || ids.iter().any(|s| s.trim().is_empty()), None);
-        Some(Self { identity, key: key.into(), directory: None })
+        Some(Self { identity, key: key.into(), directory: None, dialogue: Default::default() })
     }
 
     pub fn reply(&mut self, identity: &Identity, book: &Book, command: &str, now: Time) -> Option<String> {
         return_if!(identity != &self.identity || book.key != self.key, None);
         let command = command.trim();
-        return_if!(command == "帮助", Some(HELP.into()));
+        self.prepare(book, now);
+        if command == "帮助" {
+            let mut help = HELP.to_owned();
+            if book.qq_options.dialogue {
+                help.push_str("\n打开详情或发「问 A731」选中对应推送，再问「有什么风险」「怎么验证」「现在呢」。\n也可直接发「追问 会不会重复扣款？」或「问 A731 会不会重复扣款？」。10 分钟无互动后话题过期，发「结束追问」可提前清除。");
+            }
+            return Some(help);
+        }
         return_if!(command == "详情", Some("请带上目录编号，例如「详情1」。".into()));
         let (pending_only, index) = (command == "待确认", detail_index(command));
         let recent = command == "最近简报";
         let fresh = command == "今日简报" || pending_only || recent;
-        return_if!(!fresh && !matches!(command, "下一页" | "重发本页") && index.is_none(), None);
+        if !fresh && !matches!(command, "下一页" | "重发本页") && index.is_none() {
+            return self.dialogue.answer(book, command, now);
+        }
         let rows = attention::rows(book);
         if fresh {
             let list = attention::catalogue(&rows, book.preferences.zone(), now, recent, pending_only);
@@ -86,8 +98,13 @@ impl Session {
         let resolve = |mark: &Mark| rows.iter().copied().find(|row| row.matches(mark));
         if let Some(index) = index {
             return_if!(index >= catalogue.offset + PAGE || index >= catalogue.list.len(), Some("请使用已显示的编号。".into()));
-            let detail = |row: attention::Row| row.detail(&book.preferences, index + 1);
-            return Some(resolve(&catalogue.list[index]).map_or_else(|| REFRESH.into(), detail));
+            let Some(row) = resolve(&catalogue.list[index]) else { return Some(REFRESH.into()) };
+            let mut detail = row.detail(&book.preferences, index + 1);
+            if book.qq_options.dialogue {
+                self.dialogue.open(row, now);
+                detail.push_str("\n\n可以接着问「有什么影响」「依据是什么」「怎么验证」，或发「追问」加你的问题。");
+            }
+            return Some(detail);
         }
         if command == "下一页" {
             return_if!(catalogue.offset + PAGE >= catalogue.list.len(), Some("已到最后一页。".into()));

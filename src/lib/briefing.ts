@@ -2,6 +2,12 @@ import { invoke } from "@tauri-apps/api/core";
 
 export interface Preferences { alias: string; timezone: string; learning: boolean }
 
+export interface QqOptions {
+  mode: "off" | "quiet" | "standard" | "live";
+  dailyHour: number; quietStart: number; quietEnd: number;
+  dialogue: boolean; source: boolean; model: boolean; excerpts: boolean;
+}
+
 interface Reading { title: string; summary: string; impact: string; nextAction: string; evidenceSummary: string; }
 
 export interface Entry {
@@ -29,8 +35,8 @@ export interface Briefing {
   };
   vault: null | { root: string; folder: string; remaining: number; error: string | null };
   qq: null | {
-    destination: string;
-    state: { online: boolean; error: string | null; receivedAt: string | null; repliedAt: string | null };
+    destination: string; revision: string; options: QqOptions; excerptsStale: boolean;
+    state: { online: boolean; error: string | null; receivedAt: string | null; repliedAt: string | null; pushedAt?: string | null };
   };
 }
 
@@ -52,6 +58,7 @@ export type Proposal =
   | { kind: "vault"; root: string; folder: string };
 export type Action =
   | { kind: "confirm"; token: string }
+  | { kind: "qqOptions"; revision: string; options: QqOptions }
   | { kind: "revoke"; id: string }
   | { kind: "disableRss" | "disableVault" | "disablePages" | "disableQq" | "retryQq" | "retry" };
 

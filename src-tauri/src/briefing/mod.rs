@@ -7,6 +7,7 @@ mod pages;
 mod qq;
 mod qr;
 mod recovery;
+mod research;
 mod rss;
 mod vault;
 
@@ -37,6 +38,44 @@ records! { derive(Default, PartialEq, Eq) #[serde(deny_unknown_fields)]
     pub(crate) struct Preferences { alias: String, timezone: String, learning: bool }
 }
 
+// Existing grants only permit the old catalogue. Each extra capability is
+// opt-in and belongs to this pairing, never to a QQ account globally.
+records! { derive(PartialEq, Eq, Debug) #[serde(deny_unknown_fields)]
+    pub(crate) struct QqOptions {
+        mode: String, daily_hour: u8, quiet_start: u8, quiet_end: u8,
+        dialogue: bool, source: bool, model: bool,
+        #[serde(default)] excerpts: bool,
+    }
+}
+
+impl Default for QqOptions {
+    fn default() -> Self {
+        Self {
+            mode: "off".into(),
+            daily_hour: 20,
+            quiet_start: 22,
+            quiet_end: 8,
+            dialogue: false,
+            source: false,
+            model: false,
+            excerpts: false,
+        }
+    }
+}
+
+impl QqOptions {
+    fn valid(&self) -> bool {
+        matches!(self.mode.as_str(), "off" | "quiet" | "standard" | "live")
+            && [self.daily_hour, self.quiet_start, self.quiet_end].iter().all(|h| *h < 24)
+            && (self.dialogue || !(self.model || self.source))
+            && (!self.excerpts || self.source && self.model)
+    }
+
+    fn inactive(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 impl Preferences {
     queries! { zone(&self) -> Option<Tz> = self.timezone.parse().ok(); }
 
@@ -58,9 +97,14 @@ records! { derive(PartialEq, Eq)
         version: u32, key: String, preferences: Preferences, items: Vec<BriefItem>,
         #[serde(skip)] mobile: Vec<mobile::Edition>, rss: Option<rss::Feed>,
         #[serde(skip)] questions: Vec<qq::Question>,
+        #[serde(skip)] qq_alerts: Vec<mobile::Edition>,
         #[serde(skip)] file_hash: Option<blake3::Hash>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pages: Option<pages::Channel>,
         #[serde(default, skip_serializing_if = "Option::is_none")] qq: Option<qq::Channel>,
+        #[serde(default, skip_serializing_if = "QqOptions::inactive")] qq_options: QqOptions,
+        #[serde(default, skip_serializing_if = "Option::is_none")] qq_receipt: Option<qq::Receipt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] qq_revision: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] qq_excerpts_target: Option<String>,
         vault: Option<Binding>,
         #[serde(default, skip_serializing_if = "Option::is_none")] vault_attempt: Option<vault::Intent>,
         // Highest committed revision by stable destination and brief_id.
@@ -71,6 +115,11 @@ records! { derive(PartialEq, Eq)
 queries! { in Mark; matches(&self, item: &BriefItem) -> bool = self.brief_id == item.brief_id && self.revision == item.revision; }
 queries! { in BriefItem; mark(&self) -> Mark = Mark { brief_id: self.brief_id.clone(), revision: self.revision }; }
 impl Book {
+    fn qq_revision(&self) -> String {
+        // Keep the draft valid across unrelated event and delivery updates.
+        short_id(serde_json::to_vec(&(&self.key, &self.qq, &self.qq_options, &self.qq_revision)).unwrap(), 32)
+    }
+
     fn new(key: &str) -> Self {
         let preferences = Preferences { alias: format!("项目 {}", &key[..6]), ..Default::default() };
         Self { version: 1, key: key.into(), preferences, ..Default::default() }
@@ -103,6 +152,13 @@ impl Book {
         identity
             && feeds()
             && self.qq.as_ref().is_none_or(qq::Channel::valid)
+            && self.qq_options.valid()
+            && self.qq_revision.as_ref().is_none_or(|id| hex(id, 32))
+            && self.qq_excerpts_target.as_ref().is_none_or(|id| hex(id, 32))
+            && self.qq_options.excerpts == self.qq_excerpts_target.is_some()
+            && (self.qq.is_some() || (self.qq_options.inactive() && self.qq_revision.is_none()))
+            && (self.qq_options.mode != "off") == self.qq_receipt.is_some()
+            && self.qq_receipt.as_ref().is_none_or(qq::Receipt::valid)
             && self.vault.as_ref().is_none_or(|v| v.target.validate() && hex(&v.generation, 32))
             && self.vault_attempt.as_ref().is_none_or(vault::Intent::valid)
             && self.valid_items(key)
@@ -139,6 +195,7 @@ impl Book {
 
 records! { runtime struct Project {
     key: String, directory: PathBuf,
+    app: std::sync::Weak<AppState>,
     current: RwLock<Option<Arc<Book>>>, writer: Mutex<()>, export_worker: Mutex<()>,
     recovered: RwLock<BTreeMap<String, review::Page>>,
     export_error: Mutex<Option<&'static str>>, preview: Mutex<Option<desktop::Preview>>,
@@ -253,6 +310,7 @@ impl Project {
             book.mobile = mobile::build_for(self, &s, &book.items);
             when!(let Some(channel) = &mut book.pages => channel.observe_recoveries(&s, &book.mobile));
             book.questions = qq::questions(&s, &self.recovered.read());
+            book.qq_alerts = qq::dependencies(&s);
         }
         let marks_changed = book.publish();
         if new || marks_changed || book.items != prior {
@@ -326,6 +384,7 @@ impl Project {
 }
 
 records! { runtime pub(crate) struct Briefings {
+    app: std::sync::OnceLock<std::sync::Weak<AppState>>,
     projects: RwLock<BTreeMap<String, Arc<Project>>>, listener: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     qq_grant: Mutex<()>, lease: Option<Arc<crate::state::lease::Writer>>,
 } }
@@ -340,7 +399,17 @@ impl Drop for Briefings {
 
 impl Briefings {
     pub(crate) fn with_lease(lease: Arc<crate::state::lease::Writer>) -> Self {
-        Self { projects: Default::default(), listener: Default::default(), qq_grant: Default::default(), lease: Some(lease) }
+        Self {
+            projects: Default::default(),
+            listener: Default::default(),
+            qq_grant: Default::default(),
+            lease: Some(lease),
+            app: Default::default(),
+        }
+    }
+
+    pub(crate) fn attach(&self, state: &Arc<AppState>) {
+        let _ = self.app.set(Arc::downgrade(state));
     }
 
     queries! { projects(&self) -> Vec<Arc<Project>> = self.projects.read().values().cloned().collect(); }
@@ -368,7 +437,13 @@ impl Briefings {
 
     fn project(&self, key: &str, directory: PathBuf) -> Result<Arc<Project>> {
         reject_if!(!hex(key, 16), "无效项目。");
-        let create = || Arc::new(Project { lease: self.lease.clone(), ..Project::new(key.to_owned(), directory) });
+        let create = || {
+            Arc::new(Project {
+                lease: self.lease.clone(),
+                app: self.app.get().cloned().unwrap_or_default(),
+                ..Project::new(key.to_owned(), directory)
+            })
+        };
         Ok(self.projects.write().entry(key.to_owned()).or_insert_with(create).clone())
     }
 

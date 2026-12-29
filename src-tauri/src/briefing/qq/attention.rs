@@ -61,6 +61,16 @@ pub(super) enum Row<'a> {
     Probe(&'a Question),
 }
 
+impl Question {
+    fn basis(&self) -> String {
+        if self.commits > 0 {
+            format!("这段时间内的 {} 次提交，无法据此判断作者。", self.commits)
+        } else {
+            "工作区差异，可能包含更早的修改。".into()
+        }
+    }
+}
+
 impl Row<'_> {
     fn rank(self) -> u8 {
         match self {
@@ -107,15 +117,39 @@ impl Row<'_> {
         }
     }
 
+    // Conversation uses the identical closed projection as details. The
+    // work-unit identifier is solely for the local evidence lookup.
+    pub(super) fn evidence(self) -> Option<dialogue::Evidence> {
+        Some(match self {
+            Self::Brief(i) => {
+                let r = i.feed_reading();
+                dialogue::Evidence {
+                    unit: i.source_refs.first()?.clone(),
+                    title: r.title,
+                    fact: r.summary.replace(" / −", "，减少 "),
+                    impact: r.impact.into(),
+                    action: r.next_action,
+                    basis: r.evidence_summary,
+                    status: i.check_sentence().into(),
+                }
+            }
+            Self::Probe(q) => dialogue::Evidence {
+                unit: q.unit.clone(),
+                title: q.focus.question.clone(),
+                fact: q.focus.fact.clone(),
+                impact: q.focus.risk.clone(),
+                action: q.focus.check.clone(),
+                basis: q.basis(),
+                status: "这是一项待验证的问题，无法仅凭差异判断实际结果。".into(),
+            },
+        })
+    }
+
     pub(super) fn detail(self, preferences: &Preferences, number: usize) -> String {
         match self {
             Self::Brief(i) => render_detail(i, preferences, number),
             Self::Probe(q) => {
-                let basis = if q.commits > 0 {
-                    format!("这段时间内的 {} 次提交，无法据此判断作者。", q.commits)
-                } else {
-                    "工作区差异，可能包含更早的修改。".into()
-                };
+                let basis = q.basis();
                 let f = &q.focus;
                 format!(
                     "简报详情 #{number} · {}\n{}\n记录于 {}\n\n已知　{}\n\n风险　{}\n\n怎么判　{}\n\n依据　{basis}",

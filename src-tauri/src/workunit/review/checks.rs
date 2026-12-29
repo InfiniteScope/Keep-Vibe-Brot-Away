@@ -58,16 +58,29 @@ fn protocol_requires_both_identity_checks_and_an_actual_send() {
         SOURCE.replace("owner == m.user", "true"),
         SOURCE.replace("self.owner != Some(incoming.user)", "false"),
         SOURCE.replace("let params = json!", "let example = json!"),
-        SOURCE.replace("\"user_id\":incoming.user", "\"user_id\":other.user"),
+        SOURCE.replace("\"user_id\":owner", "\"user_id\":other.user"),
+        SOURCE.replace("let owner = self.owner", "let owner = other.owner"),
+        SOURCE.replace("self.send_to_owner(text)", "send_elsewhere(text)"),
         SOURCE.replace("self.call(\"send_private_msg\", params)", "send_elsewhere(params)"),
         SOURCE.replace("impl OneBot {", "#[cfg(test)] impl OneBot {"),
         format!("mod preview {{ {SOURCE} }}"),
         format!("/* {SOURCE} */"),
     ] {
+        assert_ne!(edit, SOURCE);
         assert!(!has("src/socket.rs", "", &edit));
     }
     assert!(!has("fixtures/socket.rs", "", SOURCE));
     assert!(!has("src/socket.rs", SOURCE, &format!("// harmless\n{SOURCE}")));
+    let direct = r#"impl OneBot {
+        fn accept() { input.filter(|m| self.owner.is_none_or(|owner| owner == m.user)) }
+        fn reply() {
+            reject_if!(self.owner != Some(incoming.user) || !incoming.fresh(), REPLY);
+            let params = json!({"user_id":incoming.user, "message":text});
+            self.call("send_private_msg", params).await
+        }
+    }"#;
+    assert!(has("src/socket.rs", "", direct));
+    assert!(!has("src/socket.rs", "", &direct.replace("\"user_id\":incoming.user", "\"user_id\":other.user")));
 }
 
 #[test]
@@ -90,12 +103,28 @@ fn do_not_infer_the_delivery_order_from_a_method_name_or_an_early_session_write(
     let has = |code: &str, k| diff("src/gateway.rs", "", code).iter().any(|i| i.kind == k);
     assert!(has(SOURCE, AccountSwitch) && has(SOURCE, ReplyOrder));
     assert!(!has(&SOURCE.replace("client.bot !=", "client.bot =="), AccountSwitch));
-    assert!(!has(
-        &SOURCE.replace("if let Err(error) = client.reply", "self.session = next.clone(); if let Err(error) = client.reply"),
-        ReplyOrder
-    ));
+    assert!(!has(&SOURCE.replace("match client.reply", "self.session = next.clone(); match client.reply"), ReplyOrder));
     assert!(!has(&SOURCE.replace("self.session = next;", ""), ReplyOrder));
     assert!(!has(&SOURCE.replace("client.reply(", "notify("), ReplyOrder));
+    assert!(!has(&SOURCE.replace("next.reply(", "notify("), ReplyOrder));
+    assert!(!has(&SOURCE.replace("continue;", "break;"), ReplyOrder));
+    assert!(!has(&SOURCE.replace("continue;", "self.session = next; continue;"), ReplyOrder));
+    let direct = r#"impl Worker {
+        fn connect() {
+            OneBot::connect();
+            loop {
+                let mut next = self.session.clone();
+                next.reply();
+                if let Err(error) = client.reply().await { continue; }
+                self.session = next;
+            }
+        }
+    }"#;
+    assert!(has(direct, ReplyOrder));
+    assert!(!has(
+        &direct.replace("if let Err(error) = client.reply", "self.session = next.clone(); if let Err(error) = client.reply"),
+        ReplyOrder
+    ));
 }
 
 #[test]

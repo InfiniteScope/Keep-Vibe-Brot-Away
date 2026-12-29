@@ -31,8 +31,9 @@ pub(crate) use focus::Focus;
 pub(crate) use scripts::Script;
 pub(crate) use {actions::verified_step, rust_tests::verified_case};
 
-use self::{files::Pair, observations::private};
+use self::observations::private;
 use crate::prelude::*;
+pub(crate) use files::{Pair, revisit};
 use tokens::{Token::*, Tokens};
 
 guides!(pub enum Kind {

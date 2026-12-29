@@ -35,6 +35,14 @@ pub(crate) fn briefing_projects(window: tauri::WebviewWindow, state: App<'_>) ->
 }
 
 impl Project {
+    fn options_revision(book: &Book, target: &Option<String>) -> String {
+        let revision = book.qq_revision();
+        match target {
+            None => revision,
+            Some(id) => short_id(format!("{revision}|{id}"), 32),
+        }
+    }
+
     pub(super) fn status(&self, listening: bool) -> Result<Value> {
         let book = self.view().ok_or(INVALID)?;
         let (now, zone) = (Utc::now(), book.preferences.zone());
@@ -70,7 +78,18 @@ impl Project {
             "selected":plan.ready.into_iter().map(selected).collect_vec(), "next":plan.next,
             "address":rss::ADDRESS, "rss":rss, "vault":vault,
             "pages":book.pages.as_ref().map(|channel| self.publisher.status(channel)),
-            "qq":book.qq.as_ref().map(|channel| self.bot.status(channel)),
+            "qq":book.qq.as_ref().map(|channel| {
+                let mut status = self.bot.status(channel);
+                status["options"] = json!(book.qq_options);
+                let target = research::target(self);
+                status["revision"] = json!(Self::options_revision(&book, &target));
+                let stale = book.qq_options.excerpts && book.qq_excerpts_target != target;
+                status["excerptsStale"] = json!(stale);
+                if stale {
+                    status["options"]["excerpts"] = json!(false);
+                }
+                status
+            }),
         }))
     }
 }
@@ -84,6 +103,7 @@ records! { actions
         #[serde(skip)] Qq { channel: qq::Channel },
     }
     pub(crate) enum Action {
+        QqOptions { revision: String, options: QqOptions },
         Confirm { token: String }, Revoke { id: String }, DisableRss, DisablePages, DisableVault, DisableQq, RetryQq, Retry,
     }
 }
@@ -173,7 +193,32 @@ impl Project {
             Action::DisableRss => next.to_mut().rss = None,
             Action::DisablePages => next.to_mut().pages = None,
             Action::DisableVault => next.to_mut().vault = None,
-            Action::DisableQq => next.to_mut().qq = None,
+            Action::DisableQq => {
+                let book = next.to_mut();
+                book.qq = None;
+                book.qq_options = QqOptions::default();
+                book.qq_receipt = None;
+                book.qq_revision = None;
+                book.qq_excerpts_target = None;
+            }
+            Action::QqOptions { revision, options } => {
+                let target = research::target(self);
+                reject_if!(
+                    current.qq.is_none() || revision != Self::options_revision(&current, &target),
+                    "QQ 绑定、模型或选项已变更，请刷新后再试。"
+                );
+                reject_if!(!options.valid(), "请核对推送模式、时间和追问授权。");
+                reject_if!(options.excerpts && target.is_none(), "请先配置模型，再授权发送项目片段。");
+                let book = next.to_mut();
+                book.qq_revision = Some(nonce());
+                book.qq_excerpts_target = target.filter(|_| options.excerpts);
+                book.qq_options = options;
+                if book.qq_options.mode == "off" {
+                    book.qq_receipt = None;
+                } else if book.qq_receipt.is_none() {
+                    book.qq_receipt = Some(qq::Receipt::baseline(book));
+                }
+            }
             Action::Retry | Action::RetryQq => {
                 self.check_disk(current.file_hash)?;
                 return Ok(None);
@@ -204,7 +249,7 @@ impl Briefings {
                 self.check_qq_owner(project, &app, true)?;
             }
         }
-        let retry = matches!(action, Action::RetryQq);
+        let retry = matches!(action, Action::RetryQq | Action::QqOptions { .. });
         let issued = project.apply(action)?;
         if retry {
             project.bot.schedule(self, project, true);

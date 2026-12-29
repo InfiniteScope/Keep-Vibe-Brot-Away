@@ -229,7 +229,7 @@ impl AppState {
         let (app, core, endpoint) = (app.clone(), Mutex::new(core), Default::default());
         let settings_revision = Mutex::new(revision);
         let codex_poll = tokio::sync::Mutex::new(());
-        Ok(Arc::new(Self {
+        let state = Arc::new(Self {
             app,
             data_dir,
             core,
@@ -240,7 +240,9 @@ impl AppState {
             settings_revision,
             key_writer: Mutex::new(()),
             codex_poll,
-        }))
+        });
+        state.briefings.attach(&state);
+        Ok(state)
     }
 
     queries! { pub project_dir(&self, path: &str) -> PathBuf = self.data_dir.join("projects").join(project_key(path)); }

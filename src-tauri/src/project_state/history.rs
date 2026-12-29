@@ -151,17 +151,17 @@ async fn tip(path: &str) -> Result<(String, bool), &'static str> {
 
 // Read Git history while sampling the workspace. Only finish() can release
 // it, after comparing both the sampled commit and the final checkout.
-pub(super) struct Pending<'a> {
+pub(crate) struct Pending<'a> {
     path: &'a str,
     result: Result<History, &'static str>,
 }
 
 impl<'a> Pending<'a> {
-    pub(super) async fn read(path: &'a str) -> Self {
+    pub(crate) async fn read(path: &'a str) -> Self {
         Self { path, result: collect(path).await }
     }
 
-    pub(super) async fn finish(self, expected: &str) -> Result<History, &'static str> {
+    pub(crate) async fn finish(self, expected: &str) -> Result<History, &'static str> {
         let history = self.result?;
         if history.commits.first().is_none_or(|c| c.id != expected) {
             return Err(CHANGED);
