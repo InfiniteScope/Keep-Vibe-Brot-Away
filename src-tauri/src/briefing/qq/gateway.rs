@@ -235,6 +235,12 @@ impl Worker {
                 continue;
             }
             let book = self.current().ok_or(CANCELLED)?;
+            // A saved watch command must not run again after a worker restart.
+            // Include the event time because OneBot may reuse message IDs.
+            let receipt = short_id(format!("{}|{}|{}", self.channel.app, request.id, request.time), 32);
+            if book.qq_watches.received(&receipt) {
+                continue;
+            }
             let mut next = self.session.clone();
             let now = Utc::now();
             let project = self.project.upgrade().ok_or(CANCELLED)?;
@@ -247,14 +253,14 @@ impl Worker {
                 }
                 let expected = book.clone();
                 let writer = project.clone();
-                spawn_blocking(move || writer.commit_watch(&expected, edit)).await.map_err(|_| WRITE_ERROR)??
+                spawn_blocking(move || writer.commit_watch(&expected, edit, receipt)).await.map_err(|_| WRITE_ERROR)??
             } else {
                 let text = next.enrich(&project, &book, text).await;
                 (book, text)
             };
             drop(project);
             self.seen.push_back(request.id);
-            if self.seen.len() > 256 {
+            if self.seen.len() > RECENT_MESSAGES {
                 self.seen.pop_front();
             }
             self.state.lock().received_at = Some(Utc::now());

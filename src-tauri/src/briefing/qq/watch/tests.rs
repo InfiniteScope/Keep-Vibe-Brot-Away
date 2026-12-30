@@ -58,7 +58,7 @@ fn query(p: &Project, s: &mut Session, text: &str) -> String {
         return reply;
     };
     assert!(reply.is_empty());
-    p.commit_watch(&b, edit).unwrap().1
+    p.commit_watch(&b, edit, nonce()).unwrap().1
 }
 fn only(b: &Book) -> &Watch {
     assert_eq!(b.qq_watches.entries.len(), 1);
@@ -92,9 +92,32 @@ fn binding_scope_optimistic_edits_and_no_plaintext_on_disk() {
     let before = p.view().unwrap();
     s.reply(&owner(), &before, "关注离线", Utc::now()).unwrap();
     p.apply(Action::DisableQq).unwrap();
-    assert!(p.commit_watch(&before, s.edit.take().unwrap()).is_err());
+    assert!(p.commit_watch(&before, s.edit.take().unwrap(), nonce()).is_err());
     assert!(p.view().unwrap().qq_watches.empty());
     assert!(p.apply(old).is_err());
+    assert!(!fs::read_to_string(p.directory.join(STORE)).unwrap().contains("qqWatches"));
+}
+
+#[test]
+fn command_receipts_upgrade_old_lists_are_bounded_and_clear_on_unbind() {
+    let (_dir, p) = setup(vec![]);
+    p.apply(edit(&p, "add", "Redis")).unwrap();
+    let wire = fs::read_to_string(p.directory.join(STORE)).unwrap();
+    assert!(!wire.contains("\"receipts\""));
+    let p = Project::new(KEY.into(), p.directory.clone());
+    p.refresh().unwrap();
+    let mut full = (*p.view().unwrap()).clone();
+    assert_eq!(only(&full).code(), "G001");
+    full.qq_watches.receipts = (0..RECENT_MESSAGES).map(|i| format!("{i:032x}")).collect();
+    p.save(full).unwrap();
+    let receipt = nonce();
+    let (saved, _) = p.commit_watch(&p.view().unwrap(), Edit::Pause("G001".into()), receipt.clone()).unwrap();
+    assert_eq!(saved.qq_watches.receipts.len(), RECENT_MESSAGES);
+    assert!(!saved.qq_watches.received(&"0".repeat(32)));
+    assert!(saved.qq_watches.received(&receipt));
+    assert!(p.commit_watch(&saved, Edit::Resume("G001".into()), receipt).is_err());
+    assert!(only(&p.view().unwrap()).paused);
+    p.apply(Action::DisableQq).unwrap();
     assert!(!fs::read_to_string(p.directory.join(STORE)).unwrap().contains("qqWatches"));
 }
 
@@ -267,7 +290,7 @@ fn a_queued_resume_uses_the_newest_turn_without_replaying_it() {
     let gap = unit(2, "redis.ts");
     let refreshed = update(&p, vec![first.clone(), gap.clone()]);
     assert!(before.items != refreshed.items);
-    let (saved, reply) = p.commit_watch(&before, s.edit.take().unwrap()).unwrap();
+    let (saved, reply) = p.commit_watch(&before, s.edit.take().unwrap(), nonce()).unwrap();
     assert!(reply.contains("已恢复") && !only(&saved).paused);
     assert!(saved.items == refreshed.items && batch(&p, &saved, Utc::now()).items.is_empty());
     assert_eq!(only(&saved).cursor.as_ref().unwrap().unit, gap.id);
@@ -282,9 +305,9 @@ fn watch_edits_still_require_the_original_grant_and_any_referenced_brief() {
     let before = p.view().unwrap();
     let after = update(&p, vec![first.clone(), unit(2, "other.ts")]);
     let from_detail = Edit::Add(Kind::Login, Some(first.id));
-    assert!(p.commit_watch(&before, from_detail).is_err());
+    assert!(p.commit_watch(&before, from_detail, nonce()).is_err());
     mode(&p, "standard"); // Even identical options issue a new grant.
-    assert!(p.commit_watch(&after, Edit::Add(Kind::Redis, None)).is_err());
+    assert!(p.commit_watch(&after, Edit::Add(Kind::Redis, None), nonce()).is_err());
     assert!(p.view().unwrap().qq_watches.entries.is_empty());
 }
 
@@ -295,7 +318,7 @@ fn a_stale_message_does_not_override_a_newer_watch_list() {
     let original = p.view().unwrap();
     assert!(s.reply(&owner(), &original, "关注数据上传", Utc::now()).is_some());
     p.apply(edit(&p, "add", "支付重试")).unwrap();
-    assert!(p.commit_watch(&original, s.edit.take().unwrap()).is_err());
+    assert!(p.commit_watch(&original, s.edit.take().unwrap(), nonce()).is_err());
     let b = p.view().unwrap();
     assert_eq!(only(&b).kind, Kind::PaymentRetry);
     let mut invalid = (*b).clone();

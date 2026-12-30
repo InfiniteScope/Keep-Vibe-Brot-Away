@@ -19,6 +19,7 @@ pub(super) use push::{Receipt, dependencies};
 const REFRESH: &str = "目录已过期，请重新发送「今日简报」「最近简报」或「待确认」。";
 const HELP: &str = "今日简报 · 查看今天的变化\n最近简报 · 查看最近 10 条\n待确认 · 筛出今天待核对的条目\n下一页 · 继续浏览\n重发本页 · 保留原编号再看一次\n详情 1 · 查看第 1 条的依据和判断方法";
 const PAGE: usize = 3;
+const RECENT_MESSAGES: usize = 256;
 
 // Phone keyboards may omit the space or use full-width numbers. Keep the
 // command exact: no signs, inline whitespace, trailing text or overflow.

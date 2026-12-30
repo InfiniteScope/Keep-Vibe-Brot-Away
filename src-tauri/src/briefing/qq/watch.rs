@@ -21,6 +21,8 @@ records! {sealed derive(Clone, PartialEq, Eq)
         version: String,
         next: u32,
         entries: Vec<Watch>,
+        #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+        receipts: VecDeque<String>,
     }
     struct Watch {
         id: u32, kind: Kind, paused: bool,
@@ -178,8 +180,11 @@ impl List {
         let w = self.issue(id)?;
         Some((w.code(), w.version()))
     }
+    pub(super) fn received(&self, receipt: &str) -> bool {
+        self.receipts.iter().any(|id| id == receipt)
+    }
     pub(in crate::briefing) fn empty(&self) -> bool {
-        self.version.is_empty() && self.entries.is_empty() && self.next == 0
+        self.version.is_empty() && self.entries.is_empty() && self.next == 0 && self.receipts.is_empty()
     }
     pub(in crate::briefing) fn valid(&self, book: &Book) -> bool {
         self.empty()
@@ -188,6 +193,8 @@ impl List {
                 && self.next > 0
                 && self.next <= 1_000_000
                 && self.entries.len() <= LIMIT
+                && self.receipts.len() <= RECENT_MESSAGES
+                && self.receipts.iter().all(|id| hex(id, 32))
                 && self.entries.iter().map(|w| w.id).all_unique()
                 && self
                     .entries

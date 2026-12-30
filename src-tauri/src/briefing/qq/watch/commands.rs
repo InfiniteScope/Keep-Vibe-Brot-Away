@@ -265,19 +265,25 @@ impl Book {
 }
 
 impl Project {
-    pub(in crate::briefing::qq) fn commit_watch(&self, expected: &Book, edit: Edit) -> Result<(Arc<Book>, String)> {
+    pub(in crate::briefing::qq) fn commit_watch(&self, expected: &Book, edit: Edit, receipt: String) -> Result<(Arc<Book>, String)> {
         let _lock = self.writer.lock();
         let current = self.view().ok_or(CANCELLED)?;
-        reject_if!(!current.qq_options.dialogue || (&*current != expected && !edit.allows_refresh(expected, &current)), CANCELLED);
+        reject_if!(!current.qq_options.dialogue || current.qq_watches.received(&receipt), CANCELLED);
+        reject_if!(&*current != expected && !edit.allows_refresh(expected, &current), CANCELLED);
         self.check_disk(current.file_hash)?;
         let mut next = (*current).clone();
         let response = match next.apply_edit(self, edit) {
             Ok(s) => s,
             Err(e) => return Ok((current, e.into())),
         };
-        if next != *current {
-            self.persist(next)?;
+        // Record even a successful no-op (e.g. already watching) atomically
+        // with the list. A replay after cancellation must remain a no-op.
+        let receipts = &mut next.qq_watches.receipts;
+        receipts.push_back(receipt);
+        if receipts.len() > RECENT_MESSAGES {
+            receipts.pop_front();
         }
+        self.persist(next)?;
         Ok((self.view().ok_or(CANCELLED)?, response))
     }
 }

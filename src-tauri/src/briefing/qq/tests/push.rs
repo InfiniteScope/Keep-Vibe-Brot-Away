@@ -356,6 +356,51 @@ async fn losing_the_send_receipt_never_replays_the_push_after_restart() {
 }
 
 #[tokio::test]
+async fn replayed_requests_cannot_restore_a_cancelled_watch_after_restart() {
+    let (service, dir) = (Briefings::default(), tempfile::tempdir().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (p, mut worker) = attach(&service, &dir, &listener);
+    let add = friend(88001122, "关注 Redis 故障");
+    let again = friend(88001123, "关注 Redis");
+    let initial = async {
+        let mut ws = server(&listener, BOT).await;
+        for (id, event, expected) in
+            [(1, add.clone(), "G001"), (2, again.clone(), "已在关注列表"), (3, friend(88001124, "取消关注 G001"), "已取消")]
+        {
+            transmit(&mut ws, event).await;
+            let reply = receive(&mut ws).await;
+            assert!(message(&reply).contains(expected));
+            accept(&mut ws, &reply, id).await;
+        }
+        ws.close(None).await.unwrap();
+    };
+    let (result, ()) = timeout(LIMIT, async { tokio::join!(worker.connect(), initial) }).await.unwrap();
+    assert!(result.is_err());
+    let restarted = Arc::new(Project::new(KEY.into(), p.directory.clone()));
+    restarted.refresh().unwrap();
+    let channel = restarted.view().unwrap().qq.clone().unwrap();
+    let mut worker = Worker::new(&restarted, channel, Default::default()).unwrap();
+    let replay = async {
+        let mut ws = server(&listener, BOT).await;
+        transmit(&mut ws, add).await;
+        transmit(&mut ws, again).await;
+        transmit(&mut ws, friend(88001125, "关注列表")).await;
+        let reply = receive(&mut ws).await;
+        assert!(message(&reply).contains("还没有关注事项"), "{}", message(&reply));
+        accept(&mut ws, &reply, 4).await;
+        transmit(&mut ws, friend(88001126, "关注 Redis 故障")).await;
+        let reply = receive(&mut ws).await;
+        assert!(message(&reply).contains("已关注") && message(&reply).contains("G002"));
+        accept(&mut ws, &reply, 5).await;
+        ws.close(None).await.unwrap();
+    };
+    let (result, ()) = timeout(LIMIT, async { tokio::join!(worker.connect(), replay) }).await.unwrap();
+    assert!(result.is_err());
+    let stored = fs::read_to_string(p.directory.join(STORE)).unwrap();
+    assert!(!contains_any(&stored, &["88001122", "88001123", "关注 Redis 故障"]));
+}
+
+#[tokio::test]
 async fn recheck_bot_and_binding_immediately_before_an_unsolicited_send() {
     for unbind in [false, true] {
         let (service, dir) = (Briefings::default(), tempfile::tempdir().unwrap());
