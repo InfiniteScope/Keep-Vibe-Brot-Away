@@ -8,7 +8,7 @@ use workunit::CheckKey;
 
 records! {value pub(super) struct Edition {
     pub id: String, pub unit: String, pub due: Time, pub category: &'static str,
-    resolved: Vec<Edition>, pub reading: Reading, session: String,
+    resolved: Vec<Edition>, pub reading: Reading, pub(super) session: String,
 } }
 
 queries! { in Reading;
@@ -19,7 +19,7 @@ queries! { in Reading;
 fn edition_id(project: &str, unit: &str, key: &str) -> String {
     format!("brief-{}", short_id(format!("{project}|{unit}|{key}"), 24))
 }
-fn entry(u: &WorkUnit, key: &str, when: i64, reading: Reading) -> Edition {
+pub(super) fn entry(u: &WorkUnit, key: &str, when: i64, reading: Reading) -> Edition {
     let (id, unit, session) = (edition_id(&u.project_id, &u.id, key), u.id.clone(), session_id(u));
     let due = Time::from_timestamp(when, 0).unwrap();
     let category = match (key, u.mode) {
@@ -28,6 +28,10 @@ fn entry(u: &WorkUnit, key: &str, when: i64, reading: Reading) -> Edition {
         _ => "待确认",
     };
     Edition { id, unit, session, due, category, resolved: vec![], reading }
+}
+
+pub(super) fn followup(id: &str, unit: String, due: Time, reading: Reading) -> Edition {
+    Edition { id: format!("brief-{id}"), unit, due, category: "关注进展", resolved: vec![], reading, session: String::new() }
 }
 
 impl Edition {

@@ -1,9 +1,10 @@
 //! A single forward OneBot v11 connection to a loopback port. The client only
-//! issues get_login_info, get_status and a plain-text reply to a verified friend.
+//! issues get_login_info, get_status and plain-text messages to a verified friend.
 use super::*;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     net::TcpStream,
+    sync::Notify,
     time::{Instant, timeout, timeout_at},
 };
 use tokio_tungstenite::{
@@ -26,6 +27,7 @@ pub(super) struct Private {
     pub user: u64,
     pub time: i64,
     pub text: String,
+    pub reply_to: Option<i64>,
 }
 
 fn integer(value: &Value) -> Option<i64> {
@@ -50,17 +52,24 @@ impl Private {
         if user == bot || event["sender"].get("user_id").is_some_and(|id| account(id) != Some(user)) {
             return None;
         }
-        // Never interpret CQ codes, files, replies, forwarded messages or mixed segments.
-        let text = match &event["message"] {
-            Value::String(s) => s.as_str(),
-            Value::Array(parts) if parts.len() == 1 && parts[0]["type"] == "text" => parts[0]["data"]["text"].as_str()?,
+        // Only the reference ID matters. The quoted body, sender and any
+        // additional metadata are untrusted and never become user input.
+        let (text, reply_to) = match &event["message"] {
+            Value::String(s) => (s.as_str(), None),
+            Value::Array(parts) => match parts.as_slice() {
+                [plain] if plain["type"] == "text" => (plain["data"]["text"].as_str()?, None),
+                [quote, plain] if quote["type"] == "reply" && plain["type"] == "text" => {
+                    (plain["data"]["text"].as_str()?, Some(integer(&quote["data"]["id"])?))
+                }
+                _ => return None,
+            },
             _ => return None,
-        }
-        .trim();
-        if text.is_empty() || text.len() > 80 {
+        };
+        let text = text.trim();
+        if text.is_empty() || text.len() > 2048 || text.to_ascii_lowercase().contains("[cq:") {
             return None;
         }
-        Some(Self { id: integer(&event["message_id"])?, time: integer(&event["time"])?, user, text: text.into() })
+        Some(Self { id: integer(&event["message_id"])?, time: integer(&event["time"])?, user, text: text.into(), reply_to })
     }
 
     pub(super) fn fresh(&self) -> bool {
@@ -107,6 +116,13 @@ impl OneBot {
         Ok(())
     }
 
+    // An unsolicited message has no fresh incoming event to establish self_id.
+    pub(super) async fn verify_bot(&mut self) -> Result<()> {
+        let login = self.call("get_login_info", json!({})).await?;
+        reject_if!(account(&login["user_id"]) != Some(self.bot), "机器人账号已变，已停止推送。");
+        Ok(())
+    }
+
     async fn read(&mut self) -> Result<Value> {
         loop {
             let msg = self.socket.next().await.ok_or(LOST)?.map_err(|_| LOST)?;
@@ -119,7 +135,8 @@ impl OneBot {
     }
 
     fn accept(&self, value: &Value) -> Option<Private> {
-        Private::parse(value, self.bot).filter(|m| self.owner.is_none_or(|owner| owner == m.user) && m.fresh())
+        // During pairing no owner is known. A quote is never a pairing code.
+        Private::parse(value, self.bot).filter(|m| self.owner.map_or(m.reply_to.is_none(), |owner| owner == m.user) && m.fresh())
     }
 
     // OneBot interleaves events and API receipts. Match the exact random echo,
@@ -148,27 +165,45 @@ impl OneBot {
     }
 
     pub(super) async fn next(&mut self) -> Result<Private> {
+        self.next_until(&Notify::new(), None).await?.ok_or(LOST)
+    }
+
+    // Wait for a scheduling signal only while reading an idle socket.
+    // Never cancel a status call or a send while waiting for its echo.
+    pub(super) async fn next_until(&mut self, wake: &Notify, due: Option<Instant>) -> Result<Option<Private>> {
         loop {
-            if let Some(m) = self.queue.pop_front() {
-                return Ok(m);
+            let now = Instant::now();
+            if due.is_some_and(|at| now >= at) {
+                return Ok(None);
             }
-            if Instant::now() >= self.next_ping {
+            if let Some(m) = self.queue.pop_front() {
+                return Ok(Some(m));
+            }
+            if now >= self.next_ping {
                 self.check().await?;
                 continue;
             }
-            if let Ok(packet) = timeout_at(self.next_ping, self.read()).await
-                && let Some(m) = self.accept(&packet?)
-            {
-                return Ok(m);
+            let deadline = due.map_or(self.next_ping, |at| at.min(self.next_ping));
+            tokio::select! {
+                _ = wake.notified() => return Ok(None),
+                _ = tokio::time::sleep_until(deadline) => {},
+                packet = self.read() => if let Some(m) = self.accept(&packet?) {
+                    return Ok(Some(m));
+                },
             }
         }
     }
 
-    pub(super) async fn reply(&mut self, incoming: &Private, text: &str) -> Result<()> {
-        reject_if!(self.owner != Some(incoming.user) || !incoming.fresh() || text.is_empty() || text.len() > 4000, REPLY);
-        let params = json!({"user_id":incoming.user, "message":[{"type":"text","data":{"text":text}}]});
+    pub(super) async fn reply(&mut self, incoming: &Private, text: &str) -> Result<i64> {
+        reject_if!(self.owner != Some(incoming.user) || !incoming.fresh(), REPLY);
+        self.send_to_owner(text).await
+    }
+
+    pub(super) async fn send_to_owner(&mut self, text: &str) -> Result<i64> {
+        let owner = self.owner.ok_or(REPLY)?;
+        reject_if!(text.is_empty() || text.len() > 4000, REPLY);
+        let params = json!({"user_id":owner, "message":[{"type":"text","data":{"text":text}}]});
         let data = self.call("send_private_msg", params).await?;
-        reject_if!(integer(&data["message_id"]).is_none(), REPLY);
-        Ok(())
+        integer(&data["message_id"]).ok_or(REPLY)
     }
 }

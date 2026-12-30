@@ -6,6 +6,9 @@ use tauri_plugin_autostart::ManagerExt;
 
 records! { defaults #[serde(default)] Settings {
     provider: String = "openai".into(), model: String, base_url: Option<String>,
+    // Changes only when the actual provider destination changes. Not writable
+    // through the settings patch, even by an older window restoring a draft.
+    model_revision: String,
     daily_budget: u64 = 80, paused: bool, autostart: bool, p0_replace_queue: bool,
     dock_x: Option<i64>, dock_y: Option<i64>, capsule_hidden: bool,
     // Only the dedicated connection command can change this root. Status
@@ -82,6 +85,9 @@ impl Settings {
             when!(let Some(value) = fields.get(key).filter(|v| !v.is_null() || key == "baseUrl") => merged[key] = value.clone());
         }
         let mut next: Settings = serde_json::from_value(merged).map_err(|e| format!("无效的设置补丁：{e}"))?;
+        if next.provider != self.provider || next.model != self.model || next.base_url != self.base_url {
+            next.model_revision = uuid::Uuid::new_v4().simple().to_string();
+        }
         next.daily_budget = next.daily_budget.max(1);
         Ok(next)
     }
@@ -221,6 +227,20 @@ mod tests {
     }
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn restoring_the_same_model_does_not_restore_old_excerpt_consent() {
+        let original = Settings { model: "a".into(), ..Default::default() };
+        let b = original.patched(json!({"model":"b"})).unwrap();
+        let a = b.patched(json!({"model":"a","modelRevision":""})).unwrap();
+        assert_ne!(a.model_revision, b.model_revision);
+        assert_ne!(a.model_revision, original.model_revision);
+        let unrelated = a.patched(json!({"model":"a","dailyBudget":9})).unwrap();
+        assert_eq!(unrelated.model_revision, a.model_revision);
+        let dir = tempfile::tempdir().unwrap();
+        save_settings(dir.path(), &a).unwrap();
+        assert_eq!(load_settings(dir.path()).unwrap().model_revision, a.model_revision);
+    }
 
     #[test]
     fn patch_is_partial_and_distinguishes_null_from_omission() {

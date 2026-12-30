@@ -130,6 +130,7 @@ if (!values["process-only"]) {
     isolated("same-second", "workflow::tests::windows_two_turns_in_same_second");
     isolated("handoff", "project_state::tests::windows::windows_handoff_round_trip");
     isolated("preview", "project_state::orientation::loopback::windows_preview_round_trip");
+    isolated("qbot", "briefing::qq::tests::options::windows_project_question_round_trip");
     isolated("rss", "briefing::tests::windows_ingest_to_rss");
     if (adapters) {
       env.KVBA_TEST_QODER_HOOK = join(adapters, "adapters/qoder-hook/kvba-qoder-hook.mjs");

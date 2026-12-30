@@ -9,7 +9,7 @@ fn contains(body: Tokens, matches: impl Fn(Tokens) -> bool) -> bool {
 
 // Only compare the guard when the same recipient really reaches the send
 // call. A look-alike JSON example in the same method is insufficient.
-fn receiver(body: Tokens) -> Option<bool> {
+fn receiver(body: Tokens, bound: bool) -> Option<bool> {
     let (index, param) = body
         .windows(7)
         .enumerate()
@@ -22,7 +22,12 @@ fn receiver(body: Tokens) -> Option<bool> {
                 P('!'),
                 Par([Block([Lit("\"user_id\""), P(':'), Id("incoming"), P('.'), Id("user"), P(','), ..])]),
                 P(';'),
-            ] => Some((i, *param)),
+            ] if !bound => Some((i, *param)),
+            [Id("let"), Id(param), P('='), Id("json"), P('!'), Par([Block([Lit("\"user_id\""), P(':'), Id("owner"), P(','), ..])]), P(';')]
+                if bound =>
+            {
+                Some((i, *param))
+            }
             _ => None,
         })
         .exactly_one()
@@ -33,7 +38,25 @@ fn receiver(body: Tokens) -> Option<bool> {
         [Id("self"),P('.'),Id("call"),Par([Lit("\"send_private_msg\""),P(','), Id(name)])] if *name == param)
     })?;
     return_if!(after[..send].iter().any(|t| matches!(t, Id(name) if *name == param)), None);
-    Some(body[..index].windows(3).any(|w| {
+    if bound {
+        // The shared sender has no caller-supplied recipient. Its only
+        // binding must be the configured owner. Only the outgoing text
+        // validation may intervene before the JSON is constructed.
+        let prefix = match &body[..index] {
+            [prefix @ .., Id("reject_if"), P('!'), Par([Id("text"), P('.'), Id("is_empty"), Par([]), ..]), P(';')] => prefix,
+            prefix => prefix,
+        };
+        return matches!(
+            prefix,
+            [.., Id("let"), Id("owner"), P('='), Id("self"), P('.'), Id("owner"), P('.'), Id("ok_or"), Par(_), P('?'), P(';')]
+        )
+        .then_some(true);
+    }
+    Some(guarded(&body[..index]))
+}
+
+fn guarded(body: Tokens) -> bool {
+    body.windows(3).any(|w| {
         matches!(
             w,
             [
@@ -53,25 +76,71 @@ fn receiver(body: Tokens) -> Option<bool> {
                 ])
             ]
         )
-    }))
+    })
 }
 
-fn receipt(body: Tokens) -> bool {
+fn receipt(body: Tokens, responds: bool) -> bool {
     let cloned = body.windows(11).position(|w| {
         matches!(w, [Id("let"), Id("mut"), Id("next"), P('='), Id("self"), P('.'), Id("session"), P('.'), Id("clone"), Par([]), P(';')])
     });
     let Some(i) = cloned else { return false };
     let rest = &body[i + 11..];
-    let sent = rest.windows(12).position(|w| {
-        matches!(w,
-        [Id("if"), Id("let"), Id("Err"), Par(_), P('='), Id("client"), P('.'), Id("reply"), Par(_), P('.'), Id("await"), Block(err)]
-            if matches!(*err, [.., Id("continue"), P(';')]))
-    });
-    let Some(j) = sent else { return false };
     let update = |w: Tokens| matches!(w, [Id("self"), P('.'), Id("session"), P('='), ..]);
-    contains(&rest[..j], |w| matches!(w, [Id("next"), P('.'), Id("reply"), Par(_), ..]))
-        && !contains(&rest[..j], update)
-        && matches!(&rest[j + 12..], [Id("self"), P('.'), Id("session"), P('='), Id("next"), P(';'), ..])
+    let sent = (0..rest.len()).find_map(|j| {
+        let (err, len) = match &rest[j..] {
+            [
+                Id("if"),
+                Id("let"),
+                Id("Err"),
+                Par(_),
+                P('='),
+                Id("client"),
+                P('.'),
+                Id("reply"),
+                Par(_),
+                P('.'),
+                Id("await"),
+                Block(err),
+                ..,
+            ] => (*err, 12),
+            [
+                Id("match"),
+                Id("client"),
+                P('.'),
+                Id("reply"),
+                Par(_),
+                P('.'),
+                Id("await"),
+                Block(
+                    [
+                        Id("Ok"),
+                        Par([Id("id")]),
+                        P('='),
+                        P('>'),
+                        Id("self"),
+                        P('.'),
+                        Id("accepted"),
+                        Par([Id("id"), P(','), ..]),
+                        P(','),
+                        Id("Err"),
+                        Par(_),
+                        P('='),
+                        P('>'),
+                        Block(err),
+                    ],
+                ),
+                ..,
+            ] => (*err, 8),
+            _ => return None,
+        };
+        (matches!(err, [.., Id("continue"), P(';')]) && !contains(err, update)).then_some((j, len))
+    });
+    let Some((j, len)) = sent else { return false };
+    contains(&rest[..j], |w| {
+        matches!(w, [Id("next"), P('.'), Id("reply"), Par(_), ..])
+            || responds && matches!(w, [Id("self"), P('.'), Id("respond"), Par([P('&'), Id("mut"), Id("next"), P(','), ..]), ..])
+    }) && !contains(&rest[..j], update)
+        && matches!(&rest[j + len..], [Id("self"), P('.'), Id("session"), P('='), Id("next"), P(';'), ..])
 }
 
 fn facts(root: Tokens) -> BTreeSet<Kind> {
@@ -82,6 +151,10 @@ fn facts(root: Tokens) -> BTreeSet<Kind> {
             continue;
         }
         let mut recipient = None;
+        let mut delegated = None;
+        let mut sends_to_owner = false;
+        let mut responds = false;
+        let mut loops = Vec::new();
         let mut inbound = false;
         for (index, t) in implementation.iter().enumerate() {
             let Block(body) = t else { continue };
@@ -97,13 +170,24 @@ fn facts(root: Tokens) -> BTreeSet<Kind> {
                 continue;
             };
             if name == "reply" {
-                recipient = receiver(body);
+                recipient = receiver(body, false);
+                if let [prefix @ .., Id("self"), P('.'), Id("send_to_owner"), Par([Id("text")]), P('.'), Id("await")] = *body {
+                    delegated = Some(guarded(prefix));
+                }
+            }
+            if name == "send_to_owner" {
+                sends_to_owner = receiver(body, true).is_some();
+            }
+            if name == "respond" {
+                responds = contains(body, |w| matches!(w, [Id("next"), P('.'), Id("reply"), Par(_), ..]));
             }
             if name == "accept" {
                 inbound |= contains(body, |w| {
                     matches!(w, [Id("filter"), Par(filter), ..] if
                     contains(filter, |f| matches!(f, [Id("self"), P('.'), Id("owner"), P('.'), Id("is_none_or"),
-                        Par([P('|'), Id("owner"), P('|'), Id("owner"), P('='), P('='), Id("m"), P('.'), Id("user")]), ..])))
+                        Par([P('|'), Id("owner"), P('|'), Id("owner"), P('='), P('='), Id("m"), P('.'), Id("user")]), ..]
+                        | [Id("self"), P('.'), Id("owner"), P('.'), Id("map_or"),
+                        Par([Id("m"),P('.'),Id("reply_to"),P('.'),Id("is_none"),Par([]),P(','),P('|'), Id("owner"), P('|'), Id("owner"), P('='), P('='), Id("m"), P('.'), Id("user")]), ..])))
                 });
             }
             if !contains(body, |w| matches!(w, [Id("OneBot"), P(':'), P(':'), Id("connect"), Par(_), ..])) {
@@ -135,9 +219,17 @@ fn facts(root: Tokens) -> BTreeSet<Kind> {
             }) {
                 found.insert(Kind::AccountSwitch);
             }
-            if contains(body, |w| matches!(w, [Id("loop"), Block(inner), ..] if receipt(inner))) {
-                found.insert(Kind::ReplyOrder);
+            for w in body.windows(2) {
+                if let [Id("loop"), Block(inner)] = w {
+                    loops.push(*inner);
+                }
             }
+        }
+        if loops.into_iter().any(|inner| receipt(inner, responds)) {
+            found.insert(Kind::ReplyOrder);
+        }
+        if sends_to_owner {
+            recipient = recipient.or(delegated);
         }
         if let Some(guarded) = recipient
             && inbound

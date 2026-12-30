@@ -1958,3 +1958,5 @@ for (const [scheme, width] of [["light", 460], ["dark", 320]]) {
 }
 
 require("./pending-exit.cjs")({ test, openView, capture });
+require("./qbot-options.cjs")({ test, openView, capture });
+require("./qbot-watches.cjs")({ test, openView, capture, holdReply });

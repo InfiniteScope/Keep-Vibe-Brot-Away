@@ -2,6 +2,20 @@ import { invoke } from "@tauri-apps/api/core";
 
 export interface Preferences { alias: string; timezone: string; learning: boolean }
 
+export interface QqOptions {
+  mode: "off" | "quiet" | "standard" | "live";
+  dailyHour: number; quietStart: number; quietEnd: number;
+  dialogue: boolean; source: boolean; model: boolean; excerpts: boolean;
+}
+
+export interface QqWatch {
+  code: string; title: string; status: string; summary: string; updatedAt: string | null; paused: boolean;
+}
+
+export type WatchAction = {
+  kind: "qqWatch"; revision: string; operation: "add" | "pause" | "resume" | "remove"; value: string;
+};
+
 interface Reading { title: string; summary: string; impact: string; nextAction: string; evidenceSummary: string; }
 
 export interface Entry {
@@ -29,8 +43,9 @@ export interface Briefing {
   };
   vault: null | { root: string; folder: string; remaining: number; error: string | null };
   qq: null | {
-    destination: string;
-    state: { online: boolean; error: string | null; receivedAt: string | null; repliedAt: string | null };
+    destination: string; revision: string; options: QqOptions; excerptsStale: boolean;
+    watchRevision: string; watches: QqWatch[];
+    state: { online: boolean; error: string | null; receivedAt: string | null; repliedAt: string | null; pushedAt?: string | null };
   };
 }
 
@@ -52,6 +67,8 @@ export type Proposal =
   | { kind: "vault"; root: string; folder: string };
 export type Action =
   | { kind: "confirm"; token: string }
+  | { kind: "qqOptions"; revision: string; options: QqOptions }
+  | WatchAction
   | { kind: "revoke"; id: string }
   | { kind: "disableRss" | "disableVault" | "disablePages" | "disableQq" | "retryQq" | "retry" };
 

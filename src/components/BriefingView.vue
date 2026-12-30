@@ -16,8 +16,10 @@ const policy = "明确的失败、风险和待决事项单独发。每轮安静 
 const when = (at: string) => new Date(at).toLocaleString("zh-CN", {
   timeZone: view.value?.preferences.timezone || undefined, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
 });
-const error = ref(""), feedback = ref("");
-function clearNotice() { error.value = feedback.value = ""; }
+const error = ref(""), feedback = ref(""), refreshError = ref("");
+function clearNotice() { error.value = feedback.value = refreshError.value = ""; }
+// Successful polls clear read failures, never a rejected write.
+watch(view, () => { refreshError.value = ""; });
 const [busy, perform] = useAction(message => { error.value = message; top(); }, () => { clearNotice(); hide(); });
 const form = (data?: Briefing) => ({
   prefs: { alias: "", timezone: "", learning: false, ...data?.preferences }, repo: data?.pages?.repo ?? "",
@@ -32,7 +34,9 @@ const preview = ref<Preview>(), proposal = ref<Proposal["kind"]>(), revealed = r
 const autoConnect = ref(false);
 const qqPanel = ref<InstanceType<typeof QqBot>>();
 const handoffPanel = ref<InstanceType<typeof HandoffView>>();
-const editing = computed(() => handoffPanel.value?.editing ?? false);
+const editing = computed(() => !!(handoffPanel.value?.editing || qqPanel.value?.editing));
+// Explicit navigation discards a watch phrase. A native shortcut must not.
+const hasDraft = computed(() => editing.value || !!qqPanel.value?.editingWatch);
 const scroll = ref<HTMLElement>(), expire = useTimer(), refocus = useTimer();
 const verification = { unknown: "未知", passed: "通过", failed: "失败" };
 const filters = computed(() => {
@@ -104,7 +108,7 @@ watch([view, mode, filter, busy], ([data, section, selected, working], _, cleanu
     try {
       const fresh = await briefing.view(data.key);
       if (!stale && fresh.key === key.value) view.value = fresh;
-    } catch (e) { if (!stale) error.value = String(e); }
+    } catch (e) { if (!stale) refreshError.value = String(e); }
     finally { pending = false; }
   }, delay);
   cleanup(() => { stale = true; clearInterval(timer); });
@@ -137,7 +141,7 @@ const refresh = perform(async (chosen?: string, handoff = false) => {
     const { active, projects, linked } = await briefing.projects();
     // The handoff can still begin editing while the native shortcut is
     // resolving its destination. Do not replace the selection or its draft.
-    if (editing.value) return;
+    if (hasDraft.value) return;
     names.value = projects;
     handoff = handoff || (!key.value && pending !== "qq" && !!linked);
     chosen = (handoff ? linked ?? active : key.value in projects ? key.value : active) ?? Object.keys(projects)[0] ?? "";
@@ -172,7 +176,7 @@ const loading = computed(() => busy.value || !!handoffPanel.value?.reading);
 async function launch(next: "handoff" | "qq") {
   refocus();
   if (loading.value) { pending = next; return; }
-  if (editing.value) return;
+  if (hasDraft.value) return;
   // A project may have arrived since the last empty project list.
   if (next === "qq" && !key.value) {
     pending = next;
@@ -190,7 +194,7 @@ watch(loading, working => {
   if (next === "qq" && !key.value) return; // Retry only on another explicit launch.
   void launch(next);
 });
-defineExpose({ editing, openQq: () => launch("qq"), openHandoff: () => launch("handoff") });
+defineExpose({ editing: hasDraft, openQq: () => launch("qq"), openHandoff: () => launch("handoff") });
 
 const propose = perform(async (value: Proposal) => {
   proposal.value = value.kind;
@@ -198,7 +202,17 @@ const propose = perform(async (value: Proposal) => {
   top();
 });
 
-const apply = perform(async (action: Action) => {
+const apply = perform(async (action: Action, finish?: (error?: string) => void) => {
+  if (action.kind === "qqWatch") {
+    // Keep feedback beside the list. A failed refresh after a successful
+    // write must not invite a duplicate submission.
+    try { await briefing.apply(key.value, action); }
+    catch (e) { finish?.(String(e)); return; }
+    finish?.();
+    try { await read(false); }
+    catch (e) { refreshError.value = "关注操作已保存，正在重新读取列表。" + String(e); top(); }
+    return;
+  }
   const approved = action.kind === "confirm" && proposal.value === "preferences" ? preview.value : undefined;
   preview.value = undefined;
   const { link, password } = await briefing.apply(key.value, action);
@@ -207,6 +221,7 @@ const apply = perform(async (action: Action) => {
   if (code) show(code);
   await read(true, approved);
   feedback.value = action.kind === "disableQq" ? "已解绑，QQ 中的历史消息仍会保留。" :
+    action.kind === "qqOptions" ? "已保存此项目的 QQ 推送与追问设置。" :
     action.kind === "retry" || action.kind === "retryQq" ? "已请求重试，请查看对应渠道的状态。" :
     action.kind === "confirm" ? "已保存到当前项目。" : "已停止后续投递。已缓存的副本和笔记仍会保留。";
   top();
@@ -219,6 +234,7 @@ async function copy(value: string) {
 }
 
 watch(filter, top);
+watch(editing, active => { if (active && mode.value === "qq") clearNotice(); });
 onMounted(() => refresh(undefined, !!props.openHandoffOnLaunch));
 useWindow("focus", () => {
   // settings_open focuses the resident window immediately before it names
@@ -239,17 +255,17 @@ onUnmounted(hide);
       <button v-if="key && mode === 'read'" class="link handoff-link" :disabled="busy" @click="changeMode('handoff')">接手</button>
       <button v-if="mode === 'read'" :disabled="busy" class="link" @click="refresh()">刷新</button>
       <button v-if="view && mode === 'read'" class="link shortcut" :disabled="busy" @click="changeMode('qq')">QQ 私聊</button>
-      <button v-if="view && mode !== 'phone' && mode !== 'handoff'" class="link" :disabled="busy" @click="changeMode('phone')">获取 RSS</button>
+      <button v-if="view && mode !== 'phone' && mode !== 'handoff'" class="link" :disabled="busy || editing" @click="changeMode('phone')">获取 RSS</button>
       <button v-if="mode === 'handoff'" class="link" :disabled="busy || editing" @click="openChannels('read')">看简报</button>
       <button v-if="mode === 'handoff'" class="outlined" :disabled="busy || editing" @click="openChannels('manage')">管理渠道</button>
-      <button v-else-if="view" class="outlined" :disabled="busy" @click="changeMode(mode === 'read' ? 'manage' : 'read')">
+      <button v-else-if="view" class="outlined" :disabled="busy || editing" @click="changeMode(mode === 'read' ? 'manage' : 'read')">
         {{ mode === "read" ? "管理渠道" : "返回阅读" }}
       </button>
     </div>
     <p v-if="mode === 'handoff' && error" role="alert" class="warning channel-error">{{ error }}</p>
     <HandoffView v-if="key && mode === 'handoff'" ref="handoffPanel" :project-key="key" />
     <div v-else class="scroll" ref="scroll">
-      <p v-if="error" role="alert" class="warning">{{ error }}</p>
+      <p v-if="error || refreshError" role="alert" class="warning">{{ error || refreshError }}</p>
       <p v-if="feedback" role="status" class="feedback">{{ feedback }}</p>
       <section v-if="secret && view" class="secret">
         <h3>{{ secret.title }}</h3>
@@ -385,7 +401,7 @@ onUnmounted(hide);
 
         <section class="block">
           <h3>QQ Bot <small>{{ !view.qq ? "未绑定" : view.qq.state.online ? "在线" : "未连接" }}</small></h3>
-          <p>通过本机 NapCat 的 OneBot 服务私聊查询简报。电脑需保持在线。</p>
+          <p>通过本机 NapCat 私聊查简报，按需开启推送与连续追问。电脑需保持在线。</p>
           <button class="tonal" :disabled="busy || dirty" @click="changeMode('qq')">{{ view.qq ? "管理 QQ 私聊" : "连接 QQ 私聊" }}</button>
         </section>
         <section class="block">

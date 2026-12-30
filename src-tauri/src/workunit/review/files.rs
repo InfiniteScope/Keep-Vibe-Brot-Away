@@ -8,7 +8,7 @@ const MAX_FILES: usize = 96;
 const MAX_BYTES: usize = 256 * 1024;
 const TOTAL: usize = 4 * 1024 * 1024;
 
-records! {value pub(super) struct Pair { pub path: String, pub old: String, pub new: String } }
+records! {value pub(crate) struct Pair { pub path: String, pub old: String, pub new: String } }
 
 queries! {
     safe_part(s: &str) -> bool = !matches!(s, "" | "." | "..") && !s.eq_ignore_ascii_case(".git")
@@ -118,6 +118,37 @@ pub(super) async fn history(project: &str, changes: &ChangeSet) -> Option<Vec<Pa
     }
     files.retain(|f| !f.path.is_empty() && f.old != f.new);
     Some(files)
+}
+
+/// Reopen only paths already checked on this turn. Reject a changed working
+/// copy rather than attaching today's text to an older conversation.
+pub(crate) async fn revisit(project: &str, batch: &super::Batch) -> Vec<Pair> {
+    let proofs = batch
+        .files
+        .iter()
+        .filter(|f| f.before.is_some() && f.after.is_some() && f.before != f.after && super::visible(&f.path))
+        .take(24)
+        .map(|f| (f.path.as_str(), f))
+        .collect::<BTreeMap<_, _>>();
+    if proofs.is_empty() || crate::codex::validate_project(project).is_err() {
+        return vec![];
+    }
+    let changes = ChangeSet {
+        files: proofs.keys().map(|p| FileChange { path: (*p).into(), ..Default::default() }).collect(),
+        base_ref: batch.base.clone(),
+        head_ref: batch.range.as_ref().map(|r| r.head.clone()),
+        ..Default::default()
+    };
+    let pairs = if changes.head_ref.is_some() { history(project, &changes).await } else { load(project, &changes, &mut BTreeMap::new()).await };
+    pairs
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| {
+            proofs.get(p.path.as_str()).is_some_and(|f| {
+                f.before.as_ref() == Some(&super::fingerprint(&p.old)) && f.after.as_ref() == Some(&super::fingerprint(&p.new))
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
