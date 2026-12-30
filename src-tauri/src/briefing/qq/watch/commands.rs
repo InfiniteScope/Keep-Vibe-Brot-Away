@@ -9,6 +9,14 @@ records! {value
     }
 }
 
+impl Edit {
+    // A background refresh can advance evidence without changing a direct
+    // list command. A command referring to a particular brief still needs it.
+    pub(in crate::briefing::qq) fn allows_refresh(&self, before: &Book, after: &Book) -> bool {
+        !matches!(self, Self::Add(_, Some(_))) && before.preferences == after.preferences && before.watch_revision() == after.watch_revision()
+    }
+}
+
 fn tidy(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || "。.!！?？：:，,".contains(c))
 }
@@ -260,7 +268,7 @@ impl Project {
     pub(in crate::briefing::qq) fn commit_watch(&self, expected: &Book, edit: Edit) -> Result<(Arc<Book>, String)> {
         let _lock = self.writer.lock();
         let current = self.view().ok_or(CANCELLED)?;
-        reject_if!(&*current != expected || !current.qq_options.dialogue, CANCELLED);
+        reject_if!(!current.qq_options.dialogue || (&*current != expected && !edit.allows_refresh(expected, &current)), CANCELLED);
         self.check_disk(current.file_hash)?;
         let mut next = (*current).clone();
         let response = match next.apply_edit(self, edit) {

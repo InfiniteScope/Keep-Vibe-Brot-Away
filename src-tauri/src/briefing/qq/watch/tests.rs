@@ -254,6 +254,41 @@ fn a_newly_linked_project_can_set_expectations_before_the_first_turn() {
 }
 
 #[test]
+fn a_queued_resume_uses_the_newest_turn_without_replaying_it() {
+    let first = unit(1, "main.ts");
+    let (_dir, p) = setup(vec![first.clone()]);
+    let mut s = session();
+    assert!(query(&p, &mut s, "关注 Redis").contains("G001"));
+    assert!(query(&p, &mut s, "暂停关注 G001").contains("已暂停"));
+    let before = p.view().unwrap();
+    s.reply(&owner(), &before, "恢复关注 G001", Utc::now()).unwrap();
+
+    // A scheduled refresh wins the writer lock after parsing but before saving.
+    let gap = unit(2, "redis.ts");
+    let refreshed = update(&p, vec![first.clone(), gap.clone()]);
+    assert!(before.items != refreshed.items);
+    let (saved, reply) = p.commit_watch(&before, s.edit.take().unwrap()).unwrap();
+    assert!(reply.contains("已恢复") && !only(&saved).paused);
+    assert!(saved.items == refreshed.items && batch(&p, &saved, Utc::now()).items.is_empty());
+    assert_eq!(only(&saved).cursor.as_ref().unwrap().unit, gap.id);
+    let latest = update(&p, vec![first, gap, unit(3, "redis.ts")]);
+    assert_eq!(batch(&p, &latest, Utc::now()).items.iter().filter(|e| e.category == "关注进展").count(), 1);
+}
+
+#[test]
+fn watch_edits_still_require_the_original_grant_and_any_referenced_brief() {
+    let first = unit(1, "login.ts");
+    let (_dir, p) = setup(vec![first.clone()]);
+    let before = p.view().unwrap();
+    let after = update(&p, vec![first.clone(), unit(2, "other.ts")]);
+    let from_detail = Edit::Add(Kind::Login, Some(first.id));
+    assert!(p.commit_watch(&before, from_detail).is_err());
+    mode(&p, "standard"); // Even identical options issue a new grant.
+    assert!(p.commit_watch(&after, Edit::Add(Kind::Redis, None)).is_err());
+    assert!(p.view().unwrap().qq_watches.entries.is_empty());
+}
+
+#[test]
 fn a_stale_message_does_not_override_a_newer_watch_list() {
     let (_dir, p) = setup(vec![unit(1, "local.ts")]);
     let mut s = session();

@@ -240,7 +240,8 @@ impl Worker {
             let project = self.project.upgrade().ok_or(CANCELLED)?;
             next.recheck(&project, &book, now);
             let Some(text) = self.respond(&mut next, &book, &request, now) else { continue };
-            let (book, text) = if let Some(edit) = next.edit.take() {
+            let command = next.edit.take();
+            let (book, text) = if let Some(edit) = command.clone() {
                 if !request.fresh() {
                     continue;
                 }
@@ -257,7 +258,8 @@ impl Worker {
                 self.seen.pop_front();
             }
             self.state.lock().received_at = Some(Utc::now());
-            reject_if!(self.current().as_ref() != Some(&book), CANCELLED);
+            let latest = self.current().ok_or(CANCELLED)?;
+            reject_if!(latest != book && !command.is_some_and(|edit| edit.allows_refresh(&book, &latest)), CANCELLED);
             match client.reply(&request, &text).await {
                 Ok(id) => self.accepted(id, Utc::now(), vec![]),
                 Err(error) => {
