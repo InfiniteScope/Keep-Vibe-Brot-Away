@@ -38,6 +38,10 @@ jobs:
       - name: 安装依赖
         run: npm ci
 
+      - name: 核对应用版本和 Tauri 命令注册
+        run: |
+          npm run lint
+          npm run test:lint
 
       - name: 类型检查与构建
         run: npm run build

@@ -107,6 +107,9 @@ if (!values["process-only"]) {
   node("vendor", "tools/vendor-codex-local.mjs", "--check");
   test("vendor-tests", "tests/vendor-codex-local.cjs");
   test("gauntlet-tests", "tests/gauntlet-processes.mjs");
+  node("versions", "tools/lint-versions.mjs");
+  node("ipc", "tools/lint-ipc.mjs");
+  test("lint-tests", "tests/lint-versions.mjs", "tests/lint-ipc.mjs");
   if (adapters) {
     node("vendor-source", "tools/vendor-codex-local.mjs", "--check", adapters);
     node("shared", "tests/check-adapters.cjs", adapters);
