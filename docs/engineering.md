@@ -152,8 +152,17 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib state::
 
 ```powershell
 npm ci
+npm run lint
+npm run test:lint
 npm run build
 ```
+
+`npm run lint` 在本机、PR 的前端任务和常规 Gauntlet 中检查以下两项。只运行进程恢复的 `--process-only` 不包含这两项。
+
+- **应用版本**。以根目录 `package.json` 为准，核对 npm 锁文件的顶层和根包、Tauri 配置、Cargo 清单的主包及锁文件中本地 `kvba` 的版本。发布标签仍由发布流程核对。检查器只识别当前 Cargo 文件的表头与单行双引号写法。
+- **Tauri 命令**。从 `src-tauri/src/lib.rs` 的 `commands!` 读取注册名，核对 `src/` 下 TypeScript 和 Vue 脚本中从 Tauri core 导入的 `invoke` 静态调用，含当前 `read` 与 `cardAction` 双层箭头封装。发现未注册命令时，先核对拼写和调用意图，切勿直接扩大可调用接口。允许后端保留未被前端调用的命令。识别到的动态参数和插件命令只提示人工复核。此检查不追踪任意间接调用，也不验证参数和权限。
+
+更改注册宏、调用封装或清单格式时，随改动更新 `tools/lint-*.mjs` 和正反例，运行 `npm run test:lint`，再核对实际扫描数量是否符合预期。
 
 如需保存界面验收截图，先把 `KVBA_UI_EVIDENCE` 指向独立的绝对路径目录，再执行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib briefing::pages::tests::local_qr_renders_without_network -- --exact` 生成虚构配对样本。普通测试不用设置这个环境变量。
 
@@ -302,7 +311,7 @@ rg -n "work-units\.json|insights\.json|P0|P1|KVBA_DATA_DIR|72 项|三 Agent" REA
 
 检查项包括：
 
-- Ubuntu 上的 Codex 固定副本校验、同步工具测试、前端类型检查和 Vite 构建。
+- Ubuntu 上的 Codex 固定副本校验、同步工具测试、版本和命令检查及其测试、前端类型检查和 Vite 构建。
 - Windows、Ubuntu、macOS 上桌面 Rust 工程的 rustfmt、Clippy `-D warnings` 和单元测试。
 - Windows 在独立进程验证 Codex 虚构会话到 Git 证据卡片和窗口通知、同秒回合、临时仓库接手与恢复。CI 不读取真实会话。
 

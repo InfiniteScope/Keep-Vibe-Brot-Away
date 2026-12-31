@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "lint": "node tools/lint-versions.mjs && node tools/lint-ipc.mjs",
+    "test:lint": "node --test tests/lint-versions.mjs tests/lint-ipc.mjs",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri"
